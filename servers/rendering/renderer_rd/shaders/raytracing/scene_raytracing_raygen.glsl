@@ -288,7 +288,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	const vec3 hit_pos = p_origin + p_dir * r.hit_t;
 	const vec3 camera_relative = rt_camera_relative(p_origin, p_dir, r.hit_t);
 	const vec3 V = -p_dir;
-	const vec3 N = clampShadingNormal(r.normal, r.geometry_normal, V, RT_SHADING_NORMAL_CLAMP_THRESHOLD);
+	const vec3 N = consistentShadingNormal(r.normal, r.geometry_normal, V); // The shading's (shade_and_bounce()).
 	const float NdotV = max(dot(N, V), 0.0001);
 	const float behind = 1.0 - p_alpha;
 

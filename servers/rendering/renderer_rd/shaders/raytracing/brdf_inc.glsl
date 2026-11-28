@@ -187,30 +187,6 @@ V mul(const M &m, const V &v) {
 #define GODOT_SPECULAR_DISABLED 2u
 #endif
 
-// Master toggle for the shading-normal clamp at grazing angles.
-// 0 -> clampShadingNormal becomes a passthrough; only the mirror fallback in
-//      shade_and_bounce remains active.
-// 1 -> clamp + mirror two-layer fallback (default).
-#ifndef RT_SHADING_NORMAL_CLAMP_ENABLED
-#define RT_SHADING_NORMAL_CLAMP_ENABLED 1
-#endif
-
-// Geometry NdotV below which clampShadingNormal starts pulling the shading
-// normal toward the geometry normal. Higher values flatten normal-mapped
-// detail at grazing angles but reduce BRDF below-hemisphere rejections.
-// Used by both the production indirect-bounce path and the matching debug
-// visualization so they remain in sync.
-#ifndef RT_SHADING_NORMAL_CLAMP_THRESHOLD
-#define RT_SHADING_NORMAL_CLAMP_THRESHOLD 0.4f
-#endif
-
-// Enable below-hemisphere sample recovery.
-// 0 -> disable recovery and terminate the path on rejection instead.
-// 1 -> enable recovery and reuse the original BRDF weight.
-#ifndef RT_BELOW_HEMISPHERE_RECOVERY_ENABLED
-#define RT_BELOW_HEMISPHERE_RECOVERY_ENABLED 1
-#endif
-
 // -------------------------------------------------------------------------
 //    Automatically resolved macros based on preferences (don't edit these)
 // -------------------------------------------------------------------------
@@ -983,84 +959,54 @@ float3 evalMicrofacet(const BrdfData data) {
 }
 
 // -------------------------------------------------------------------------
-//    Shading normal clamping
+//    Consistent shading normal
 // -------------------------------------------------------------------------
 
-// Clamps a shading normal toward the geometry normal at grazing view angles.
-// This addresses a Monte-Carlo path tracing failure mode: when a strong normal
-// map perturbs the shading normal far from the geometry normal and the view
-// direction grazes the surface, importance-sampled reflection directions
-// frequently land below the geometry hemisphere. Such samples must be
-// discarded (they would self-intersect the surface), terminating the path
-// before it can collect any environment contribution and producing speckled
-// black pixels. The classic example is water with high-frequency wave normals
-// viewed at distance.
+// The shading normal every BRDF computation of a hit uses (sampling, evaluation, next event estimation, the denoisers'
+// normal guide): the material's own, normal map included, wherever the mirror reflection of V about it leaves the
+// surface; where that reflection would point below the geometric surface (a strong normal map seen at a grazing angle,
+// such as distant water waves), the material's normal turned toward the geometric one by the least angle that lifts the
+// reflection just above it. Importance-sampled directions then gather around a direction that leaves the surface, so few
+// of them land below it; those are rejected (evalIndirectCombinedBRDF()) and end the path, as pbrt-v4's BxDFs
+// (SameHemisphere()), Cycles and Unity HDRP's path tracer (IsAbove()) reject them.
 //
-// The clamp is a smooth lerp between the shading and geometry normals based
-// on the geometry NdotV. Above 'threshold' the shading normal is unchanged.
-// Below it, the lerp factor falls linearly to 0 at NdotV == 0 (full geometry
-// normal). 'threshold' should be small (e.g. 0.10..0.20); higher values flatten
-// detail at glancing angles unnecessarily, lower values still allow rejection
-// black pixels for very aggressive normal maps.
+// Blender Cycles' ensure_valid_specular_reflection() (intern/cycles/kernel/closure/bsdf_util.h; BSD-3-Clause, Copyright
+// 2011-2022 Blender Foundation, adapted from Open Shading Language), whose threshold and closed form this follows: the
+// new normal N' stays in the plane of N and Ng (N' = Nx X + Nz Ng, X the unit part of N across Ng), and
+// dot(Ng, reflect(-V, N')) = t solves, with Iz = dot(V, Ng), Ix = dot(V, X), a = Ix^2 + Iz^2, b = 2 (a + Iz t) and
+// c = (Iz + t)^2, as 4 a Nz^4 - 2 b Nz^2 + c = 0, of which one root is valid. Unity HDRP's path tracer makes the same
+// choice (ComputeConsistentShadingNormal(), PathTracingMaterial.hlsl): the material's normal wherever its reflection is
+// consistent with the geometry. Unlike a blend toward Ng over a range of view angles, it leaves the normal map
+// untouched at every angle where nothing needs correcting.
 //
-// The same clamped normal must be used for *all* BRDF math (sampling, eval,
-// direct light NEE, denoiser G-buffers) so the indirect lobe and direct
-// lighting agree.
-float3 clampShadingNormal(float3 shading_n, float3 geometry_n, float3 V, float threshold) {
-#if RT_SHADING_NORMAL_CLAMP_ENABLED
-	float NdotV_geo = dot(geometry_n, V);
-	if (NdotV_geo >= threshold) {
+// A geometric normal facing away from V (a back face seen without the material's side check) is returned as it is, as
+// the former clamp returned it there.
+float3 consistentShadingNormal(float3 shading_n, float3 geometry_n, float3 V) {
+	const float Iz = dot(V, geometry_n);
+	if (Iz <= 0.0f) {
+		return geometry_n;
+	}
+	// The reflection may always be at least as shallow as V itself, and at most 0.01 above the surface (Cycles').
+	const float threshold = min(0.9f * Iz, 0.01f);
+	const float3 R = 2.0f * dot(shading_n, V) * shading_n - V;
+	if (dot(geometry_n, R) >= threshold) {
 		return shading_n;
 	}
-	float t = max(0.0f, NdotV_geo) * rcp(max(0.0001f, threshold));
-	return normalize(lerp(geometry_n, shading_n, t));
-#else
-	return shading_n;
-#endif
-}
-
-// -------------------------------------------------------------------------
-//    Below-hemisphere sample recovery
-// -------------------------------------------------------------------------
-//
-// When BRDF importance sampling against a strongly perturbed shading normal
-// produces a direction that lands below the geometry plane, the direction
-// would self-intersect the surface and cannot be traced as-is.
-//
-// Recovery strategy: mirror the rejected direction across the geometry plane
-// and reuse the original BRDF weight. Cheap, never produces black pixels,
-// but is energy-non-conserving (over-bright at grazing angles) -- a
-// deliberate trade-off vs. terminating the path.
-//
-// Set RT_BELOW_HEMISPHERE_RECOVERY_ENABLED to 0 to disable recovery and
-// terminate the path on rejection instead. Useful for A/B comparison or
-// when investigating energy conservation.
-
-// Mirrors a direction across the geometry plane. No-op if already above.
-float3 mirrorDirectionAcrossPlane(float3 dir, float3 geometry_n) {
-	float c = dot(dir, geometry_n);
-	if (c >= 0.0f) {
-		return dir;
+	float3 X = shading_n - dot(shading_n, geometry_n) * geometry_n;
+	const float x_length_sq = dot(X, X);
+	if (x_length_sq < 1e-12f) {
+		return geometry_n;
 	}
-	return normalize(dir - 2.0f * c * geometry_n);
-}
-
-// Recover a BRDF sample that landed below the geometry plane.
-// Returns true and writes the recovered (above-plane) direction to
-// 'recovered_dir' when recovery is enabled. Returns false when recovery is
-// disabled at compile time (RT_BELOW_HEMISPHERE_RECOVERY_ENABLED == 0); the
-// caller should then terminate the path.
-bool recoverBelowHemisphereSample(
-		float3 rejected_dir,
-		float3 geometry_n,
-		OUT_PARAMETER(float3) recovered_dir) {
-#if RT_BELOW_HEMISPHERE_RECOVERY_ENABLED
-	recovered_dir = mirrorDirectionAcrossPlane(rejected_dir, geometry_n);
-	return true;
-#else
-	recovered_dir = rejected_dir;
-	return false;
-#endif
+	X *= rsqrt(x_length_sq);
+	const float Ix = dot(V, X);
+	const float a = Ix * Ix + Iz * Iz; // > 0: Iz > 0.
+	const float b = 2.0f * (a + Iz * threshold);
+	const float c = (threshold + Iz) * (threshold + Iz);
+	const float root = sqrt(max(b * b - 4.0f * a * c, 0.0f));
+	// The root for which 2 sqrt(1 - Nz^2) Ix Nz = t + Iz (1 - 2 Nz^2) holds before squaring: Ix and the right side share
+	// their sign.
+	const float Nz2 = saturate(0.25f * (Ix < 0.0f ? b + root : b - root) / a);
+	return normalize(sqrt(1.0f - Nz2) * X + sqrt(Nz2) * geometry_n);
 }
 
 // -------------------------------------------------------------------------
@@ -1288,7 +1234,7 @@ bool evalIndirectCombinedBRDF(float2 u, float2 uFresnel, float3 shadingNormal, f
 
 	// Transform sampled direction Llocal back to V vector space.
 	// Done before the early-out checks so the caller always receives a valid
-	// direction in 'rayDirection' (e.g. for below-hemisphere mirroring).
+	// direction in 'rayDirection'.
 	rayDirection = normalize(rotatePoint(invertRotation(qRotationToZ), rayDirectionLocal));
 
 	// Prevent tracing direction with no contribution
@@ -1296,9 +1242,7 @@ bool evalIndirectCombinedBRDF(float2 u, float2 uFresnel, float3 shadingNormal, f
 		return false;
 	}
 
-	// Prevent tracing direction "under" the hemisphere (behind the triangle).
-	// The caller is expected to handle this case: either terminate the path,
-	// or mirror the direction across the geometry plane to keep it above.
+	// Prevent tracing direction "under" the hemisphere (behind the triangle): the caller ends the path.
 	if (dot(geometryNormal, rayDirection) <= 0.0f) {
 		return false;
 	}

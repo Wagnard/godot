@@ -177,10 +177,10 @@ uint rt_env_mis_share(float p_lobe_pdf, float p_sky_pdf) {
 }
 
 // The sky's share for the direction the BRDF sampling picked (SPECULAR_LOBE_FLAG gives its lobe), for the miss shader
-// (set_env_mis_share()). p_recovered: mirrored above the surface (recoverBelowHemisphereSample()), a direction next
-// event estimation never takes, nor one below the shading normal: those keep all of their light.
-uint rt_env_bounce_share(RTEnvSampling p_env, bool p_specular, vec3 p_n, vec3 p_v, vec3 p_dir, bool p_recovered) {
-	if (p_recovered || !(p_specular ? p_env.specular : p_env.diffuse) || dot(p_n, p_dir) <= 0.0) {
+// (set_env_mis_share()). A direction below the shading normal, which next event estimation never takes, keeps all of its
+// light.
+uint rt_env_bounce_share(RTEnvSampling p_env, bool p_specular, vec3 p_n, vec3 p_v, vec3 p_dir) {
+	if (!(p_specular ? p_env.specular : p_env.diffuse) || dot(p_n, p_dir) <= 0.0) {
 		return 0u;
 	}
 	const vec4 to_local = getRotationToZAxis(p_n);

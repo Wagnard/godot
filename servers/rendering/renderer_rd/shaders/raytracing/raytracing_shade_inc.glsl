@@ -286,8 +286,9 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 
 	vec3 V = -p_ray_dir;
 
-	// Clamp shading normal toward geometry at grazing view angles to keep BRDF above the geometry hemisphere.
-	vec3 N = clampShadingNormal(r.normal, r.geometry_normal, V, RT_SHADING_NORMAL_CLAMP_THRESHOLD);
+	// The material's normal, turned toward the geometry only where its reflection of V would leave below the surface
+	// (consistentShadingNormal()): one normal for sampling, evaluation, next event estimation and the denoisers' guides.
+	vec3 N = consistentShadingNormal(r.normal, r.geometry_normal, V);
 	float NdotV = max(dot(N, V), 0.0001);
 
 	uint total_bounces = get_total_bounces(ps.packed_bounces_flags);
@@ -549,21 +550,10 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 #endif
 	vec3 next_dir;
 	vec3 brdf_weight;
-	bool recovered = false;
 	if (!evalIndirectCombinedBRDF(u, u_fresnel, N, r.geometry_normal, V, brdf_mat, brdfType, next_dir, brdf_weight, vec4(0.0))) {
-		// Two failure modes:
-		//   1) Sample weight is zero (no contribution). Terminate.
-		//   2) Sampled direction is below the geometry plane. Recover by
-		//      mirroring across the geometry plane (see brdf_inc.glsl). The
-		//      mirror is gated by RT_BELOW_HEMISPHERE_RECOVERY_ENABLED; when
-		//      disabled, recovery returns false and we terminate the path.
-		vec3 recovered_dir;
-		if (luminance(brdf_weight) == 0.0 ||
-				!recoverBelowHemisphereSample(next_dir, r.geometry_normal, recovered_dir)) {
-			return false;
-		}
-		next_dir = recovered_dir;
-		recovered = true;
+		// No contribution, or a direction below the geometric surface (rare with the consistent normal N): the path ends,
+		// as pbrt-v4, Cycles and Unity HDRP's path tracer end it (see consistentShadingNormal()).
+		return false;
 	}
 
 	ps.throughput *= brdf_weight;
@@ -597,7 +587,7 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	// diffuse lobe and indirect_specular_light for the specular one (scene_forward_clustered.glsl).
 	ps.packed_bounces_flags = set_specular_lobe(ps.packed_bounces_flags, brdfType == SPECULAR_TYPE);
 	// The share of that light next event estimation of the sky took for this direction, which the miss leaves to it.
-	ps.packed_bounces_flags = set_env_mis_share(ps.packed_bounces_flags, rt_env_bounce_share(env_sampling, brdfType == SPECULAR_TYPE, N, V, next_dir, recovered));
+	ps.packed_bounces_flags = set_env_mis_share(ps.packed_bounces_flags, rt_env_bounce_share(env_sampling, brdfType == SPECULAR_TYPE, N, V, next_dir));
 #ifdef NRD_ENABLED
 	// The rest of the camera path's light is this lobe's, and the next ray's hit distance its hit distance.
 	if (nrd_primary) {

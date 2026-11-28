@@ -386,27 +386,13 @@ void debug_visualize(
 	} else if (vis_mode == RT_VIS_DYNAMIC_GEOMETRY) {
 		ps.radiance = debug_dynamic_geometry(geometries[gl_InstanceCustomIndexEXT].multimesh_pad0, albedo, NdotV);
 	} else if (vis_mode == 22) {
-		// BRDF below-hemisphere fallback visualization. Reflects the two-layer
-		// recovery applied in shade_and_bounce:
-		//   Layer 1 - shading-normal clamp toward geometry (energy preserving
-		//             but flattens detail at grazing angles)
-		//   Layer 2 - mirror rejected directions across the geometry plane
-		//             (biased; reuses the rejected sample's BRDF weight)
-		//
-		// We sample both BRDF lobes once with the un-clamped shading normal
-		// and once with the clamped shading normal, reusing the same random
-		// pair so the two passes are directly comparable.
-		//
-		// Color legend (ordered cleanest -> most biased):
-		//   green   = no rejection in either pass (no fallback needed)
-		//   blue    = clamp alone resolves rejection (energy preserving)
-		//   yellow  = clamp + mirror (one lobe still mirrored after clamp)
-		//   red     = clamp + mirror (both lobes mirrored - most biased pixel)
-		//
-		// Production output is never black anymore -- yellow/red just indicate
-		// where the cheaper Layer-1 clamp could not catch the bump and the
-		// biased Layer-2 mirror had to step in. Raise
-		// RT_SHADING_NORMAL_CLAMP_THRESHOLD if yellow/red dominate.
+		// Environment.RT_DEBUG_BRDF_REJECTION: what shade_and_bounce() does with this hit's shading normal and with one
+		// sample of each lobe, drawn from it as the shading draws them (consistentShadingNormal(), the same random pair):
+		//   green  = the material's normal is used as it is and both lobes' directions leave the surface;
+		//   blue   = the normal was turned toward the geometry (its reflection of V went below the surface) and both
+		//            lobes' directions leave the surface;
+		//   yellow = one lobe's direction falls below the surface (that lobe's path would end there);
+		//   red    = both lobes' directions fall below the surface.
 		MaterialProperties dbg_mat;
 		dbg_mat.baseColor = albedo;
 		dbg_mat.metalness = metalness;
@@ -423,30 +409,17 @@ void debug_visualize(
 
 		vec3 dbg_dir;
 		vec3 dbg_weight;
-		// Draw both random pairs up front so each (specular/diffuse) test in
-		// the un-clamped and clamped pass uses the exact same numbers.
 		vec2 u_spec_rng = rand2(ps.rng_state);
 		vec2 u_diff_rng = rand2(ps.rng_state);
 
+		const vec3 N_consistent = consistentShadingNormal(final_normal, geometry_normal, V);
 		// The Fresnel pair changes only the diffuse weight, not whether the direction is valid: the same pair.
-		bool u_spec_ok = evalIndirectCombinedBRDF(u_spec_rng, u_spec_rng, final_normal, geometry_normal, V, dbg_mat, SPECULAR_TYPE, dbg_dir, dbg_weight, vec4(0.0));
-		bool u_diff_ok = evalIndirectCombinedBRDF(u_diff_rng, u_diff_rng, final_normal, geometry_normal, V, dbg_mat, DIFFUSE_TYPE, dbg_dir, dbg_weight, vec4(0.0));
+		const bool spec_ok = evalIndirectCombinedBRDF(u_spec_rng, u_spec_rng, N_consistent, geometry_normal, V, dbg_mat, SPECULAR_TYPE, dbg_dir, dbg_weight, vec4(0.0));
+		const bool diff_ok = evalIndirectCombinedBRDF(u_diff_rng, u_diff_rng, N_consistent, geometry_normal, V, dbg_mat, DIFFUSE_TYPE, dbg_dir, dbg_weight, vec4(0.0));
 
-		// Uses the same threshold as shade_and_bounce so the visualization
-		// stays in sync with production sampling.
-		vec3 N_clamped = clampShadingNormal(final_normal, geometry_normal, V, RT_SHADING_NORMAL_CLAMP_THRESHOLD);
-		bool c_spec_ok = evalIndirectCombinedBRDF(u_spec_rng, u_spec_rng, N_clamped, geometry_normal, V, dbg_mat, SPECULAR_TYPE, dbg_dir, dbg_weight, vec4(0.0));
-		bool c_diff_ok = evalIndirectCombinedBRDF(u_diff_rng, u_diff_rng, N_clamped, geometry_normal, V, dbg_mat, DIFFUSE_TYPE, dbg_dir, dbg_weight, vec4(0.0));
-
-		bool all_uncl_ok = u_spec_ok && u_diff_ok;
-		bool all_cl_ok = c_spec_ok && c_diff_ok;
-		bool any_cl_ok = c_spec_ok || c_diff_ok;
-
-		if (all_uncl_ok) {
-			ps.radiance = vec3(0.0, 1.0, 0.0);
-		} else if (all_cl_ok) {
-			ps.radiance = vec3(0.0, 0.4, 1.0);
-		} else if (any_cl_ok) {
+		if (spec_ok && diff_ok) {
+			ps.radiance = N_consistent == final_normal ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.4, 1.0);
+		} else if (spec_ok || diff_ok) {
 			ps.radiance = vec3(1.0, 1.0, 0.0);
 		} else {
 			ps.radiance = vec3(1.0, 0.0, 0.0);
