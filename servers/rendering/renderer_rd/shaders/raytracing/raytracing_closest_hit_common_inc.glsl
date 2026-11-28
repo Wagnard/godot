@@ -153,17 +153,15 @@ vec3 apply_normal_map(HitData h, vec3 tangent_space_normal, float normal_map_dep
 // DEPTH WRITE (primary ray only)
 // ============================================================================
 
-/// Write NDC depth for primary ray hits (bounce 0, sample 0 only).
-void write_primary_hit_depth(vec3 hit_pos) {
+/// The hit's camera-relative position, from the ray (rt_camera_relative()): what its depth and motion are made of.
+vec3 hit_camera_relative_position() {
+	return rt_camera_relative(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, gl_HitTEXT);
+}
+
+/// Write NDC depth for primary ray hits (bounce 0, sample 0 only), from the hit's camera-relative position.
+void write_primary_hit_depth(vec3 p_camera_relative) {
 	if (get_total_bounces(payload.packed_bounces_flags) == 0u && is_sample_zero(payload.packed_bounces_flags)) {
-		mat4 view_mat = transpose(mat4(scene_data_block.data.view_matrix[0],
-				scene_data_block.data.view_matrix[1],
-				scene_data_block.data.view_matrix[2],
-				vec4(0.0, 0.0, 0.0, 1.0)));
-		vec3 view_pos = (view_mat * vec4(hit_pos, 1.0)).xyz;
-		vec4 clip_pos = scene_data_block.data.projection_matrix * vec4(view_pos, 1.0);
-		float ndc_depth = clip_pos.z / clip_pos.w;
-		imageStore(rt_depth_image, ivec2(gl_LaunchIDEXT.xy), vec4(ndc_depth));
+		imageStore(rt_depth_image, ivec2(gl_LaunchIDEXT.xy), vec4(rt_ndc_depth(p_camera_relative)));
 		rt_primary_outputs_barrier(); // The raygen reads it back (RT_PRIMARY_OUTPUT).
 	}
 }
@@ -193,64 +191,55 @@ mat4 decode_prev_object_to_world(int motion_idx) {
 			vec4(0.0, 0.0, 0.0, 1.0)));
 }
 
-/// Write motion vectors for primary ray hits (bounce 0, sample 0 only).
-/// Uses unjittered VP matrices matching the raster motion_vectors_store convention.
-void write_primary_hit_velocity(vec3 hit_pos) {
+/// Write motion vectors for primary ray hits (bounce 0, sample 0 only), at the hit's camera-relative position, with the
+/// unjittered matrices of raster's motion_vectors_store convention. The point's motion since the previous frame comes from
+/// the instance's previous transform (moved), a deformed mesh's previous vertices, a merged MultiMesh's previous instance
+/// transforms or a procedural hit's previous position, as raster's motion vectors see them, and is zero, with nothing
+/// computed, for geometry that has none of them.
+void write_primary_hit_velocity(vec3 p_camera_relative) {
 	if (get_total_bounces(payload.packed_bounces_flags) != 0u || !is_sample_zero(payload.packed_bounces_flags)) {
 		return;
 	}
 
 	uint geom_idx = gl_InstanceCustomIndexEXT;
 	int mi = motion_indices[geom_idx];
-
-	// Resolve previous-frame model matrix: compact entry if moved, current transform otherwise.
-	mat4 prev_model = (mi >= 0) ? decode_prev_object_to_world(mi) : mat4(gl_ObjectToWorldEXT);
-
-	vec3 obj_pos = (mat4(gl_WorldToObjectEXT) * vec4(hit_pos, 1.0)).xyz;
-	vec3 prev_obj_pos = obj_pos;
-
 	GeometryData geom = geometries[geom_idx];
+	const bool deformed = (geom.flags & FLAG_DEFORMED) != 0u && (geom.prev_vertex_address_lo | geom.prev_vertex_address_hi) != 0u;
+
+	vec3 motion = vec3(0.0);
+	if (mi >= 0 || deformed || geom.multimesh_previous_offset != geom.multimesh_offset || (geom.flags & FLAG_PROCEDURAL) != 0u) {
+		// The previous transform where the instance moved, the current one otherwise.
+		const mat4x3 prev_object_to_world = (mi >= 0) ? mat4x3(decode_prev_object_to_world(mi)) : gl_ObjectToWorldEXT;
+		vec3 obj_pos = rt_camera_relative_to_object(p_camera_relative, gl_ObjectToWorldEXT, gl_WorldToObjectEXT);
+		vec3 prev_obj_pos = obj_pos;
 
 #ifdef ENABLE_INTERSECTION_SHADERS
-	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
-		prev_obj_pos += decode_prev_pos_delta();
-	}
+		if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
+			prev_obj_pos += decode_prev_pos_delta();
+		}
 #endif
 
 #ifdef RT_HIT_ATTRIBS_DECLARED
-	if ((geom.flags & FLAG_DEFORMED) != 0u) {
-		uint64_t prev_addr = packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi));
-		if (prev_addr != 0ul) {
+		if (deformed) {
+			// The current and the previous point from the vertices, at the same barycentrics: vertices that did not move
+			// give exactly no motion.
 			uint i0, i1, i2;
 			get_triangle_indices(geom, i0, i1, i2);
-			vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
-			FloatBuffer prev_vb = FloatBuffer(prev_addr);
-			uint stride_floats = geom.position_stride >> 2;
-			vec3 p0 = vec3(prev_vb.v[i0 * stride_floats + 0u],
-					prev_vb.v[i0 * stride_floats + 1u],
-					prev_vb.v[i0 * stride_floats + 2u]);
-			vec3 p1 = vec3(prev_vb.v[i1 * stride_floats + 0u],
-					prev_vb.v[i1 * stride_floats + 1u],
-					prev_vb.v[i1 * stride_floats + 2u]);
-			vec3 p2 = vec3(prev_vb.v[i2 * stride_floats + 0u],
-					prev_vb.v[i2 * stride_floats + 1u],
-					prev_vb.v[i2 * stride_floats + 2u]);
-			prev_obj_pos = bary.x * p0 + bary.y * p1 + bary.z * p2;
+			const vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
+			const uint stride_floats = geom.position_stride >> 2;
+			obj_pos = interpolate_deformed_position(geom.vertex_address, stride_floats, i0, i1, i2, bary);
+			prev_obj_pos = interpolate_deformed_position(packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi)), stride_floats, i0, i1, i2, bary);
+		} else if (geom.multimesh_previous_offset != geom.multimesh_offset) {
+			// A merged MultiMesh whose instances moved, as raster's motion vectors see them.
+			uint i0, i1, i2;
+			get_triangle_indices(geom, i0, i1, i2);
+			prev_obj_pos = multimesh_previous_position(geom, i0, obj_pos);
 		}
-	} else if (geom.multimesh_previous_offset != geom.multimesh_offset) {
-		// A merged MultiMesh whose instances moved, as raster's motion vectors see them.
-		uint i0, i1, i2;
-		get_triangle_indices(geom, i0, i1, i2);
-		prev_obj_pos = multimesh_previous_position(geom, i0, obj_pos);
-	}
 #endif
+		motion = rt_instance_motion(gl_ObjectToWorldEXT, prev_object_to_world, obj_pos, prev_obj_pos);
+	}
 
-	vec3 prev_world_pos = (prev_model * vec4(prev_obj_pos, 1.0)).xyz;
-
-	vec2 curr_uv = project_uv(hit_pos, curr_vp_unjittered);
-	vec2 prev_uv = project_uv(prev_world_pos, prev_vp_unjittered);
-
-	imageStore(rt_velocity_image, ivec2(gl_LaunchIDEXT.xy), vec4(prev_uv - curr_uv, 0.0, 0.0));
+	imageStore(rt_velocity_image, ivec2(gl_LaunchIDEXT.xy), vec4(rt_motion_vector(p_camera_relative, motion), 0.0, 0.0));
 	rt_primary_outputs_barrier(); // The raygen reads it back (RT_PRIMARY_OUTPUT).
 }
 

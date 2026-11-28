@@ -273,16 +273,6 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 #endif // RT_DEBUG_ENABLED
 
 #ifdef RT_TRANSPARENCY_PEELING
-/// The NDC depth of p_pos, as write_primary_hit_depth() writes it.
-float peel_ndc_depth(vec3 p_pos) {
-	const mat4 view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0],
-			scene_data_block.data.view_matrix[1],
-			scene_data_block.data.view_matrix[2],
-			vec4(0.0, 0.0, 0.0, 1.0)));
-	const vec4 clip = scene_data_block.data.projection_matrix * (view_matrix * vec4(p_pos, 1.0));
-	return clip.z / clip.w;
-}
-
 #ifdef DLSS_RR_ENABLED
 // The coverage from which the nearest peeled layer is the pixel's surface for Ray Reconstruction: the default of NVIDIA's
 // rendering/pathtracing/transparency_dominant_layer_alpha (not a setting here).
@@ -296,6 +286,7 @@ float peel_ndc_depth(vec3 p_pos) {
 float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3 p_dir) {
 	const ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	const vec3 hit_pos = p_origin + p_dir * r.hit_t;
+	const vec3 camera_relative = rt_camera_relative(p_origin, p_dir, r.hit_t);
 	const vec3 V = -p_dir;
 	const vec3 N = clampShadingNormal(r.normal, r.geometry_normal, V, RT_SHADING_NORMAL_CLAMP_THRESHOLD);
 	const float NdotV = max(dot(N, V), 0.0001);
@@ -313,7 +304,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 	float spec_hit_dist;
-	const vec2 specular_motion_vector = rt_specular_motion_vector(r, r.roughness, p_origin, p_dir, hit_pos, rt_motion_vector(hit_pos, hit_pos), spec_hit_dist);
+	const vec2 specular_motion_vector = rt_specular_motion_vector(r, r.roughness, p_origin, p_dir, rt_motion_vector(camera_relative, vec3(0.0)), spec_hit_dist);
 	imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(specular_motion_vector, 0.0, 0.0));
 #else
 	// As shade_and_bounce()'s, procedural geometry left out.
@@ -340,9 +331,9 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 #endif
 	imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 	// Its motion, with its depth (NVIDIA's dominant layer writes both, raytracing_closest_hit_common_inc.glsl:892-895).
-	imageStore(rt_velocity_image, pixel, vec4(project_uv(hit_pos, prev_vp_unjittered) - project_uv(hit_pos, curr_vp_unjittered), 0.0, 0.0));
+	imageStore(rt_velocity_image, pixel, vec4(rt_motion_vector(camera_relative, vec3(0.0)), 0.0, 0.0));
 	rt_primary_outputs_barrier(); // Before the path's later traces (RT_PRIMARY_OUTPUT).
-	return peel_ndc_depth(hit_pos);
+	return rt_ndc_depth(camera_relative);
 }
 #endif // DLSS_RR_ENABLED
 #endif // RT_TRANSPARENCY_PEELING
@@ -548,7 +539,7 @@ void main() {
 	// where it is the far plane, which would hide them. The sky through them is then the miss shader's (the radiance map), as
 	// NVIDIA's without Environment.pathtracing_sky_shader_enabled.
 	if (peel_first_t > 0.0 && imageLoad(rt_depth_image, ivec2(pixel)).r == 0.0) {
-		imageStore(rt_depth_image, ivec2(pixel), vec4(peel_ndc_depth(origin.xyz + direction.xyz * peel_first_t)));
+		imageStore(rt_depth_image, ivec2(pixel), vec4(rt_ndc_depth(rt_camera_relative(origin.xyz, direction.xyz, peel_first_t))));
 		rt_primary_outputs_barrier(); // Read back below (RT_PRIMARY_OUTPUT).
 	}
 #endif
@@ -648,7 +639,6 @@ void main() {
 			const float front_roughness = fr.roughness;
 			const vec3 front_diffuse_albedo = DLSSRR_computeDiffuseAlbedo(fr.albedo, fr.metalness);
 			const vec3 front_normal = fr.geometry_normal;
-			const vec3 front_position = origin.xyz + direction.xyz * fr.hit_t;
 #endif
 
 			PathState rs;
@@ -718,15 +708,10 @@ void main() {
 					// The motion of the reflection, as the hit distance tells it: the virtual point behind the surface along
 					// the view ray, the surface and what it reflects taken as still (the path traced through it leaves no ray
 					// query to find their motion).
-					const vec3 front_virtual = front_reflection_t < 0.0 ? origin.xyz + direction.xyz * 10000.0 : front_position + direction.xyz * front_reflection_t;
-					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(front_virtual, front_virtual), 0.0, 0.0));
+					const float front_virtual_t = front_reflection_t < 0.0 ? 10000.0 : fr.hit_t + front_reflection_t;
+					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(rt_camera_relative(origin.xyz, direction.xyz, front_virtual_t), vec3(0.0)), 0.0, 0.0));
 #endif
-					const mat4 view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0],
-							scene_data_block.data.view_matrix[1],
-							scene_data_block.data.view_matrix[2],
-							vec4(0.0, 0.0, 0.0, 1.0)));
-					const vec4 front_clip = scene_data_block.data.projection_matrix * (view_matrix * vec4(front_position, 1.0));
-					rr_depth = front_clip.z / front_clip.w; // NDC, as write_primary_hit_depth().
+					rr_depth = rt_ndc_depth(rt_camera_relative(origin.xyz, direction.xyz, fr.hit_t)); // NDC, as write_primary_hit_depth().
 				} else {
 					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(normal_roughness.xyz, roughness));
 				}
@@ -822,15 +807,13 @@ void main() {
 
 			imageStore(rt_depth_image, pixel, vec4(0.0));
 
-			// Sky velocity: reproject a far-plane point using unjittered VPs.
+			// Sky velocity: a far point along the ray, still (camera-relative: rt_motion_vector()).
 			{
-				vec3 far_world = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * 10000.0;
-				vec2 curr_uv = project_uv(far_world, curr_vp_unjittered);
-				vec2 prev_uv = project_uv(far_world, prev_vp_unjittered);
-				imageStore(rt_velocity_image, pixel, vec4(prev_uv - curr_uv, 0.0, 0.0));
+				const vec2 sky_motion = rt_motion_vector(rt_camera_relative(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, 10000.0), vec3(0.0));
+				imageStore(rt_velocity_image, pixel, vec4(sky_motion, 0.0, 0.0));
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 				// The sky reflects nothing: what it shows moves as the sky does.
-				imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(prev_uv - curr_uv, 0.0, 0.0));
+				imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(sky_motion, 0.0, 0.0));
 #endif
 			}
 			rt_primary_outputs_barrier(); // The raygen reads them back or writes them again (RT_PRIMARY_OUTPUT).
@@ -1048,8 +1031,9 @@ void main() {
 	if (h.geometry_idx == 0xFFFFFFFFu) {
 		h.hit_pos.x += textureLod(sampler2DArray(bindless_texture_arrays[nonuniformEXT(h.geometry_idx)], SAMPLER_LINEAR_REPEAT), vec3(0.0), 0.0).r;
 	}
-	write_primary_hit_depth(h.hit_pos);
-	write_primary_hit_velocity(h.hit_pos);
+	const vec3 primary_camera_relative = hit_camera_relative_position();
+	write_primary_hit_depth(primary_camera_relative);
+	write_primary_hit_velocity(primary_camera_relative);
 
 #ifdef RT_CUSTOM_HIT_GROUP
 	uint rt_geometry_idx = h.geometry_idx;

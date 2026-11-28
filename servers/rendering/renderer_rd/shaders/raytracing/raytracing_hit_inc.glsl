@@ -112,6 +112,16 @@ vec3 fetch_blas_position(in GeometryData geom, uint index) {
 	return vec3(vb.v[index * stride], vb.v[index * stride + 1u], stride > 2u ? vb.v[index * stride + 2u] : 0.0);
 }
 
+/// A deformed geometry's point at barycentrics p_bary of the triangle (p_i0, p_i1, p_i2), in the float positions at
+/// p_address (p_stride_floats apart): its current vertices (vertex_address) or its previous ones (prev_vertex_address).
+vec3 interpolate_deformed_position(uint64_t p_address, uint p_stride_floats, uint p_i0, uint p_i1, uint p_i2, vec3 p_bary) {
+	FloatBuffer vb = FloatBuffer(p_address);
+	const vec3 p0 = vec3(vb.v[p_i0 * p_stride_floats + 0u], vb.v[p_i0 * p_stride_floats + 1u], vb.v[p_i0 * p_stride_floats + 2u]);
+	const vec3 p1 = vec3(vb.v[p_i1 * p_stride_floats + 0u], vb.v[p_i1 * p_stride_floats + 1u], vb.v[p_i1 * p_stride_floats + 2u]);
+	const vec3 p2 = vec3(vb.v[p_i2 * p_stride_floats + 0u], vb.v[p_i2 * p_stride_floats + 1u], vb.v[p_i2 * p_stride_floats + 2u]);
+	return p_bary.x * p0 + p_bary.y * p1 + p_bary.z * p2;
+}
+
 /// A vertex position in mesh space, as vertex() receives it.
 vec3 fetch_mesh_position(in GeometryData geom, uint index) {
 	vec3 p = fetch_blas_position(geom, index);

@@ -52,18 +52,84 @@ global_shader_uniforms;
 
 layout(set = 0, binding = 6, std140) uniform RaytracingParams {
 	vec4 rt_params[4];
-	mat4 prev_vp_unjittered;
-	mat4 curr_vp_unjittered;
+	// The motion vectors' unjittered matrices, from the current camera-relative world (rt_camera_relative()) to the
+	// previous and the current clip space (RenderRaytracing, camera_relative_view()).
+	mat4 prev_clip_from_camera_relative;
+	mat4 curr_clip_from_camera_relative;
 };
 
 float get_rt_param(uint idx) {
 	return rt_params[idx >> 2u][idx & 3u];
 }
 
-/// Project a world-space point to UV through an unjittered VP.
-vec2 project_uv(vec3 world_pos, mat4 vp) {
-	vec4 clip = vp * vec4(world_pos, 1.0);
+// ============================================================================
+// CAMERA-RELATIVE POSITIONS (motion vectors, depth guides)
+// ============================================================================
+// A pixel's motion and depth come from positions relative to the current camera, never from absolute world positions
+// through matrices holding the camera's translation: a few kilometers from the origin a float steps by about a
+// millimeter, the jittered hit point lands on different steps each frame, and a still pixel got up to a pixel of
+// motion, which Ray Reconstruction took for noise (PT-CAMERA-RELATIVE-MOTION-FIXES.md; the same defect as raster's
+// CAMERA-REPROJECTION-FIXES.md). The common practice of large worlds: Unreal's "Translated World Space" ("Camera
+// Relative World Space", Large World Coordinates Rendering in Unreal Engine 5), where "it is safe to use floats".
+// Every sum that takes two large origins apart, and every sum a camera-relative position then joins, is `precise`
+// (GLSL 4.60, 4.7.1: "done in their stated order and with operator consistency"; SPIR-V NoContraction, HLSL precise):
+// NVIDIA's Vulkan compiler regrouped p + ((B' p' - B p) + (o' - o)) around the origins, and still geometry got up to
+// 0.4 px of motion at 15 km although the motion added was exactly zero (D3D12 kept the order).
+
+/// The current camera's origin, as the raygen starts the camera rays from it.
+vec3 rt_camera_origin() {
+	return vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w);
+}
+
+/// The camera-relative position of the point at p_t along the ray p_origin + t * p_dir, from the ray itself: its origin
+/// less the camera's, two floats whose difference is exact or correctly rounded, plus the distance along it. A camera
+/// ray's origin is the camera's: the position is p_t * p_dir.
+vec3 rt_camera_relative(vec3 p_origin, vec3 p_dir, float p_t) {
+	precise vec3 origin_offset = p_origin - rt_camera_origin();
+	precise vec3 position = origin_offset + p_dir * p_t;
+	return position;
+}
+
+/// The UV of a camera-relative point through one of the motion vectors' matrices.
+vec2 project_uv(vec3 p_camera_relative, mat4 p_clip_from_camera_relative) {
+	vec4 clip = p_clip_from_camera_relative * vec4(p_camera_relative, 1.0);
 	return clip.xy / clip.w * 0.5 + 0.5;
+}
+
+/// The screen motion (previous UV minus current, rt_velocity_image's convention) of the point at camera-relative position
+/// p_pos that moved by p_motion since the previous frame (previous world position minus current, rt_instance_motion()).
+/// Exactly zero for a still point under a still camera: the two matrices are then the same.
+vec2 rt_motion_vector(vec3 p_pos, vec3 p_motion) {
+	precise vec3 previous_pos = p_pos + p_motion;
+	return project_uv(previous_pos, prev_clip_from_camera_relative) - project_uv(p_pos, curr_clip_from_camera_relative);
+}
+
+/// The NDC depth (the jittered projection's, as raster's depth buffer) of a camera-relative point: the view's rotation
+/// alone, the camera's translation being already out.
+float rt_ndc_depth(vec3 p_camera_relative) {
+	const mat3 view_rotation = transpose(mat3(scene_data_block.data.view_matrix[0].xyz, scene_data_block.data.view_matrix[1].xyz, scene_data_block.data.view_matrix[2].xyz));
+	const vec4 clip = scene_data_block.data.projection_matrix * vec4(view_rotation * p_camera_relative, 1.0);
+	return clip.z / clip.w;
+}
+
+/// The motion (previous world position minus current) of a point of an instance whose current object-to-world transform
+/// is p_object_to_world and previous one p_prev_object_to_world, at p_object_pos in its object space now and
+/// p_prev_object_pos in the previous frame. The origins are subtracted first, two floats exact or correctly rounded, and
+/// only object-space positions go through the bases: no absolute position is formed, and a point that did not move gets
+/// exactly zero. As Unreal makes a primitive's matrix camera-relative before any position goes through it
+/// (DFFastToTranslatedWorld(), "Translated World Space").
+vec3 rt_instance_motion(mat4x3 p_object_to_world, mat4x3 p_prev_object_to_world, vec3 p_object_pos, vec3 p_prev_object_pos) {
+	precise vec3 origin_motion = p_prev_object_to_world[3] - p_object_to_world[3];
+	precise vec3 motion = (mat3(p_prev_object_to_world) * p_prev_object_pos - mat3(p_object_to_world) * p_object_pos) + origin_motion;
+	return motion;
+}
+
+/// A camera-relative point's position in the object space of an instance whose world-to-object transform is
+/// p_world_to_object and current object-to-world transform p_object_to_world, its origin subtracted first as above.
+vec3 rt_camera_relative_to_object(vec3 p_camera_relative, mat4x3 p_object_to_world, mat4x3 p_world_to_object) {
+	precise vec3 camera_to_object = rt_camera_origin() - p_object_to_world[3];
+	precise vec3 relative_to_object = p_camera_relative + camera_to_object;
+	return mat3(p_world_to_object) * relative_to_object;
 }
 
 // The images of a pixel's primary surface that several stages write (the closest hit, the miss, the raygen) and the raygen

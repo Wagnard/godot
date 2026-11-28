@@ -42,4 +42,15 @@ _FORCE_INLINE_ Transform3D camera_view_delta(const Transform3D &p_previous, cons
 	return Transform3D(previous_inverse * p_current.basis, previous_inverse.xform(p_current.origin - p_previous.origin));
 }
 
+// The view transform of p_camera for camera-relative positions: a world position minus p_relative_to's origin (the
+// "translated world" of camera-relative rendering, Unreal's TranslatedWorldSpace). It is camera_view_delta(p_camera,
+// p_relative_to) * p_relative_to's own camera-relative view, with the origins subtracted first in the same way, and
+// written so that camera_relative_view(previous, current) is bit for bit camera_relative_view(current, current) (the
+// current view's rotation alone) when the camera did not move: a shader that projects one camera-relative position
+// through both gets an exactly zero motion for a still pixel.
+_FORCE_INLINE_ Transform3D camera_relative_view(const Transform3D &p_camera, const Transform3D &p_relative_to) {
+	const Basis inverse = p_camera.basis.inverse();
+	return Transform3D(inverse, inverse.xform(p_relative_to.origin - p_camera.origin));
+}
+
 } // namespace RendererRD

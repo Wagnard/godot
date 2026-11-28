@@ -33,6 +33,7 @@
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "core/templates/pair.h"
+#include "servers/rendering/renderer_rd/effects/camera_reprojection.h"
 #include "servers/rendering/renderer_rd/effects/nrd_denoiser.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
@@ -7422,13 +7423,14 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		}
 	}
 
-	// Binding 6: Raytracing params + unjittered VP matrices.
+	// Binding 6: Raytracing params + the motion vectors' unjittered clip matrices (RaytracingParams,
+	// raytracing_common_inc.glsl).
 	{
 		struct {
 			//TODO: I see no reason why we need to pass this as a float array
 			float params[16];
-			float prev_vp_unjittered[16];
-			float curr_vp_unjittered[16];
+			float prev_clip_from_camera_relative[16];
+			float curr_clip_from_camera_relative[16];
 		} rt_ubo = {};
 		static_assert(sizeof(rt_ubo) == 48 * sizeof(float));
 
@@ -7478,16 +7480,23 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_REFLECTION_BACKGROUND] = p_reflection_shows_background ? 1.0 : 0.0;
 		}
 
-		// Unjittered VP for motion vectors (matches raster convention).
+		// The motion vectors' matrices, unjittered (raster's convention): from the current camera-relative world (a world
+		// position minus the current camera's origin, which the shaders take from the ray itself: rt_camera_relative()) to
+		// the previous and the current clip space. A world-to-clip matrix holds the camera's translation, a few kilometers
+		// from the origin, and applied in floats to absolute positions it left still pixels up to a pixel of motion
+		// (PT-CAMERA-RELATIVE-MOTION-FIXES.md, the defect CAMERA-REPROJECTION-FIXES.md removed from raster). The camera's
+		// motion between the frames is the origins' difference, taken first (camera_relative_view(), as
+		// camera_view_delta()): a still camera gives the same matrix twice.
 		{
 			Projection correction;
 			correction.set_depth_correction(true);
+			const Transform3D &cam_transform = p_render_data->scene_data->cam_transform;
 
-			Projection prev_vp = (correction * p_render_data->scene_data->prev_cam_projection) * Projection(p_render_data->scene_data->prev_cam_transform.affine_inverse());
-			RendererRD::MaterialStorage::store_camera(prev_vp, rt_ubo.prev_vp_unjittered);
+			const Projection prev_clip = (correction * p_render_data->scene_data->prev_cam_projection) * Projection(RendererRD::camera_relative_view(p_render_data->scene_data->prev_cam_transform, cam_transform));
+			RendererRD::MaterialStorage::store_camera(prev_clip, rt_ubo.prev_clip_from_camera_relative);
 
-			Projection curr_vp = (correction * p_render_data->scene_data->cam_projection) * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
-			RendererRD::MaterialStorage::store_camera(curr_vp, rt_ubo.curr_vp_unjittered);
+			const Projection curr_clip = (correction * p_render_data->scene_data->cam_projection) * Projection(RendererRD::camera_relative_view(cam_transform, cam_transform));
+			RendererRD::MaterialStorage::store_camera(curr_clip, rt_ubo.curr_clip_from_camera_relative);
 		}
 
 		// --- Light gathering ---
