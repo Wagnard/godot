@@ -286,6 +286,9 @@ private:
 		bool ready_notified : 1;
 		bool ready_first : 1;
 
+		// Set while the node runs its own exit callbacks, after its children have exited and before it leaves the tree.
+		bool exiting_tree : 1;
+
 		mutable bool is_auto_translating : 1;
 		mutable bool is_auto_translate_dirty : 1;
 

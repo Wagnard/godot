@@ -424,6 +424,11 @@ void Node::_propagate_exit_tree() {
 
 	data.blocked--;
 
+	// The children have exited, but the callbacks below still see this node inside the tree. A child added by them
+	// would enter the tree and never exit it (it would stay in its process group and groups with a stale tree), so
+	// add_child() refuses while this is set.
+	data.exiting_tree = true;
+
 	GDVIRTUAL_CALL(_exit_tree);
 
 	emit_signal(SceneStringName(tree_exiting));
@@ -452,6 +457,7 @@ void Node::_propagate_exit_tree() {
 	}
 
 	data.ready_notified = false;
+	data.exiting_tree = false;
 	data.tree = nullptr;
 	data.depth = -1;
 }
@@ -1719,6 +1725,7 @@ void Node::add_child(RequiredParam<Node> p_child, bool p_force_readable_name, In
 	ERR_FAIL_COND_MSG(child->is_ancestor_of(this), vformat("Can't add child '%s' to '%s' as it would result in a cyclic dependency since '%s' is already a parent of '%s'.", child->get_name(), get_name(), child->get_name(), get_name()));
 #endif
 	ERR_FAIL_COND_MSG(data.blocked > 0, "Parent node is busy setting up children, `add_child()` failed. Consider using `add_child.call_deferred(child)` instead.");
+	ERR_FAIL_COND_MSG(data.exiting_tree, "Parent node is exiting the tree, `add_child()` failed. Consider using `add_child.call_deferred(child)` instead.");
 
 	_validate_child_name(child, p_force_readable_name);
 
@@ -1738,6 +1745,7 @@ void Node::add_sibling(RequiredParam<Node> p_sibling, bool p_force_readable_name
 	ERR_FAIL_COND_MSG(sibling == this, vformat("Can't add sibling '%s' to itself.", sibling->get_name())); // adding to itself!
 	ERR_FAIL_NULL(data.parent);
 	ERR_FAIL_COND_MSG(data.parent->data.blocked > 0, "Parent node is busy setting up children, `add_sibling()` failed. Consider using `add_sibling.call_deferred(sibling)` instead.");
+	ERR_FAIL_COND_MSG(data.parent->data.exiting_tree, "Parent node is exiting the tree, `add_sibling()` failed. Consider using `add_sibling.call_deferred(sibling)` instead.");
 
 	data.parent->add_child(sibling, p_force_readable_name, data.internal_mode);
 	data.parent->_update_children_cache();
@@ -4164,6 +4172,7 @@ Node::Node() {
 
 	data.ready_notified = false; // This is a small hack, so if a node is added during _ready() to the tree, it correctly gets the _ready() notification.
 	data.ready_first = true;
+	data.exiting_tree = false;
 
 	data.auto_translate_mode = AUTO_TRANSLATE_MODE_INHERIT;
 	data.is_auto_translating = true;

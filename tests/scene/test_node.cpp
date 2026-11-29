@@ -34,7 +34,9 @@ TEST_FORCE_LINK(test_node)
 
 #include "core/io/file_access.h"
 #include "core/io/resource_saver.h"
+#include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/message_queue.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
@@ -925,6 +927,109 @@ TEST_CASE("[SceneTree][Node] Test the process priority") {
 	memdelete(node2);
 	memdelete(node3);
 	memdelete(node4);
+}
+
+class TestExitTreeNode : public Node {
+	GDCLASS(TestExitTreeNode, Node);
+
+protected:
+	void _notification(int p_what) {
+		if (p_what == NOTIFICATION_EXIT_TREE) {
+			if (add_on_exit_notification) {
+				add_processing_child();
+			}
+			if (remove_on_exit_notification && existing_child) {
+				remove_child(existing_child);
+			}
+		}
+	}
+
+public:
+	bool add_on_exit_notification = false;
+	bool remove_on_exit_notification = false;
+	bool add_enabled = true;
+	Node *existing_child = nullptr;
+	Node *added = nullptr;
+
+	void add_processing_child() {
+		if (!add_enabled) {
+			return;
+		}
+		added = memnew(Node);
+		added->set_process(true);
+		add_child(added);
+	}
+};
+
+TEST_CASE("[SceneTree][Node] Adding a child while the parent exits the tree") {
+	Window *root = SceneTree::get_singleton()->get_root();
+	Node *parent = memnew(Node);
+	TestExitTreeNode *node = memnew(TestExitTreeNode);
+	parent->add_child(node);
+	root->add_child(parent);
+
+	// A sibling that processes, so that the process list has something to sort against.
+	Node *sibling = memnew(Node);
+	sibling->set_process(true);
+	root->add_child(sibling);
+
+	SUBCASE("From NOTIFICATION_EXIT_TREE") {
+		node->add_on_exit_notification = true;
+	}
+	SUBCASE("From tree_exiting") {
+		node->connect(SNAME("tree_exiting"), callable_mp(node, &TestExitTreeNode::add_processing_child));
+	}
+	SUBCASE("From the parent's child_exiting_tree") {
+		parent->connect(SNAME("child_exiting_tree"), callable_mp(node, &TestExitTreeNode::add_processing_child).unbind(1));
+	}
+
+	ERR_PRINT_OFF;
+	root->remove_child(parent);
+	ERR_PRINT_ON;
+
+	CHECK_FALSE(node->is_inside_tree());
+	REQUIRE(node->added != nullptr);
+	// The add is refused: the child must not be left inside the tree under a parent that left it.
+	CHECK_FALSE(node->added->is_inside_tree());
+	CHECK_EQ(node->added->get_parent(), nullptr);
+	CHECK_EQ(node->get_child_count(), 0);
+
+	// The tree must not process a node outside it.
+	SceneTree::get_singleton()->process(0);
+
+	// The deferred add suggested by the error works, and the child enters the tree with its parent.
+	node->call_deferred(SNAME("add_child"), node->added);
+	MessageQueue::get_singleton()->flush();
+	CHECK_EQ(node->added->get_parent(), node);
+	CHECK_FALSE(node->added->is_inside_tree());
+	node->add_enabled = false;
+	root->add_child(parent);
+	CHECK(node->added->is_inside_tree());
+	SceneTree::get_singleton()->process(0);
+
+	memdelete(parent);
+	memdelete(sibling);
+}
+
+TEST_CASE("[SceneTree][Node] Removing a child while the parent exits the tree") {
+	// Children have already exited when the parent's exit callbacks run, so removing one stays allowed.
+	Window *root = SceneTree::get_singleton()->get_root();
+	TestExitTreeNode *node = memnew(TestExitTreeNode);
+	Node *child = memnew(Node);
+	node->add_child(child);
+	node->existing_child = child;
+	node->remove_on_exit_notification = true;
+	root->add_child(node);
+
+	root->remove_child(node);
+
+	CHECK_FALSE(node->is_inside_tree());
+	CHECK_FALSE(child->is_inside_tree());
+	CHECK_EQ(child->get_parent(), nullptr);
+	CHECK_EQ(node->get_child_count(), 0);
+
+	memdelete(child);
+	memdelete(node);
 }
 
 } // namespace TestNode
