@@ -2333,6 +2333,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		OS::get_singleton()->_verbose_stdout = GLOBAL_GET("debug/settings/stdout/verbose_stdout");
 	}
 
+	{
+		// Per-node timings (Performance.get_node_timings()), also for exported projects: the setting, or GODOT_NODE_TIMINGS=1.
+		const bool node_timings_setting = GLOBAL_DEF("debug/settings/profiler/node_timings", false);
+		const String node_timings_env = OS::get_singleton()->get_environment("GODOT_NODE_TIMINGS");
+		performance->set_node_timings_enabled(node_timings_env.is_empty() ? node_timings_setting : node_timings_env.to_int() != 0);
+	}
+
 	register_early_core_singletons();
 	initialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 	register_core_extensions(); // core extensions must be registered after globals setup and before display
@@ -5050,6 +5057,37 @@ static uint64_t physics_process_max = 0;
 static uint64_t process_max = 0;
 static uint64_t navigation_process_max = 0;
 
+// Times the stages of Main::iteration() for Performance::get_node_timings(): each lap() gives the time since the
+// previous boundary to a stage, so consecutive stages cost one clock read each. Does nothing while node timings are off.
+class NodeTimingLaps {
+	bool active = false;
+	uint64_t last_usec = 0;
+
+public:
+	// Switched once per iteration, so a frame is timed whole or not at all.
+	explicit NodeTimingLaps(bool p_active) :
+			active(p_active) {}
+
+	_FORCE_INLINE_ void start(uint64_t p_now_usec) { last_usec = p_now_usec; }
+
+	_FORCE_INLINE_ void lap(Performance::NodeTimingStage p_stage) {
+		if (unlikely(active)) {
+			const uint64_t now_usec = OS::get_singleton()->get_ticks_usec();
+			performance->add_node_timing_stage(p_stage, now_usec - last_usec);
+			last_usec = now_usec;
+		}
+	}
+
+	// Leaves the time since the previous boundary out of every stage.
+	_FORCE_INLINE_ void skip() {
+		if (unlikely(active)) {
+			last_usec = OS::get_singleton()->get_ticks_usec();
+		}
+	}
+
+	_FORCE_INLINE_ bool is_active() const { return active; }
+};
+
 // Return false means iterating further, returning true means `OS::run`
 // will terminate the program. In case of failure, the OS exit code needs
 // to be set explicitly here (defaults to EXIT_SUCCESS).
@@ -5100,6 +5138,9 @@ bool Main::iteration() {
 
 	bool exit = false;
 
+	performance->begin_node_timings_frame(ticks);
+	NodeTimingLaps node_timing_laps(performance->is_node_timings_enabled());
+
 	// process all our active interfaces
 #ifndef XR_DISABLED
 	GodotProfileZoneGrouped(_profile_zone, "xr_server->_process");
@@ -5118,27 +5159,35 @@ bool Main::iteration() {
 		Engine::get_singleton()->_physics_frames++;
 
 		uint64_t physics_begin = OS::get_singleton()->get_ticks_usec();
+		node_timing_laps.start(physics_begin);
 
 		// Prepare the fixed timestep interpolated nodes BEFORE they are updated
 		// by the physics server, otherwise the current and previous transforms
 		// may be the same, and no interpolation takes place.
 		GodotProfileZoneGrouped(_physics_zone, "main loop iteration prepare");
 		OS::get_singleton()->get_main_loop()->iteration_prepare();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_INTERPOLATION);
 
 #ifndef PHYSICS_3D_DISABLED
 		GodotProfileZoneGrouped(_physics_zone, "PhysicsServer3D::sync");
 		PhysicsServer3D::get_singleton()->sync();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_SYNC);
 		PhysicsServer3D::get_singleton()->flush_queries();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_FLUSH_QUERIES);
 #endif // PHYSICS_3D_DISABLED
 
 #ifndef PHYSICS_2D_DISABLED
 		GodotProfileZoneGrouped(_physics_zone, "PhysicsServer2D::sync");
 		PhysicsServer2D::get_singleton()->sync();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_SYNC);
 		PhysicsServer2D::get_singleton()->flush_queries();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_FLUSH_QUERIES);
 #endif // PHYSICS_2D_DISABLED
 
 		GodotProfileZoneGrouped(_physics_zone, "physics_process");
-		if (OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale)) {
+		const bool physics_quit = OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale);
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_SCENE_TREE);
+		if (physics_quit) {
 #ifndef PHYSICS_3D_DISABLED
 			PhysicsServer3D::get_singleton()->end_sync();
 #endif // PHYSICS_3D_DISABLED
@@ -5165,8 +5214,10 @@ bool Main::iteration() {
 
 		navigation_process_ticks = MAX(navigation_process_ticks, OS::get_singleton()->get_ticks_usec() - navigation_begin); // keep the largest one for reference
 		navigation_process_max = MAX(OS::get_singleton()->get_ticks_usec() - navigation_begin, navigation_process_max);
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_NAVIGATION);
 
 		message_queue->flush();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_MESSAGE_QUEUE);
 #endif // !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
 
 #ifndef PHYSICS_3D_DISABLED
@@ -5180,14 +5231,22 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->end_sync();
 		PhysicsServer2D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_2D_DISABLED
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_STEP);
 
 		message_queue->flush();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_MESSAGE_QUEUE);
 
 		GodotProfileZoneGrouped(_profile_zone, "main loop iteration end");
 		OS::get_singleton()->get_main_loop()->iteration_end();
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PHYSICS_INTERPOLATION);
 
 		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
 		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
+
+		if (unlikely(node_timing_laps.is_active())) {
+			performance->add_node_timing_stage(Performance::NODE_TIMING_STAGE_PHYSICS_TICK, OS::get_singleton()->get_ticks_usec() - physics_begin);
+			performance->commit_node_timing_stages(true);
+		}
 
 		Engine::get_singleton()->_in_physics = false;
 	}
@@ -5197,12 +5256,15 @@ bool Main::iteration() {
 	}
 
 	uint64_t process_begin = OS::get_singleton()->get_ticks_usec();
+	node_timing_laps.start(process_begin);
 
 	GodotProfileZoneGrouped(_profile_zone, "process");
 	if (OS::get_singleton()->get_main_loop()->process(process_step * time_scale)) {
 		exit = true;
 	}
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PROCESS_SCENE_TREE);
 	message_queue->flush();
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PROCESS_MESSAGE_QUEUE);
 
 #ifndef NAVIGATION_2D_DISABLED
 	GodotProfileZoneGrouped(_profile_zone, "process 2D navigation");
@@ -5212,13 +5274,16 @@ bool Main::iteration() {
 	GodotProfileZoneGrouped(_profile_zone, "process 3D navigation");
 	NavigationServer3D::get_singleton()->process(process_step * time_scale);
 #endif // NAVIGATION_3D_DISABLED
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_PROCESS_NAVIGATION);
 
 	if (Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_SIMULATION);
 	}
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::sync");
+	node_timing_laps.skip();
 	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_RENDERING_SYNC);
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 #ifdef RD_ENABLED
@@ -5244,20 +5309,29 @@ bool Main::iteration() {
 		}
 	}
 
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_RENDERING_DRAW);
 	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;
 	process_max = MAX(process_ticks, process_max);
 	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks;
 
 	GodotProfileZoneGrouped(_profile_zone, "GDExtensionManager::frame");
+	node_timing_laps.skip();
 	GDExtensionManager::get_singleton()->frame();
 
 	GodotProfileZoneGrouped(_profile_zone, "ScriptServer::frame");
 	for (int i = 0; i < ScriptServer::get_language_count(); i++) {
 		ScriptServer::get_language(i)->frame();
 	}
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_SCRIPT_FRAME);
 
 	GodotProfileZoneGrouped(_profile_zone, "AudioServer::update");
 	AudioServer::get_singleton()->update();
+	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_AUDIO);
+
+	if (unlikely(node_timing_laps.is_active())) {
+		performance->add_node_timing_stage(Performance::NODE_TIMING_STAGE_FRAME, OS::get_singleton()->get_ticks_usec() - ticks);
+		performance->commit_node_timing_stages(false);
+	}
 
 	if (EngineDebugger::is_active()) {
 		EngineDebugger::get_singleton()->iteration(frame_time, process_ticks, physics_process_ticks, physics_step);
@@ -5284,6 +5358,7 @@ bool Main::iteration() {
 		performance->set_process_time(USEC_TO_SEC(process_max));
 		performance->set_physics_process_time(USEC_TO_SEC(physics_process_max));
 		performance->set_navigation_process_time(USEC_TO_SEC(navigation_process_max));
+		performance->close_node_timings_window();
 		process_max = 0;
 		physics_process_max = 0;
 		navigation_process_max = 0;

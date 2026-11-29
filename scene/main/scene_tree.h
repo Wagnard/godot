@@ -97,6 +97,43 @@ class SceneTree : public MainLoop {
 public:
 	typedef void (*IdleCallback)();
 
+	// Opt-in timings of the nodes' process notifications and of the tree's own per-frame work, read through
+	// Performance::get_node_timings(). Times are in microseconds.
+	struct NodeTiming {
+		uint64_t total_usec = 0;
+		uint64_t max_usec = 0;
+		uint32_t calls = 0;
+
+		_FORCE_INLINE_ void add(uint64_t p_usec) {
+			total_usec += p_usec;
+			max_usec = MAX(max_usec, p_usec);
+			calls++;
+		}
+		void merge(const NodeTiming &p_other) {
+			total_usec += p_other.total_usec;
+			max_usec = MAX(max_usec, p_other.max_usec);
+			calls += p_other.calls;
+		}
+	};
+
+	// The tree's own work around the nodes, once per frame (process) and per tick (physics).
+	enum NodeTimingStage {
+		NODE_TIMING_STAGE_NODES, // _process(): every node's (internal) process notifications, and the groups' deferred calls.
+		NODE_TIMING_STAGE_FRAME_SIGNAL, // MainLoop's script and the process_frame / physics_frame signals.
+		NODE_TIMING_STAGE_PICKING, // Physics picking of the viewports (physics only).
+		NODE_TIMING_STAGE_MESSAGE_QUEUE, // The tree's MessageQueue flushes (call_deferred).
+		NODE_TIMING_STAGE_TRANSFORMS, // Transform notifications and physics interpolation.
+		NODE_TIMING_STAGE_TIMERS_TWEENS, // SceneTreeTimers and Tweens.
+		NODE_TIMING_STAGE_DELETE_QUEUE, // queue_free().
+		NODE_TIMING_STAGE_MAX,
+	};
+
+	// One completed window, handed over by take_node_timings().
+	struct NodeTimingsWindow {
+		HashMap<ObjectID, NodeTiming> nodes[2]; // [0] process, [1] physics process.
+		NodeTiming stages[2][NODE_TIMING_STAGE_MAX]; // [0] process, [1] physics process.
+	};
+
 private:
 	CallQueue::Allocator *process_group_call_queue_allocator = nullptr;
 
@@ -109,7 +146,18 @@ private:
 		bool removed = false;
 		Node *owner = nullptr;
 		uint64_t last_pass = 0;
+		// Written only by the thread that processes this group, read by the main thread between frames.
+		HashMap<ObjectID, NodeTiming> node_timings[2];
 	};
+
+	// Changed only by the main thread between frames (set_node_timings_enabled()), read by the process threads.
+	bool node_timings_enabled = false;
+	NodeTimingsWindow node_timings_window; // Main thread: removed groups' nodes and the tree's stages.
+	uint64_t node_timing_stage_frame_usec[2][NODE_TIMING_STAGE_MAX] = {}; // Main thread: the current frame or tick.
+	uint32_t node_timing_stages_ran[2] = {}; // Main thread: a bit per stage that ran in the current frame or tick.
+	struct NodeTimingStageScope;
+	void _commit_node_timing_stages(bool p_physics);
+	void _take_group_node_timings(ProcessGroup *p_group);
 
 	struct ProcessGroupSort {
 		_FORCE_INLINE_ bool operator()(const ProcessGroup *p_left, const ProcessGroup *p_right) const;
@@ -240,6 +288,7 @@ private:
 	SceneTreeGroup *add_to_group(const StringName &p_group, Node *p_node);
 	void remove_from_group(const StringName &p_group, Node *p_node);
 
+	static void _notify_process(Node *p_node, bool p_physics);
 	void _process_group(ProcessGroup *p_group, bool p_physics);
 	void _process_groups_thread(uint32_t p_index, bool p_physics);
 	void _process(bool p_physics);
@@ -413,6 +462,12 @@ public:
 	int64_t get_frame() const;
 
 	int get_node_count() const;
+
+	// Node timings, driven by Performance. Main thread, between frames.
+	void set_node_timings_enabled(bool p_enabled);
+	bool is_node_timings_enabled() const { return node_timings_enabled; }
+	void take_node_timings(NodeTimingsWindow &r_window);
+	static const char *get_node_timing_stage_name(NodeTimingStage p_stage);
 
 	void queue_delete(RequiredParam<Object> p_object);
 

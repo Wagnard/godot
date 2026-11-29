@@ -33,7 +33,10 @@
 
 #include "core/config/engine.h"
 #include "core/object/class_db.h"
+#include "core/object/script_language.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
+#include "core/templates/local_vector.h"
 #include "core/variant/typed_array.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
@@ -64,8 +67,229 @@
 
 Performance *Performance::singleton = nullptr;
 
+struct Performance::NodeTimingsData {
+	struct Entry {
+		ObjectID id;
+		SceneTree::NodeTiming timing;
+	};
+	struct EntrySort {
+		_FORCE_INLINE_ bool operator()(const Entry &p_left, const Entry &p_right) const {
+			return p_left.timing.total_usec > p_right.timing.total_usec;
+		}
+	};
+
+	// The window being collected.
+	bool window_open = false;
+	uint64_t window_begin_usec = 0;
+	uint64_t stage_frame_usec[NODE_TIMING_STAGE_MAX] = {};
+	uint32_t stages_ran = 0; // A bit per stage that ran in the current frame or tick.
+	SceneTree::NodeTiming stages[NODE_TIMING_STAGE_MAX];
+	SceneTree::NodeTimingsWindow tree_window;
+
+	// The last completed window, nodes sorted by total time.
+	uint64_t last_window_usec = 0;
+	LocalVector<Entry> last_nodes[2];
+	SceneTree::NodeTiming last_stages[NODE_TIMING_STAGE_MAX];
+	SceneTree::NodeTiming last_tree_stages[2][SceneTree::NODE_TIMING_STAGE_MAX];
+};
+
+static const char *_node_timing_stage_names[Performance::NODE_TIMING_STAGE_MAX] = {
+	"frame",
+	"physics/tick",
+	"physics/interpolation",
+	"physics/sync",
+	"physics/flush_queries",
+	"physics/scene_tree",
+	"physics/navigation",
+	"physics/message_queue",
+	"physics/step",
+	"process/scene_tree",
+	"process/message_queue",
+	"process/navigation",
+	"process/rendering_sync",
+	"process/rendering_draw",
+	"process/script_frame",
+	"process/audio",
+};
+
+static SceneTree *_get_scene_tree() {
+	return Object::cast_to<SceneTree>(OS::get_singleton()->get_main_loop());
+}
+
+static Dictionary _node_timing_to_dict(const SceneTree::NodeTiming &p_timing, uint32_t p_frames) {
+	Dictionary entry;
+	entry["total_msec"] = p_timing.total_usec / 1000.0;
+	entry["avg_msec"] = p_timing.calls > 0 ? p_timing.total_usec / 1000.0 / p_timing.calls : 0.0;
+	entry["max_msec"] = p_timing.max_usec / 1000.0;
+	entry["calls"] = p_timing.calls;
+	entry["msec_per_frame"] = p_frames > 0 ? p_timing.total_usec / 1000.0 / p_frames : 0.0;
+	return entry;
+}
+
+static void _describe_node(ObjectID p_id, String &r_path, String &r_class, String &r_script) {
+	Node *node = ObjectDB::get_instance<Node>(p_id);
+	if (!node) {
+		r_path = "<freed>";
+		return;
+	}
+	r_path = node->is_inside_tree() ? String(node->get_path()) : String(node->get_name());
+	r_class = node->get_class();
+	Ref<Script> script = node->get_script();
+	if (script.is_valid()) {
+		r_script = script->get_path();
+	}
+}
+
+void Performance::set_node_timings_enabled(bool p_enabled) {
+	ERR_FAIL_COND_MSG(!Thread::is_main_thread(), "Node timings can only be switched from the main thread.");
+	node_timings_enabled = p_enabled;
+}
+
+void Performance::begin_node_timings_frame(uint64_t p_frame_begin_usec) {
+	SceneTree *tree = _get_scene_tree();
+	if (tree && tree->is_node_timings_enabled() != node_timings_enabled) {
+		tree->set_node_timings_enabled(node_timings_enabled);
+	}
+	if (node_timings_enabled && !node_timings->window_open) {
+		node_timings->window_open = true;
+		node_timings->window_begin_usec = p_frame_begin_usec;
+	}
+}
+
+void Performance::add_node_timing_stage(NodeTimingStage p_stage, uint64_t p_usec) {
+	node_timings->stage_frame_usec[p_stage] += p_usec;
+	node_timings->stages_ran |= 1u << p_stage;
+}
+
+void Performance::commit_node_timing_stages(bool p_physics) {
+	// A stage that ran counts as one call per frame (or tick), even if it took less than the clock's microsecond.
+	static_assert(NODE_TIMING_STAGE_MAX <= 32);
+	for (int i = 0; i < NODE_TIMING_STAGE_MAX; i++) {
+		const bool physics_stage = i >= NODE_TIMING_STAGE_PHYSICS_TICK && i <= NODE_TIMING_STAGE_PHYSICS_STEP;
+		if (physics_stage == p_physics && (node_timings->stages_ran & (1u << i))) {
+			node_timings->stages[i].add(node_timings->stage_frame_usec[i]);
+			node_timings->stage_frame_usec[i] = 0;
+			node_timings->stages_ran &= ~(1u << i);
+		}
+	}
+}
+
+void Performance::close_node_timings_window() {
+	NodeTimingsData &data = *node_timings;
+	if (!data.window_open) {
+		return;
+	}
+	data.window_open = false;
+	data.last_window_usec = OS::get_singleton()->get_ticks_usec() - data.window_begin_usec;
+
+	SceneTree *tree = _get_scene_tree();
+	if (tree) {
+		tree->take_node_timings(data.tree_window);
+	}
+	for (int i = 0; i < 2; i++) {
+		LocalVector<NodeTimingsData::Entry> &entries = data.last_nodes[i];
+		entries.clear();
+		entries.reserve(data.tree_window.nodes[i].size());
+		for (const KeyValue<ObjectID, SceneTree::NodeTiming> &E : data.tree_window.nodes[i]) {
+			entries.push_back({ E.key, E.value });
+		}
+		entries.sort_custom<NodeTimingsData::EntrySort>();
+		data.tree_window.nodes[i].clear();
+		for (int j = 0; j < SceneTree::NODE_TIMING_STAGE_MAX; j++) {
+			data.last_tree_stages[i][j] = data.tree_window.stages[i][j];
+		}
+	}
+	for (int i = 0; i < NODE_TIMING_STAGE_MAX; i++) {
+		data.last_stages[i] = data.stages[i];
+		data.stages[i] = SceneTree::NodeTiming();
+	}
+
+	if (OS::get_singleton()->is_stdout_verbose()) {
+		// One line per window, in milliseconds per frame (per tick for physics).
+		const uint32_t frames = data.last_stages[NODE_TIMING_STAGE_FRAME].calls;
+		const uint32_t ticks = data.last_stages[NODE_TIMING_STAGE_PHYSICS_TICK].calls;
+		String line = vformat("[node_timings] %d frames, %d physics ticks", frames, ticks);
+		const char *kinds[2] = { "process", "physics" };
+		for (int i = 0; i < 2; i++) {
+			const uint32_t per = i == 0 ? frames : ticks;
+			line += vformat(" | %s:", kinds[i]);
+			for (uint32_t j = 0; j < MIN(5u, data.last_nodes[i].size()); j++) {
+				String path, class_name, script;
+				_describe_node(data.last_nodes[i][j].id, path, class_name, script);
+				line += vformat(" %s %.3f (max %.3f)", path, per > 0 ? data.last_nodes[i][j].timing.total_usec / 1000.0 / per : 0.0, data.last_nodes[i][j].timing.max_usec / 1000.0);
+			}
+		}
+		line += " | stages:";
+		for (int i = 0; i < NODE_TIMING_STAGE_MAX; i++) {
+			const bool physics_stage = i >= NODE_TIMING_STAGE_PHYSICS_TICK && i <= NODE_TIMING_STAGE_PHYSICS_STEP;
+			const uint32_t per = physics_stage ? ticks : frames;
+			if (data.last_stages[i].calls > 0 && per > 0) {
+				line += vformat(" %s %.3f", _node_timing_stage_names[i], data.last_stages[i].total_usec / 1000.0 / per);
+			}
+		}
+		print_line(line);
+	}
+}
+
+Dictionary Performance::get_node_timings(int p_max_entries) const {
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), Dictionary(), "Node timings can only be read from the main thread.");
+	const NodeTimingsData &data = *node_timings;
+	const uint32_t frames = data.last_stages[NODE_TIMING_STAGE_FRAME].calls;
+	const uint32_t ticks = data.last_stages[NODE_TIMING_STAGE_PHYSICS_TICK].calls;
+
+	Dictionary result;
+	result["window_msec"] = data.last_window_usec / 1000.0;
+	result["frames"] = frames;
+	result["physics_frames"] = ticks;
+
+	const char *kinds[2] = { "process", "physics" };
+	for (int i = 0; i < 2; i++) {
+		const uint32_t per = i == 0 ? frames : ticks;
+		const LocalVector<NodeTimingsData::Entry> &entries = data.last_nodes[i];
+		const uint32_t count = p_max_entries > 0 ? MIN((uint32_t)p_max_entries, entries.size()) : entries.size();
+		Array list;
+		list.resize(count);
+		for (uint32_t j = 0; j < count; j++) {
+			Dictionary entry = _node_timing_to_dict(entries[j].timing, per);
+			String path, class_name, script;
+			_describe_node(entries[j].id, path, class_name, script);
+			entry["path"] = path;
+			entry["class"] = class_name;
+			entry["script"] = script;
+			entry["id"] = (int64_t)(uint64_t)entries[j].id;
+			list[j] = entry;
+		}
+		result[kinds[i]] = list;
+	}
+
+	// In the order of the frame. Physics stages are per tick.
+	Dictionary stages;
+	for (int i = 0; i < NODE_TIMING_STAGE_MAX; i++) {
+		const bool physics_stage = i >= NODE_TIMING_STAGE_PHYSICS_TICK && i <= NODE_TIMING_STAGE_PHYSICS_STEP;
+		if (data.last_stages[i].calls > 0) {
+			stages[_node_timing_stage_names[i]] = _node_timing_to_dict(data.last_stages[i], physics_stage ? ticks : frames);
+		}
+		const int tree_kind = i == NODE_TIMING_STAGE_PHYSICS_SCENE_TREE ? 1 : (i == NODE_TIMING_STAGE_PROCESS_SCENE_TREE ? 0 : -1);
+		if (tree_kind >= 0) {
+			for (int j = 0; j < SceneTree::NODE_TIMING_STAGE_MAX; j++) {
+				if (data.last_tree_stages[tree_kind][j].calls > 0) {
+					const String name = vformat("%s/%s", _node_timing_stage_names[i], SceneTree::get_node_timing_stage_name((SceneTree::NodeTimingStage)j));
+					stages[name] = _node_timing_to_dict(data.last_tree_stages[tree_kind][j], tree_kind == 1 ? ticks : frames);
+				}
+			}
+		}
+	}
+	result["stages"] = stages;
+	return result;
+}
+
 void Performance::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_node_timings_enabled", "enabled"), &Performance::set_node_timings_enabled);
+	ClassDB::bind_method(D_METHOD("is_node_timings_enabled"), &Performance::is_node_timings_enabled);
+	ClassDB::bind_method(D_METHOD("get_node_timings", "max_entries"), &Performance::get_node_timings, DEFVAL(10));
 	ClassDB::bind_method(D_METHOD("get_monitor", "monitor"), &Performance::get_monitor);
+
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "node_timings_enabled"), "set_node_timings_enabled", "is_node_timings_enabled");
 	ClassDB::bind_method(D_METHOD("add_custom_monitor", "id", "callable", "arguments", "type"), &Performance::add_custom_monitor, DEFVAL(Array()), DEFVAL(MONITOR_TYPE_QUANTITY));
 	ClassDB::bind_method(D_METHOD("remove_custom_monitor", "id"), &Performance::remove_custom_monitor);
 	ClassDB::bind_method(D_METHOD("has_custom_monitor", "id"), &Performance::has_custom_monitor);
@@ -627,7 +851,15 @@ Performance::Performance() {
 	_physics_process_time = 0;
 	_navigation_process_time = 0;
 	_monitor_modification_time = 0;
+	node_timings = memnew(NodeTimingsData);
 	singleton = this;
+}
+
+Performance::~Performance() {
+	memdelete(node_timings);
+	if (singleton == this) {
+		singleton = nullptr;
+	}
 }
 
 Performance::MonitorCall::MonitorCall(Performance::MonitorType p_type, const Callable &p_callable, const Vector<Variant> &p_arguments) {

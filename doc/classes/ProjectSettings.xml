@@ -736,6 +736,9 @@
 		<member name="debug/settings/profiler/max_timestamp_query_elements" type="int" setter="" getter="" default="256">
 			Maximum number of timestamp query elements allowed per frame for visual profiling.
 		</member>
+		<member name="debug/settings/profiler/node_timings" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], [member Performance.node_timings_enabled] is enabled at startup, also in exported projects. The [code]GODOT_NODE_TIMINGS[/code] environment variable, when set, overrides this setting.
+		</member>
 		<member name="debug/settings/stdout/print_fps" type="bool" setter="" getter="" default="false">
 			Print frames per second to standard output every second.
 		</member>

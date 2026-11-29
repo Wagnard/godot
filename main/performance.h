@@ -60,7 +60,43 @@ class Performance : public Object {
 	double _physics_process_time;
 	double _navigation_process_time;
 
+	// Node timings: see get_node_timings().
+	bool node_timings_enabled = false;
+	struct NodeTimingsData;
+	NodeTimingsData *node_timings = nullptr;
+
 public:
+	// Main::iteration()'s own stages, next to SceneTree's (SceneTree::NodeTimingStage).
+	enum NodeTimingStage {
+		NODE_TIMING_STAGE_FRAME, // The whole iteration, physics ticks included, until the frame delay.
+		NODE_TIMING_STAGE_PHYSICS_TICK, // One whole physics tick.
+		NODE_TIMING_STAGE_PHYSICS_INTERPOLATION, // MainLoop::iteration_prepare() / iteration_end().
+		NODE_TIMING_STAGE_PHYSICS_SYNC, // PhysicsServer*D::sync().
+		NODE_TIMING_STAGE_PHYSICS_FLUSH_QUERIES, // PhysicsServer*D::flush_queries(): body state callbacks, area and contact signals.
+		NODE_TIMING_STAGE_PHYSICS_SCENE_TREE, // MainLoop::physics_process(): the nodes' physics process and the tree's own work.
+		NODE_TIMING_STAGE_PHYSICS_NAVIGATION, // NavigationServer*D::physics_process().
+		NODE_TIMING_STAGE_PHYSICS_MESSAGE_QUEUE, // Main's MessageQueue flushes in the tick.
+		NODE_TIMING_STAGE_PHYSICS_STEP, // PhysicsServer*D::end_sync() and step().
+		NODE_TIMING_STAGE_PROCESS_SCENE_TREE, // MainLoop::process(): the nodes' process and the tree's own work.
+		NODE_TIMING_STAGE_PROCESS_MESSAGE_QUEUE, // Main's MessageQueue flush after process.
+		NODE_TIMING_STAGE_PROCESS_NAVIGATION, // NavigationServer*D::process().
+		NODE_TIMING_STAGE_RENDERING_SYNC, // RenderingServer::sync().
+		NODE_TIMING_STAGE_RENDERING_DRAW, // RenderingServer::draw().
+		NODE_TIMING_STAGE_SCRIPT_FRAME, // GDExtensionManager::frame() and the script languages' frame().
+		NODE_TIMING_STAGE_AUDIO, // AudioServer::update().
+		NODE_TIMING_STAGE_MAX,
+	};
+
+	void set_node_timings_enabled(bool p_enabled);
+	_FORCE_INLINE_ bool is_node_timings_enabled() const { return node_timings_enabled; }
+	Dictionary get_node_timings(int p_max_entries = 10) const;
+
+	// Called by Main::iteration(), on the main thread.
+	void begin_node_timings_frame(uint64_t p_frame_begin_usec);
+	void add_node_timing_stage(NodeTimingStage p_stage, uint64_t p_usec);
+	void commit_node_timing_stages(bool p_physics);
+	void close_node_timings_window();
+
 	enum Monitor {
 		TIME_FPS,
 		TIME_PROCESS,
@@ -158,6 +194,7 @@ public:
 	static Performance *get_singleton() { return singleton; }
 
 	Performance();
+	~Performance();
 
 private:
 	class MonitorCall {

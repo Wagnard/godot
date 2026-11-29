@@ -627,6 +627,27 @@ void SceneTree::client_physics_interpolation_remove_node_3d(SelfList<Node3D> *p_
 }
 #endif
 
+// Adds the span of the tree's own work it covers to the current frame's (or tick's) stage, when node timings are on.
+struct SceneTree::NodeTimingStageScope {
+	SceneTree *tree;
+	const int physics;
+	const NodeTimingStage stage;
+	const uint64_t begin;
+
+	NodeTimingStageScope(SceneTree *p_tree, bool p_physics, NodeTimingStage p_stage) :
+			tree(unlikely(p_tree->node_timings_enabled) ? p_tree : nullptr),
+			physics(p_physics ? 1 : 0),
+			stage(p_stage),
+			begin(tree ? OS::get_singleton()->get_ticks_usec() : 0) {}
+
+	~NodeTimingStageScope() {
+		if (unlikely(tree)) {
+			tree->node_timing_stage_frame_usec[physics][stage] += OS::get_singleton()->get_ticks_usec() - begin;
+			tree->node_timing_stages_ran[physics] |= 1u << stage;
+		}
+	}
+};
+
 void SceneTree::iteration_prepare() {
 	if (_physics_interpolation_enabled) {
 		// Make sure any pending transforms from the last tick / frame
@@ -640,33 +661,59 @@ void SceneTree::iteration_prepare() {
 bool SceneTree::physics_process(double p_time) {
 	current_frame++;
 
-	flush_transform_notifications();
-
-	if (MainLoop::physics_process(p_time)) {
-		_quit = true;
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_TRANSFORMS);
+		flush_transform_notifications();
 	}
-	physics_process_time = p_time;
 
-	emit_signal(SNAME("physics_frame"));
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_FRAME_SIGNAL);
+		if (MainLoop::physics_process(p_time)) {
+			_quit = true;
+		}
+		physics_process_time = p_time;
+
+		emit_signal(SNAME("physics_frame"));
+	}
 
 #if !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
-	call_group(SNAME("_picking_viewports"), SNAME("_process_picking"));
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_PICKING);
+		call_group(SNAME("_picking_viewports"), SNAME("_process_picking"));
+	}
 #endif // !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
 
-	_process(true);
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_NODES);
+		_process(true);
+	}
 
 	_flush_ugc();
-	MessageQueue::get_singleton()->flush(); //small little hack
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_MESSAGE_QUEUE);
+		MessageQueue::get_singleton()->flush(); //small little hack
+	}
 
-	process_timers(p_time, true); //go through timers
-	process_tweens(p_time, true);
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_TIMERS_TWEENS);
+		process_timers(p_time, true); //go through timers
+		process_tweens(p_time, true);
+	}
 
-	flush_transform_notifications();
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_TRANSFORMS);
+		flush_transform_notifications();
+	}
 
-	// This should happen last because any processing that deletes something beforehand might expect the object to be removed in the same frame.
-	_flush_delete_queue();
+	{
+		NodeTimingStageScope stage_scope(this, true, NODE_TIMING_STAGE_DELETE_QUEUE);
+		// This should happen last because any processing that deletes something beforehand might expect the object to be removed in the same frame.
+		_flush_delete_queue();
+	}
 
 	_call_idle_callbacks();
+
+	_commit_node_timing_stages(true);
 
 	return _quit;
 }
@@ -689,6 +736,7 @@ void SceneTree::iteration_end() {
 bool SceneTree::process(double p_time) {
 	// First pass of scene tree fixed timestep interpolation.
 	if (get_scene_tree_fti().is_enabled()) {
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
 		// Special, we need to ensure RenderingServer is up to date
 		// with *all* the pending xforms *before* updating it during
 		// the FTI update.
@@ -698,8 +746,11 @@ bool SceneTree::process(double p_time) {
 		get_scene_tree_fti().frame_update(get_root(), true);
 	}
 
-	if (MainLoop::process(p_time)) {
-		_quit = true;
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_FRAME_SIGNAL);
+		if (MainLoop::process(p_time)) {
+			_quit = true;
+		}
 	}
 
 	process_time = p_time;
@@ -711,29 +762,56 @@ bool SceneTree::process(double p_time) {
 		}
 	}
 
-	emit_signal(SNAME("process_frame"));
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_FRAME_SIGNAL);
+		emit_signal(SNAME("process_frame"));
+	}
 
-	MessageQueue::get_singleton()->flush(); //small little hack
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_MESSAGE_QUEUE);
+		MessageQueue::get_singleton()->flush(); //small little hack
+	}
 
-	flush_transform_notifications();
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
+		flush_transform_notifications();
+	}
 
-	_process(false);
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_NODES);
+		_process(false);
+	}
 
 	_flush_ugc();
-	MessageQueue::get_singleton()->flush(); //small little hack
-	flush_transform_notifications(); //transforms after world update, to avoid unnecessary enter/exit notifications
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_MESSAGE_QUEUE);
+		MessageQueue::get_singleton()->flush(); //small little hack
+	}
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
+		flush_transform_notifications(); //transforms after world update, to avoid unnecessary enter/exit notifications
+	}
 
 	if (unlikely(pending_new_scene_id.is_valid())) {
 		_flush_scene_change();
 	}
 
-	process_timers(p_time, false); //go through timers
-	process_tweens(p_time, false);
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TIMERS_TWEENS);
+		process_timers(p_time, false); //go through timers
+		process_tweens(p_time, false);
+	}
 
-	flush_transform_notifications(); // Additional transforms after timers update.
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
+		flush_transform_notifications(); // Additional transforms after timers update.
+	}
 
-	// This should happen last because any processing that deletes something beforehand might expect the object to be removed in the same frame.
-	_flush_delete_queue();
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_DELETE_QUEUE);
+		// This should happen last because any processing that deletes something beforehand might expect the object to be removed in the same frame.
+		_flush_delete_queue();
+	}
 
 	_flush_accessibility_changes();
 
@@ -779,14 +857,19 @@ bool SceneTree::process(double p_time) {
 #endif // _3D_DISABLED
 #endif // TOOLS_ENABLED
 
-	// Second pass of scene tree fixed timestep interpolation.
-	// ToDo: Possibly needs another flush_transform_notifications here
-	// depending on whether there are side effects to _call_idle_callbacks().
-	get_scene_tree_fti().frame_update(get_root(), false);
+	{
+		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
+		// Second pass of scene tree fixed timestep interpolation.
+		// ToDo: Possibly needs another flush_transform_notifications here
+		// depending on whether there are side effects to _call_idle_callbacks().
+		get_scene_tree_fti().frame_update(get_root(), false);
 
-	if (_physics_interpolation_enabled) {
-		RenderingServer::get_singleton()->pre_draw(true);
+		if (_physics_interpolation_enabled) {
+			RenderingServer::get_singleton()->pre_draw(true);
+		}
 	}
+
+	_commit_node_timing_stages(false);
 
 	return _quit;
 }
@@ -1190,6 +1273,24 @@ bool SceneTree::is_suspended() const {
 	return suspended;
 }
 
+_FORCE_INLINE_ void SceneTree::_notify_process(Node *p_node, bool p_physics) {
+	if (p_physics) {
+		if (p_node->is_physics_processing_internal()) {
+			p_node->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
+		}
+		if (p_node->is_physics_processing()) {
+			p_node->notification(Node::NOTIFICATION_PHYSICS_PROCESS);
+		}
+	} else {
+		if (p_node->is_processing_internal()) {
+			p_node->notification(Node::NOTIFICATION_INTERNAL_PROCESS);
+		}
+		if (p_node->is_processing()) {
+			p_node->notification(Node::NOTIFICATION_PROCESS);
+		}
+	}
+}
+
 void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 	// When reading this function, keep in mind that this code must work in a way where
 	// if any node is removed, this needs to continue working.
@@ -1219,36 +1320,100 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 	uint32_t node_count = nodes_copy.size();
 	Node **nodes_ptr = (Node **)nodes_copy.ptr(); // Force cast, pointer will not change.
 
-	for (uint32_t i = 0; i < node_count; i++) {
-		Node *n = nodes_ptr[i];
-		if (nodes_removed_on_group_call.has(n)) {
-			// Node may have been removed during process, skip it.
-			// Keep in mind removals can only happen on the main thread.
-			continue;
-		}
+	if (unlikely(node_timings_enabled)) {
+		// Same loop, timing each node's notifications. The group is processed by one thread at a time, so its
+		// accumulators need no lock. A node can free itself in its notifications: key by ObjectID, read before.
+		HashMap<ObjectID, NodeTiming> &timings = p_group->node_timings[p_physics ? 1 : 0];
+		for (uint32_t i = 0; i < node_count; i++) {
+			Node *n = nodes_ptr[i];
+			if (nodes_removed_on_group_call.has(n)) {
+				continue;
+			}
 
-		if (!n->can_process() || !n->is_inside_tree()) {
-			continue;
-		}
+			if (!n->can_process() || !n->is_inside_tree()) {
+				continue;
+			}
 
-		if (p_physics) {
-			if (n->is_physics_processing_internal()) {
-				n->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
+			const ObjectID id = n->get_instance_id();
+			const uint64_t begin = OS::get_singleton()->get_ticks_usec();
+			_notify_process(n, p_physics);
+			timings[id].add(OS::get_singleton()->get_ticks_usec() - begin);
+		}
+	} else {
+		for (uint32_t i = 0; i < node_count; i++) {
+			Node *n = nodes_ptr[i];
+			if (nodes_removed_on_group_call.has(n)) {
+				// Node may have been removed during process, skip it.
+				// Keep in mind removals can only happen on the main thread.
+				continue;
 			}
-			if (n->is_physics_processing()) {
-				n->notification(Node::NOTIFICATION_PHYSICS_PROCESS);
+
+			if (!n->can_process() || !n->is_inside_tree()) {
+				continue;
 			}
-		} else {
-			if (n->is_processing_internal()) {
-				n->notification(Node::NOTIFICATION_INTERNAL_PROCESS);
-			}
-			if (n->is_processing()) {
-				n->notification(Node::NOTIFICATION_PROCESS);
-			}
+
+			_notify_process(n, p_physics);
 		}
 	}
 
 	p_group->call_queue.flush(); // Flush messages also after processing (for potential deferred calls).
+}
+
+void SceneTree::_take_group_node_timings(ProcessGroup *p_group) {
+	for (int i = 0; i < 2; i++) {
+		for (const KeyValue<ObjectID, NodeTiming> &E : p_group->node_timings[i]) {
+			node_timings_window.nodes[i][E.key].merge(E.value);
+		}
+		p_group->node_timings[i].clear();
+	}
+}
+
+void SceneTree::_commit_node_timing_stages(bool p_physics) {
+	if (likely(!node_timings_enabled)) {
+		return;
+	}
+	// A stage that ran counts as one call per frame (or tick), even if it took less than the clock's microsecond.
+	const int physics = p_physics ? 1 : 0;
+	for (int i = 0; i < NODE_TIMING_STAGE_MAX; i++) {
+		if (node_timing_stages_ran[physics] & (1u << i)) {
+			node_timings_window.stages[physics][i].add(node_timing_stage_frame_usec[physics][i]);
+			node_timing_stage_frame_usec[physics][i] = 0;
+		}
+	}
+	node_timing_stages_ran[physics] = 0;
+}
+
+void SceneTree::set_node_timings_enabled(bool p_enabled) {
+	ERR_FAIL_COND_MSG(!Thread::is_main_thread(), "Node timings can only be switched from the main thread.");
+	node_timings_enabled = p_enabled;
+}
+
+void SceneTree::take_node_timings(NodeTimingsWindow &r_window) {
+	ERR_FAIL_COND_MSG(!Thread::is_main_thread(), "Node timings can only be taken from the main thread.");
+	for (ProcessGroup *pg : process_groups) {
+		_take_group_node_timings(pg);
+	}
+	for (int i = 0; i < 2; i++) {
+		r_window.nodes[i] = std::move(node_timings_window.nodes[i]); // Leaves the tree's map empty.
+		for (int j = 0; j < NODE_TIMING_STAGE_MAX; j++) {
+			r_window.stages[i][j] = node_timings_window.stages[i][j];
+			node_timings_window.stages[i][j] = NodeTiming();
+		}
+	}
+}
+
+const char *SceneTree::get_node_timing_stage_name(NodeTimingStage p_stage) {
+	static const char *names[NODE_TIMING_STAGE_MAX] = {
+		"nodes",
+		"frame_signal",
+		"picking",
+		"message_queue",
+		"transforms",
+		"timers_tweens",
+		"delete_queue",
+	};
+	ERR_FAIL_INDEX_V(p_stage, NODE_TIMING_STAGE_MAX, "");
+	return names[p_stage];
 }
 
 void SceneTree::_process_groups_thread(uint32_t p_index, bool p_physics) {
@@ -1267,6 +1432,7 @@ void SceneTree::_process(bool p_physics) {
 
 			for (uint32_t i = 0; i < pg_count; i++) {
 				if (pg_ptr[i]->removed) {
+					_take_group_node_timings(pg_ptr[i]); // Keep the window's timings of its nodes.
 					// Replace removed with last.
 					pg_ptr[i] = pg_ptr[pg_count - 1];
 					// Retry

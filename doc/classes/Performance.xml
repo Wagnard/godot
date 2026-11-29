@@ -113,6 +113,46 @@
 				Returns the last tick in which custom monitor was added/removed (in microseconds since the engine started). This is set to [method Time.get_ticks_usec] when the monitor is updated.
 			</description>
 		</method>
+		<method name="get_node_timings" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="max_entries" type="int" default="10" />
+			<description>
+				Returns the timings of the last completed one-second window while [member node_timings_enabled] is [code]true[/code], or an empty window. Unlike the script profiler, this times every node, whatever its language (GDScript, C#, GDExtension) or its built-in internal processing, in debug and release builds. The dictionary holds:
+				- [code]"window_msec"[/code]: the duration of the window, in milliseconds.
+				- [code]"frames"[/code] and [code]"physics_frames"[/code]: the number of process frames and physics ticks in the window.
+				- [code]"process"[/code] and [code]"physics"[/code]: an [Array] of the [param max_entries] nodes that spent the most time in their process and physics process notifications ([constant Node.NOTIFICATION_PROCESS] and [constant Node.NOTIFICATION_INTERNAL_PROCESS], or their physics equivalents), most expensive first. All the nodes are returned if [param max_entries] is [code]0[/code] or less. Each entry has [code]"path"[/code], [code]"class"[/code], [code]"script"[/code] (the script's resource path, or empty), [code]"id"[/code] (the node's instance ID), and the timing keys below. A node freed during the window keeps its timings, with [code]"path"[/code] set to [code]"&lt;freed&gt;"[/code].
+				- [code]"stages"[/code]: a [Dictionary] of the engine's own work in each frame, by stage name, in the order of the frame: [code]"frame"[/code] (the whole iteration), [code]"physics/tick"[/code], [code]"physics/sync"[/code], [code]"physics/flush_queries"[/code] (body state callbacks, area and contact signals), [code]"physics/scene_tree"[/code] and its parts (such as [code]"physics/scene_tree/nodes"[/code], [code]"physics/scene_tree/message_queue"[/code] or [code]"physics/scene_tree/timers_tweens"[/code]), [code]"physics/navigation"[/code], [code]"physics/step"[/code], [code]"process/scene_tree"[/code] and its parts, [code]"process/navigation"[/code], [code]"process/rendering_sync"[/code], [code]"process/rendering_draw"[/code], [code]"process/script_frame"[/code], [code]"process/audio"[/code], and others. Stages that did not run are left out.
+				The timing keys are [code]"total_msec"[/code], [code]"avg_msec"[/code] and [code]"max_msec"[/code] (per call), [code]"calls"[/code], and [code]"msec_per_frame"[/code] (the total divided by the window's frames, or by its physics ticks for physics nodes and [code]"physics/*"[/code] stages). A node is called once per frame in which it processed. A stage's call covers all its work in one frame or tick.
+				[codeblocks]
+				[gdscript]
+				func _ready():
+					Performance.node_timings_enabled = true
+
+				func _on_overlay_timer_timeout():
+					var timings = Performance.get_node_timings(5)
+					for entry in timings["physics"]:
+						print("%s: %.3f ms per tick (max %.3f ms)" % [entry["path"], entry["msec_per_frame"], entry["max_msec"]])
+					print("Physics step: %.3f ms" % timings["stages"].get("physics/step", {}).get("msec_per_frame", 0.0))
+				[/gdscript]
+				[csharp]
+				public override void _Ready()
+				{
+					Performance.NodeTimingsEnabled = true;
+				}
+
+				private void OnOverlayTimerTimeout()
+				{
+					var timings = Performance.GetNodeTimings(5);
+					foreach (Godot.Collections.Dictionary entry in timings["physics"].AsGodotArray())
+					{
+						GD.Print($"{entry["path"]}: {(double)entry["msec_per_frame"]:F3} ms per tick (max {(double)entry["max_msec"]:F3} ms)");
+					}
+				}
+				[/csharp]
+				[/codeblocks]
+				[b]Note:[/b] The window closes every second, like the built-in time monitors. Each node costs two clock reads per frame while the timings are enabled, and nothing measurable while they are disabled. Call it from the main thread.
+			</description>
+		</method>
 		<method name="has_custom_monitor">
 			<return type="bool" />
 			<param index="0" name="id" type="StringName" />
@@ -128,6 +168,11 @@
 			</description>
 		</method>
 	</methods>
+	<members>
+		<member name="node_timings_enabled" type="bool" setter="set_node_timings_enabled" getter="is_node_timings_enabled" default="false">
+			If [code]true[/code], the engine times each node's process and physics process notifications and its own stages in each frame, for [method get_node_timings]. Takes effect at the next frame. Its value at startup comes from [member ProjectSettings.debug/settings/profiler/node_timings], or from the [code]GODOT_NODE_TIMINGS[/code] environment variable when set ([code]1[/code] to enable, [code]0[/code] to disable). With [code]--verbose[/code], a summary line is also printed every second.
+		</member>
+	</members>
 	<constants>
 		<constant name="TIME_FPS" value="0" enum="Monitor">
 			The number of frames rendered in the last second. This metric is only updated once per second, even if queried more often. [i]Higher is better.[/i]
