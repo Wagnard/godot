@@ -85,9 +85,9 @@ layout(binding = 0) uniform sampler2DArray src_rt;
 layout(binding = 0) uniform sampler2D src_rt;
 #endif
 
-#ifdef UI_ALPHA
-// Frame generation's UI alpha (DLSS-G): src_rt is the render target with its canvas, pre_ui_rt the
-// same render target captured before it.
+#if defined(UI_ALPHA) || defined(UI_ALPHA_CHANGED)
+// Frame generation's UI alpha (DLSS-G): src_rt is the render target with its canvas, pre_ui_rt the same render
+// target captured before it.
 layout(binding = 1) uniform sampler2D pre_ui_rt;
 #endif
 
@@ -122,10 +122,30 @@ vec3 screen_space_dither(vec2 frag_coord) {
 }
 
 void main() {
+#if defined(UI_ALPHA) || defined(UI_ALPHA_CHANGED)
+	// Final = UI + (1 - alpha) * HUD-less, alpha 0 where there is no UI (Streamline ProgrammingGuideDLSS_G.md, 5.1).
+	// Where the canvas left the pixel as it was, there is none: 0, which also leaves out what writes alpha without
+	// covering anything (an additive draw, blend_add: its alpha accumulates as src * src while its color only adds).
+	vec4 with_ui = texture(src_rt, uv);
+	if (all(equal(with_ui.rgb, texture(pre_ui_rt, uv).rgb))) {
+		color = vec4(0.0);
+		return;
+	}
 #ifdef UI_ALPHA
-	// 1 wherever the canvas changed the pixel, 0 elsewhere, so Final = UI + (1 - alpha) * HUD-less holds exactly,
-	// as DLSS-G requires. Behind a translucent UI the scene is treated as UI.
-	color = vec4(any(notEqual(texture(src_rt, uv).rgb, texture(pre_ui_rt, uv).rgb)) ? 1.0 : 0.0);
+	// Elsewhere the UI's coverage: the render target's alpha, which the canvas's own blending accumulated from 0
+	// (RendererCompositorRD::capture_hudless()).
+	color = vec4(clamp(with_ui.a, 0.0, 1.0));
+#else
+	// A transparent render target, whose alpha is its content: the whole pixel. Behind a translucent UI the scene is
+	// then treated as UI.
+	color = vec4(1.0);
+#endif
+	return;
+#endif
+
+#ifdef SOURCE_ALPHA
+	// The alpha of src_rt in every channel: the blends of BLIT_MODE_ALPHA_CLEAR and BLIT_MODE_ALPHA_RESTORE.
+	color = vec4(texture(src_rt, uv).a);
 	return;
 #endif
 

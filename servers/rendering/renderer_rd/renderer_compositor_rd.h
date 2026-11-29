@@ -66,7 +66,10 @@ protected:
 		BLIT_MODE_USE_LAYER,
 		BLIT_MODE_LENS,
 		BLIT_MODE_NORMAL_ALPHA,
-		BLIT_MODE_UI_ALPHA, // Frame generation's UI alpha, see _blit_hudless().
+		BLIT_MODE_UI_ALPHA, // Frame generation's UI alpha: the canvas's coverage where it changed the frame, see capture_hudless().
+		BLIT_MODE_UI_ALPHA_CHANGED, // The same for a transparent render target: 1 where the canvas changed it.
+		BLIT_MODE_ALPHA_CLEAR, // Writes 0 to the target's alpha only.
+		BLIT_MODE_ALPHA_RESTORE, // Composites the source's alpha under the target's (alpha only), see _restore_hudless_alpha().
 		BLIT_MODE_MAX
 	};
 
@@ -122,15 +125,22 @@ protected:
 		uint32_t screen_index = 0;
 		RID screen; // screens[screen_index], this frame's.
 		RID screen_framebuffer;
-		RID ui_alpha; // Back-buffer-sized R16F: 1 where the canvas changed the frame (DLSS-G's UI alpha).
+		RID ui_alpha; // Back-buffer-sized R16F: DLSS-G's UI alpha.
 		RID ui_alpha_framebuffer;
-		RID ui_alpha_uniform_set; // (render target with canvas, pre_ui).
+		RID ui_alpha_uniform_set; // (render target with its canvas, pre_ui).
 		RID ui_alpha_source; // The render target texture ui_alpha_uniform_set reads.
+		BlitMode ui_alpha_mode = BLIT_MODE_UI_ALPHA; // The mode ui_alpha_uniform_set was made for.
+		// The captured render target's alpha was set to 0 after the pre_ui copy, so it holds the canvas's coverage
+		// until _restore_hudless_alpha() puts it back. Opaque render targets only.
+		bool coverage = false;
 	} hudless;
 
 	void _free_hudless();
 	void _free_hudless_screens();
 	void _blit_hudless(DisplayServerEnums::WindowID p_screen, BlitMode p_mode);
+	void _restore_hudless_alpha();
+	static BlitPushConstant _whole_target_blit_push_constant();
+	void _fill_blit_push_constant(const RenderingServerTypes::BlitToScreen &p_render_target, DisplayServerEnums::WindowID p_screen, RD::ColorSpace p_color_space, float p_reference_multiplier, float p_output_max_value);
 	static void _hudless_ready_callback(RenderingDeviceDriver *, RDD::CommandBufferID, void *) {}
 
 	double time = 0.0;
