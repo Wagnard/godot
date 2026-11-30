@@ -643,11 +643,12 @@ public:
 	// that writes the hit's distance only and hit group 0's any-hit, the generic alpha test, instead of the material's own
 	// hit group; a procedural slot's own (an AABB needs its intersection shader). The ray types adjacent per instance, as
 	// the DXR spec lays them out. rendering/pathtracing/use_simple_shadows (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED) traces its
-	// shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances (nrd_sigma_occluder_distance()); the variants
-	// without SER their motion rays (rt_motion_trace(): the primary motion vectors, which a SER variant takes from the camera
-	// ray's hit object). The other variants have one record per slot, as before.
+	// shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances (nrd_sigma_occluder_distance()); Ray
+	// Reconstruction (RT_FLAG_DLSS_RR_ENABLED) its reflection rays (rt_specular_trace(): the specular hit distance and
+	// motion vectors); the variants without SER their motion rays (rt_motion_trace(): the primary motion vectors, which a SER
+	// variant takes from the camera ray's hit object). The other variants have one record per slot, as before.
 	static constexpr uint32_t hit_sbt_records_per_slot(uint32_t p_rt_flags) {
-		return ((p_rt_flags & (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED | RT_FLAG_NRD_ENABLED)) || !(p_rt_flags & RT_FLAG_SER_ENABLED)) ? 2u : 1u;
+		return ((p_rt_flags & (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED | RT_FLAG_NRD_ENABLED | RT_FLAG_DLSS_RR_ENABLED)) || !(p_rt_flags & RT_FLAG_SER_ENABLED)) ? 2u : 1u;
 	}
 	RID get_pipeline_base_shader(uint32_t p_rt_flags) { return ensure_pipeline_bundle(p_rt_flags).base_shader; }
 

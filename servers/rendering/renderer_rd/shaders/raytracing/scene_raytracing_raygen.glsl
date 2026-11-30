@@ -314,26 +314,16 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	const vec2 specular_motion_vector = rt_specular_motion_vector(r, r.roughness, p_origin, p_dir, rt_motion_vector(camera_relative, vec3(0.0)), vec3(0.0), spec_hit_dist);
 	imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(specular_motion_vector, 0.0, 0.0));
 #else
-	// As shade_and_bounce()'s, procedural geometry left out.
+	// As shade_and_bounce()'s: the reflection ray's nearest hit (rt_specular_trace()).
 	float spec_hit_dist = -1.0;
 	const vec3 spec_dir = reflect(-V, N);
 	const vec3 spec_origin = rt_spawn_point(hit_pos, r, spec_dir);
 	// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 	if (r.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
-		rayQueryEXT spec_rq;
-		// The nearest hit (no TerminateOnFirstHit), as shade_and_bounce()'s.
-		rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
-		while (rayQueryProceedEXT(spec_rq)) {
-			if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-					ray_query_alpha_test(
-							rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, false),
-							rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, false),
-							rayQueryGetIntersectionBarycentricsEXT(spec_rq, false))) {
-				rayQueryConfirmIntersectionEXT(spec_rq);
-			}
-		}
-		if (rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-			spec_hit_dist = rayQueryGetIntersectionTEXT(spec_rq, true);
+		float spec_t;
+		vec3 unused_motion;
+		if (rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion)) {
+			spec_hit_dist = spec_t;
 		}
 	}
 #endif

@@ -144,6 +144,60 @@ void rt_primary_outputs_store(ivec2 p_pixel) {
 	imageStore(rt_velocity_image, p_pixel, vec4(rt_primary_velocity, 0.0, 0.0));
 }
 
+#ifdef DLSS_RR_ENABLED
+// ============================================================================
+// RAY RECONSTRUCTION'S REFLECTION RAY
+// ============================================================================
+
+/// The reflection ray of a primary surface, for Ray Reconstruction's specular hit distance and motion vectors: the nearest
+/// hit along it, no TerminateOnFirstHit (DXR "Ray flags": with ACCEPT_FIRST_HIT_AND_END_SEARCH "the hit returned may not
+/// be the closest"; PT-RR-SPEC-HITDIST-NEAREST-FIXES).
+/// - Pipeline ray: the shadow ray type (RT_SHADOW_RAY_TYPE), whose any-hit is the generic alpha test, the test
+///   ray_query_alpha_test() ran.
+/// - Before PT-RR-RAYQUERIES-PIPELINE-FIXES these were inline ray queries next to the raygen's TraceRay calls, the shape
+///   Intel's D3D12 driver miscompiled for the shadows (PT-FAST-SHADOWS-SBT-FIXES). Intel: "DXR 1.0 with hit shaders is
+///   recommended where possible".
+/// - Procedural geometry is now found as the triangles are (its slot's shadow record is its own hit group), not by a
+///   second trace.
+/// - With SER: the hit object's distance, no shader executed.
+/// - Without SER: the shadow hit group's closest hit writes the distance (and, the ray culling back faces as the camera's,
+///   the hit's motion), and the miss shader ends a shadow ray at once.
+/// - False where the ray reaches the sky.
+/// - r_t: the hit's distance.
+/// - With p_motion, r_motion: the reflected point's own motion (rt_point_motion()), taken as still for procedural geometry
+///   without SER (its record's closest hit returns the material).
+bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, out vec3 r_motion) {
+	r_t = 10000.0;
+	r_motion = vec3(0.0);
+#ifdef USE_SER
+	// No payload write first: the generic any-hit reads it only for the shadow rays' transparent copies, which this mask
+	// leaves out (PT-VK-SER-PAYLOAD-WA.md: NVIDIA's Vulkan driver can hand the raygen's own payload writes back).
+	hitObjectEXT hit_object;
+	hitObjectTraceRayEXT(hit_object, tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, 0.001, p_dir, 10000.0, 0);
+	if (!hitObjectIsHitEXT(hit_object)) {
+		return false;
+	}
+	r_t = hitObjectGetRayTMaxEXT(hit_object);
+	if (p_motion) {
+		r_motion = rt_hit_object_motion(hit_object, rt_camera_relative(p_origin, p_dir, r_t));
+	}
+#else
+	payload.packed_bounces_flags = set_shadow_ray(0u);
+	traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, 0.001, p_dir, 10000.0, 0);
+	if (is_path_terminated(payload.packed_bounces_flags)) {
+		return false;
+	}
+	r_t = payload.hit_t;
+	if (p_motion) {
+		uint geometry_idx;
+		const vec3 motion = hit_unpack_motion(payload, geometry_idx);
+		r_motion = (geometries[geometry_idx].flags & FLAG_PROCEDURAL) != 0u ? vec3(0.0) : motion;
+	}
+#endif
+	return true;
+}
+#endif // DLSS_RR_ENABLED
+
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 // ============================================================================
 // SPECULAR MOTION VECTORS (DLSS Ray Reconstruction)
@@ -179,39 +233,10 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 		return p_surface_motion_vector; // An untraceable ray (rt_ray_is_finite()): the surface's own motion, as a rough one.
 	}
 
-	rayQueryEXT spec_rq;
-	rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
-	while (rayQueryProceedEXT(spec_rq)) {
-		if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-				ray_query_alpha_test(
-						rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, false),
-						rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, false),
-						rayQueryGetIntersectionBarycentricsEXT(spec_rq, false))) {
-			rayQueryConfirmIntersectionEXT(spec_rq);
-		}
-	}
-	bool hit = rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-	float spec_t = hit ? rayQueryGetIntersectionTEXT(spec_rq, true) : 10000.0;
-	vec3 reflected_motion = vec3(0.0);
-	if (hit) {
-		reflected_motion = rt_point_motion(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, true)),
-				uint(rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, true)), rayQueryGetIntersectionBarycentricsEXT(spec_rq, true),
-				rayQueryGetIntersectionObjectToWorldEXT(spec_rq, true), rayQueryGetIntersectionWorldToObjectEXT(spec_rq, true),
-				rt_camera_relative(spec_origin, spec_dir, spec_t), vec3(0.0));
-	}
-#ifdef USE_SER
-	// Procedural geometry, found by its hit group's intersection shader only (see the specular hit distance below): nearer
-	// than the triangles, it is what the reflection shows, taken as still.
-	if ((uint(get_rt_param(RT_PARAM_PROCEDURAL_MASKS)) & RT_MASK_PROCEDURAL_CAMERA) != 0u) {
-		hitObjectEXT spec_hit_object;
-		hitObjectTraceRayEXT(spec_hit_object, tlas, RT_RAY_FLAGS, RT_MASK_PROCEDURAL_CAMERA, 0, 0, 0, spec_origin, 0.001, spec_dir, spec_t, 0);
-		if (hitObjectIsHitEXT(spec_hit_object)) {
-			hit = true;
-			spec_t = hitObjectGetRayTMaxEXT(spec_hit_object);
-			reflected_motion = vec3(0.0);
-		}
-	}
-#endif
+	// The reflected point and its own motion (rt_specular_trace()).
+	float spec_t;
+	vec3 reflected_motion;
+	const bool hit = rt_specular_trace(spec_origin, spec_dir, true, spec_t, reflected_motion);
 	if (!hit) {
 		// The sky, at infinity: only the camera's rotation moves it, as the velocity of a camera ray that misses.
 		return rt_motion_vector(hit_relative - V * 10000.0, vec3(0.0));
@@ -379,46 +404,17 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(specular_motion_vector, 0.0, 0.0));
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 #elif defined(DLSS_RR_ENABLED)
-		// Specular hit distance via inline ray query (only for smooth surfaces).
+		// The specular hit distance (only for smooth surfaces): the reflection ray's nearest hit (rt_specular_trace()).
 		float spec_hit_dist = -1.0;
 		vec3 spec_dir = reflect(-V, N);
 		vec3 spec_origin = rt_spawn_point(hit_pos, r, spec_dir);
 		// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 		if (roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
-			// The nearest hit: no TerminateOnFirstHit, with which the hit returned may not be the closest (DXR spec, "Ray
-			// flags", ACCEPT_FIRST_HIT_AND_END_SEARCH), as rt_specular_motion_vector() searches.
-			rayQueryEXT spec_rq;
-			rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS,
-					RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
-			while (rayQueryProceedEXT(spec_rq)) {
-				if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-					if (ray_query_alpha_test(
-								rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, false),
-								rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, false),
-								rayQueryGetIntersectionBarycentricsEXT(spec_rq, false))) {
-						rayQueryConfirmIntersectionEXT(spec_rq);
-					}
-				}
+			float spec_t;
+			vec3 unused_motion;
+			if (rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion)) {
+				spec_hit_dist = spec_t;
 			}
-			float spec_t_max = 10000.0;
-			if (rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-				spec_hit_dist = rayQueryGetIntersectionTEXT(spec_rq, true);
-				spec_t_max = spec_hit_dist;
-			}
-#ifdef USE_SER
-			// The query skipped procedural geometry, whose hit only its hit group's intersection shader finds (see
-			// lights_trace_shadow_ray()). A hit object runs it, and gives the distance without a closest hit shader.
-			// Without SER, procedural geometry is missing from this guide.
-			if ((uint(get_rt_param(RT_PARAM_PROCEDURAL_MASKS)) & RT_MASK_PROCEDURAL_CAMERA) != 0u) {
-				hitObjectEXT spec_hit_object;
-				// The nearest procedural hit within the triangles' (no TerminateOnFirstHit).
-				hitObjectTraceRayEXT(spec_hit_object, tlas, RT_RAY_FLAGS,
-						RT_MASK_PROCEDURAL_CAMERA, 0, 0, 0, spec_origin, 0.001, spec_dir, spec_t_max, 0);
-				if (hitObjectIsHitEXT(spec_hit_object)) {
-					spec_hit_dist = hitObjectGetRayTMaxEXT(spec_hit_object);
-				}
-			}
-#endif
 		}
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 #endif
