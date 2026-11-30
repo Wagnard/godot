@@ -8076,10 +8076,12 @@ RDD::DriverWorkarounds RenderingDeviceDriverD3D12::get_driver_workarounds() cons
 	// Intel's D3D12 driver (Arc B580): an inline ray query in a draw recorded in a command list of its own, one of the
 	// parallel recording's, page faults near address 0 (DXGI_ERROR_DEVICE_HUNG, DRED page fault); the same draws in one
 	// command list never do. Ray queries are allowed in any shader of any command list (DXR 1.1, "Inline raytracing"), and
-	// the debug layer and NVIDIA find nothing to fault: INTEL-D3D12-PARALLEL-RAY-QUERY-WA.md. Such frames are recorded in
-	// one command list. GODOT_D3D12_INTEL_SERIAL_RAY_QUERIES=0 turns it off.
+	// the debug layer and NVIDIA find nothing to fault: INTEL-D3D12-PARALLEL-RAY-QUERY-WA.md. Such frames were recorded in
+	// one command list. Off by default since 2026-11-30: an Arc Pro B50 (driver 32.0.101.9175) held the minimal repro and
+	// godot3d with ray queries in parallel command lists. GODOT_D3D12_INTEL_SERIAL_RAY_QUERIES=1 turns it back on (Intel
+	// only), for an older Intel driver that faults.
 	workarounds.avoid_parallel_ray_queries = context_device.vendor == RenderingContextDriver::Vendor::VENDOR_INTEL &&
-			OS::get_singleton()->get_environment("GODOT_D3D12_INTEL_SERIAL_RAY_QUERIES") != "0";
+			OS::get_singleton()->get_environment("GODOT_D3D12_INTEL_SERIAL_RAY_QUERIES") == "1";
 	return workarounds;
 }
 
