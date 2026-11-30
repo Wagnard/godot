@@ -215,77 +215,77 @@ vec3 rt_environment_nee(RTEnvSampling p_env, vec3 p_origin, vec3 p_geometry_norm
 #ifdef NRD_ENABLED
 	r_specular = vec3(0.0);
 #endif
+	// One exit, every local assigned where it is declared (live state: raytracing_lights_inc.glsl, NEE).
+	vec3 result = vec3(0.0);
 	const vec3 sky_dir = rt_sky_sample(p_env, rand2(r_rng_state));
 	const vec3 l = normalize(transpose(p_env.world_to_sky) * sky_dir);
-	// Directions the BRDF sampling never traces as they are: below the surface or the shading normal.
-	if (dot(p_geometry_normal, l) <= 0.0 || dot(p_n, l) <= 0.0) {
-		return vec3(0.0);
-	}
-	// The density of the direction itself, as rt_env_bounce_share() reads it.
-	const float sky_pdf = rt_sky_pdf(p_env, p_env.world_to_sky * l);
-	if (!(sky_pdf > 0.0)) {
-		return vec3(0.0);
-	}
+	// Directions the BRDF sampling never traces as they are: below the surface or the shading normal. Then the density
+	// of the direction itself, as rt_env_bounce_share() reads it.
+	const bool above = !(dot(p_geometry_normal, l) <= 0.0 || dot(p_n, l) <= 0.0);
+	const float sky_pdf = above ? rt_sky_pdf(p_env, p_env.world_to_sky * l) : 0.0;
+	if (above && sky_pdf > 0.0) {
+		const vec4 to_local = getRotationToZAxis(p_n);
+		const vec3 v_local = rotatePoint(to_local, p_v);
+		const vec3 l_local = rotatePoint(to_local, l);
+		const BrdfData data = prepareBRDFData(vec3(0.0, 0.0, 1.0), l_local, v_local, p_material);
 
-	const vec4 to_local = getRotationToZAxis(p_n);
-	const vec3 v_local = rotatePoint(to_local, p_v);
-	const vec3 l_local = rotatePoint(to_local, l);
-	const BrdfData data = prepareBRDFData(vec3(0.0, 0.0, 1.0), l_local, v_local, p_material);
-
-	vec3 value = vec3(0.0);
-	if (p_env.diffuse) {
-		// evalIndirectCombinedBRDF(DIFFUSE_TYPE): the diffuse reflectance times one minus the Fresnel of a half vector drawn
-		// with its own random pair, independent of the direction: the same estimate of the lobe here, from another pair.
-		vec3 diffuse = data.diffuseReflectance * (l_local.z * ONE_OVER_PI);
+		vec3 value = vec3(0.0);
+		if (p_env.diffuse) {
+			// evalIndirectCombinedBRDF(DIFFUSE_TYPE): the diffuse reflectance times one minus the Fresnel of a half vector
+			// drawn with its own random pair, independent of the direction: the same estimate of the lobe here, from another
+			// pair.
+			vec3 diffuse = data.diffuseReflectance * (l_local.z * ONE_OVER_PI);
 #ifdef RT_RASTER_BRDF
-		// The same diffuse term as the bounce's (godotDiffuseSampleWeight()): both estimators of the sky's light, combined by
-		// multiple importance sampling, must estimate the same integral.
-		diffuse *= godotDiffuseSampleWeight(data, p_material.diffuseMode);
+			// The same diffuse term as the bounce's (godotDiffuseSampleWeight()): both estimators of the sky's light, combined
+			// by multiple importance sampling, must estimate the same integral.
+			diffuse *= godotDiffuseSampleWeight(data, p_material.diffuseMode);
 #endif
 #if COMBINE_BRDFS_WITH_FRESNEL
-		const vec3 h = sampleSpecularHalfVector(v_local, vec2(data.alpha, data.alpha), rand2(r_rng_state));
-		const float v_dot_h = max(0.00001, min(1.0, dot(v_local, h)));
-		diffuse *= vec3(1.0) - evalFresnel(data.specularF0, data.specularF90, v_dot_h);
+			const vec3 h = sampleSpecularHalfVector(v_local, vec2(data.alpha, data.alpha), rand2(r_rng_state));
+			const float v_dot_h = max(0.00001, min(1.0, dot(v_local, h)));
+			diffuse *= vec3(1.0) - evalFresnel(data.specularF0, data.specularF90, v_dot_h);
 #endif
-		const float share = float(rt_env_mis_share(rt_env_lobe_pdf(p_env, false, v_local, l_local), sky_pdf)) / 65535.0;
-		value += diffuse * p_ao * rt_environment_light(sky_dir, false) * share;
-	}
-	if (p_env.specular) {
-		// sampleSpecularMicrofacet(): its weight (the multiple scattering approximation, Fresnel, G2 / G1) times the
-		// density of GGX visible normals, the lobe's chance aside.
-		const float n_dot_l = max(0.00001, min(1.0, l_local.z));
-		const float n_dot_v = max(0.00001, min(1.0, v_local.z));
-		const float h_dot_l = max(0.00001, min(1.0, data.LdotH));
-		const float n_dot_h = max(0.00001, min(1.0, data.NdotH));
+			const float share = float(rt_env_mis_share(rt_env_lobe_pdf(p_env, false, v_local, l_local), sky_pdf)) / 65535.0;
+			value += diffuse * p_ao * rt_environment_light(sky_dir, false) * share;
+		}
+		if (p_env.specular) {
+			// sampleSpecularMicrofacet(): its weight (the multiple scattering approximation, Fresnel, G2 / G1) times the
+			// density of GGX visible normals, the lobe's chance aside.
+			const float n_dot_l = max(0.00001, min(1.0, l_local.z));
+			const float n_dot_v = max(0.00001, min(1.0, v_local.z));
+			const float h_dot_l = max(0.00001, min(1.0, data.LdotH));
+			const float n_dot_h = max(0.00001, min(1.0, data.NdotH));
 #if defined(RT_SPECULAR_ENERGY_COMPENSATION)
-		const vec3 ms = rt_specular_energy_compensation(data.specularF0, data.roughness, n_dot_v);
+			const vec3 ms = rt_specular_energy_compensation(data.specularF0, data.roughness, n_dot_v);
 #elif MICROFACET_DISTRIBUTION == GGX
-		const vec3 ms = evalMultiScatterApproximation(data.alpha, n_dot_v, data.specularF0);
+			const vec3 ms = evalMultiScatterApproximation(data.alpha, n_dot_v, data.specularF0);
 #else
-		const vec3 ms = vec3(1.0);
+			const vec3 ms = vec3(1.0);
 #endif
-		const vec3 f = evalFresnel(data.specularF0, data.specularF90, h_dot_l);
-		const float lobe_pdf = rt_env_lobe_pdf(p_env, true, v_local, l_local);
-		const vec3 specular = ms * f * specularSampleWeight(data.alpha, data.alphaSquared, n_dot_l, n_dot_v, h_dot_l, n_dot_h) * (lobe_pdf / p_env.specular_probability);
-		const float share = float(rt_env_mis_share(lobe_pdf, sky_pdf)) / 65535.0;
+			const vec3 f = evalFresnel(data.specularF0, data.specularF90, h_dot_l);
+			const float lobe_pdf = rt_env_lobe_pdf(p_env, true, v_local, l_local);
+			const vec3 specular = ms * f * specularSampleWeight(data.alpha, data.alphaSquared, n_dot_l, n_dot_v, h_dot_l, n_dot_h) * (lobe_pdf / p_env.specular_probability);
+			const float share = float(rt_env_mis_share(lobe_pdf, sky_pdf)) / 65535.0;
 #ifdef NRD_ENABLED
-		r_specular = specular * rt_environment_light(sky_dir, true) * share;
-		value += r_specular;
+			r_specular = specular * rt_environment_light(sky_dir, true) * share;
+			value += r_specular;
 #else
-		value += specular * rt_environment_light(sky_dir, true) * share;
+			value += specular * rt_environment_light(sky_dir, true) * share;
 #endif
-	}
+		}
 
-	if (!(dot(value, vec3(1.0)) > 0.0) || !rt_environment_visible(p_origin, l, p_env.ray_flags)) {
+		if (!(dot(value, vec3(1.0)) > 0.0) || !rt_environment_visible(p_origin, l, p_env.ray_flags)) {
 #ifdef NRD_ENABLED
-		r_specular = vec3(0.0);
+			r_specular = vec3(0.0);
 #endif
-		return vec3(0.0);
+		} else {
+#ifdef NRD_ENABLED
+			r_specular /= sky_pdf;
+#endif
+			result = value / sky_pdf;
+		}
 	}
-#ifdef NRD_ENABLED
-	r_specular /= sky_pdf;
-#endif
-	return value / sky_pdf;
+	return result;
 }
 
 #endif // RT_STAGE_RAYGEN

@@ -369,6 +369,14 @@ vec3 lights_trace_shadow_transmittance(vec3 origin, vec3 direction, float max_di
 // Next Event Estimation (NEE) - Direct Light Sampling
 // ============================================================================
 
+// Live state: the functions below are inlined in the raygen's path loops, between its trace calls. Each has one exit and
+// assigns its locals where it declares them. With early returns, Mesa's SPIR-V to DXIL compiler (D3D12) runs a
+// function's tail on every path (if-conversion) and reads the variables that tail assigns on the paths that returned
+// first: there, their value from the previous bounce, which it then carries around the bounce and sample loops, live
+// across every trace call of the raygen (PT-LIVE-STATE-FIXES: 40 to 48 bytes per thread at each call, light_select_pdf,
+// L, shadow_dist and the functions' own results among them; Vulkan's SPIR-V had none of it). NVIDIA, "Best Practices for
+// Using NVIDIA RTX Ray Tracing (Updated)", Hit shading > General tips: "Minimize live state across ray-trace calls".
+
 #ifdef RT_TRANSPARENT_SHADOWS
 #define RT_SHADOW_VISIBILITY vec3
 #define RT_SHADOW_BLOCKED(m_visibility) all(lessThanEqual(m_visibility, vec3(0.0)))
@@ -416,48 +424,54 @@ vec3 lights_backlight_term(vec3 p_brdf_diffuse, MaterialProperties p_material, v
 // surface without BACKLIGHT), so the estimate stays unbiased; elsewhere a floor on the cosine keeps it above 0 where a
 // light with a size can still reach the point while its center cannot.
 float lights_target_weight(RTLightData p_light, vec3 p_hit_pos, vec3 p_N, bool p_has_backlight, bool p_is_indirect, uint p_layer_mask) {
-	if ((p_light.cull_mask & p_layer_mask) == 0u) {
-		return 0.0;
-	}
+	// One exit, every local assigned where it is declared (live state, below).
+	float result = 0.0;
+	bool lit = (p_light.cull_mask & p_layer_mask) != 0u;
 	// A negative light (Light3D.light_negative) takes light away: weighted by its magnitude.
 	float weight = abs(dot(p_light.emission, vec3(0.2126, 0.7152, 0.0722))) * (p_is_indirect ? p_light.indirect_energy : 1.0);
-	vec3 L;
-	float sin_size;
-	if (p_light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
+	vec3 L = vec3(0.0, 0.0, 1.0);
+	float sin_size = 0.0;
+	if (!lit) {
+		// Another layer.
+	} else if (p_light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
 		L = -normalize(p_light.position);
 		sin_size = sin(p_light.radius);
 	} else {
 		vec3 to_light = p_light.position - p_hit_pos;
 		float dist_sq = dot(to_light, to_light);
 		if (p_light.max_range_squared != 0.0 && dist_sq > p_light.max_range_squared) {
-			return 0.0;
-		}
-		float dist = sqrt(dist_sq);
-		L = to_light / max(dist, 0.0001);
-		sin_size = p_light.radius > 0.01 ? clamp(p_light.radius / max(dist, 0.0001), 0.0, 1.0) : 0.0;
-		LightSample ls_atten;
-		ls_atten.distance_sq = dist_sq;
-		weight *= lights_get_attenuation(ls_atten, p_light.inv_max_range, p_light.attenuation);
-		if (p_light.type == RT_LIGHT_TYPE_SPOT) {
-			float scos = dot(-L, p_light.spot_direction);
-			if (sin_size == 0.0) {
-				if (scos <= p_light.cos_spot_angle) {
-					return 0.0;
+			lit = false;
+		} else {
+			float dist = sqrt(dist_sq);
+			L = to_light / max(dist, 0.0001);
+			sin_size = p_light.radius > 0.01 ? clamp(p_light.radius / max(dist, 0.0001), 0.0, 1.0) : 0.0;
+			LightSample ls_atten;
+			ls_atten.distance_sq = dist_sq;
+			weight *= lights_get_attenuation(ls_atten, p_light.inv_max_range, p_light.attenuation);
+			if (p_light.type == RT_LIGHT_TYPE_SPOT) {
+				float scos = dot(-L, p_light.spot_direction);
+				if (sin_size == 0.0) {
+					if (scos <= p_light.cos_spot_angle) {
+						lit = false;
+					} else {
+						float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - p_light.cos_spot_angle));
+						weight *= 1.0 - pow(spot_rim, p_light.inv_spot_attenuation);
+					}
+				} else if (acos(clamp(scos, -1.0, 1.0)) - asin(sin_size) >= acos(p_light.cos_spot_angle)) {
+					lit = false; // Every point of the sphere is outside the cone.
 				}
-				float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - p_light.cos_spot_angle));
-				weight *= 1.0 - pow(spot_rim, p_light.inv_spot_attenuation);
-			} else if (acos(clamp(scos, -1.0, 1.0)) - asin(sin_size) >= acos(p_light.cos_spot_angle)) {
-				return 0.0; // Every point of the sphere is outside the cone.
 			}
 		}
 	}
-	float cos_theta = dot(p_N, L);
-	if (p_has_backlight) {
-		cos_theta = abs(cos_theta);
-	} else if (sin_size == 0.0 && cos_theta <= 0.0) {
-		return 0.0;
+	if (lit) {
+		float cos_theta = dot(p_N, L);
+		if (p_has_backlight) {
+			result = weight * max(abs(cos_theta), 0.05);
+		} else if (!(sin_size == 0.0 && cos_theta <= 0.0)) {
+			result = weight * max(cos_theta, 0.05);
+		}
 	}
-	return weight * max(cos_theta, 0.05);
+	return result;
 }
 
 vec3 lights_evaluate_light(RTLightData light, vec3 hit_pos, vec3 hit_pos_back, vec3 geometry_normal, vec3 N, vec3 V, MaterialProperties material, vec3 backlight, bool specular_disabled, inout uint rng_state, bool is_indirect_bounce, uint p_shadow_ray_flags RT_SHADOW_RECEIVER_PARAM NRD_SPECULAR_PARAM NRD_SHADOW_RAY_PARAM);
@@ -498,13 +512,14 @@ vec3 lights_evaluate_direct_lighting(
 	// Wrap and toon materials take lights behind the shading normal too: weighed as for BACKLIGHT, so that the light choice
 	// stays unbiased.
 	bool has_backlight = RT_LIT_FROM_BEHIND(any(greaterThan(backlight, vec3(0.0))), material);
-	if (light_count == 0u) {
-		return vec3(0.0);
-	}
 
+	// One exit, every local assigned where it is declared (live state, above).
+	vec3 light = vec3(0.0);
 	uint selected_idx = 0u;
-	float light_select_pdf; // The probability the light was picked with.
-	if ((uint(get_rt_param(RT_PARAM_FLAGS)) & RT_PARAM_FLAG_LIGHT_SAMPLING_RIS) != 0u) {
+	float light_select_pdf = 0.0; // The probability the light was picked with; 0: none was.
+	if (light_count == 0u) {
+		// No light.
+	} else if ((uint(get_rt_param(RT_PARAM_FLAGS)) & RT_PARAM_FLAG_LIGHT_SAMPLING_RIS) != 0u) {
 		// One reservoir (weighted reservoir sampling, Bitterli et al. 2020, algorithm 2; one random number per candidate)
 		// over the lights that can light the point (RenderRaytracing::build_light_grid()): the global ones, then those of
 		// its cell's bucket. Any other light weighs 0 here, so the choice is the one over every light, at every bounce, for
@@ -534,10 +549,9 @@ vec3 lights_evaluate_direct_lighting(
 				selected_weight = w;
 			}
 		}
-		if (selected_weight <= 0.0) {
-			return vec3(0.0);
+		if (selected_weight > 0.0) {
+			light_select_pdf = selected_weight / weight_sum;
 		}
-		light_select_pdf = selected_weight / weight_sum;
 	} else {
 		// rendering/pathtracing/light_sampling_ris off (for comparison): k lights drawn uniformly, one of those in range
 		// kept uniformly, the count of lights in range estimated from the draws.
@@ -572,19 +586,21 @@ vec3 lights_evaluate_direct_lighting(
 				}
 			}
 		}
-		if (valid_found == 0u) {
-			return vec3(0.0);
+		if (valid_found > 0u) {
+			light_select_pdf = 1.0 / max(float(light_count) * (float(valid_found) / float(k)), 1.0);
 		}
-		light_select_pdf = 1.0 / max(float(light_count) * (float(valid_found) / float(k)), 1.0);
 	}
 
+	if (light_select_pdf > 0.0) {
 #ifdef NRD_ENABLED
-	const vec3 light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG, r_specular NRD_SHADOW_RAY_ARG);
-	r_specular /= max(light_select_pdf, 1e-10);
-	return light / max(light_select_pdf, 1e-10);
+		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG, r_specular NRD_SHADOW_RAY_ARG);
+		r_specular /= max(light_select_pdf, 1e-10);
+		light /= max(light_select_pdf, 1e-10);
 #else
-	return lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG) / max(light_select_pdf, 1e-10);
+		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG) / max(light_select_pdf, 1e-10);
 #endif
+	}
+	return light;
 }
 
 // The light one light brings to the point, before the probability of having picked it: one shadow ray toward it.
@@ -615,127 +631,117 @@ vec3 lights_evaluate_light(
 	bool has_backlight = any(greaterThan(backlight, vec3(0.0)));
 	vec2 u = rand2(rng_state);
 
+	// One exit, every local assigned where it is declared (live state, above).
+	vec3 result = vec3(0.0);
+	vec3 L = vec3(0.0, 0.0, 1.0);
+	float shadow_dist = 0.0; // The shadow ray's length.
+	float atten = 1.0; // Distance attenuation and spot cone (positional lights).
+	vec3 projector = vec3(0.0);
+	bool lit = false; // Whether the light can reach the point before its shadow ray.
+
 	// === POSITIONAL LIGHT PATH (omni + spot) ===
 	if (light.type == RT_LIGHT_TYPE_OMNI || light.type == RT_LIGHT_TYPE_SPOT) {
 		vec3 to_light = light.position - hit_pos;
 		float dist_sq = dot(to_light, to_light);
 
 		// Early out: outside max range.
-		if (light.max_range_squared != 0.0 && dist_sq > light.max_range_squared) {
-			return vec3(0.0);
-		}
+		if (!(light.max_range_squared != 0.0 && dist_sq > light.max_range_squared)) {
+			float dist = sqrt(dist_sq);
 
-		float dist = sqrt(dist_sq);
-		vec3 L;
-		float shadow_dist;
-
-		if (light.radius <= 0.01) {
-			// True point light: exact direction.
-			L = to_light / max(dist, 0.0001);
-			shadow_dist = dist;
-		} else {
-			// Sphere light: cone sampling for soft shadows.
-			LightSample ls = lights_prepare_sample(hit_pos, light);
-			float light_pdf;
-			L = lights_sample_cone(ls, u, light_pdf);
-			float t_center = dot(to_light, L);
-			vec3 perp = to_light - t_center * L;
-			float perp_sq = dot(perp, perp);
-			float dt = sqrt(max(0.0, light.radius * light.radius - perp_sq));
-			shadow_dist = max(0.0, t_center - dt);
-		}
-
-		// Spot cone early-out.
-		float spot_atten = 1.0;
-		if (light.type == RT_LIGHT_TYPE_SPOT) {
-			float scos = dot(-L, light.spot_direction);
-			if (scos <= light.cos_spot_angle) {
-				return vec3(0.0);
+			if (light.radius <= 0.01) {
+				// True point light: exact direction.
+				L = to_light / max(dist, 0.0001);
+				shadow_dist = dist;
+			} else {
+				// Sphere light: cone sampling for soft shadows.
+				LightSample ls = lights_prepare_sample(hit_pos, light);
+				float light_pdf = 0.0;
+				L = lights_sample_cone(ls, u, light_pdf);
+				float t_center = dot(to_light, L);
+				vec3 perp = to_light - t_center * L;
+				float perp_sq = dot(perp, perp);
+				float dt = sqrt(max(0.0, light.radius * light.radius - perp_sq));
+				shadow_dist = max(0.0, t_center - dt);
 			}
-			float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - light.cos_spot_angle));
-			spot_atten = 1.0 - pow(spot_rim, light.inv_spot_attenuation);
+
+			// Spot cone early-out.
+			float spot_atten = 1.0;
+			lit = true;
+			if (light.type == RT_LIGHT_TYPE_SPOT) {
+				float scos = dot(-L, light.spot_direction);
+				if (scos <= light.cos_spot_angle) {
+					lit = false;
+				} else {
+					float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - light.cos_spot_angle));
+					spot_atten = 1.0 - pow(spot_rim, light.inv_spot_attenuation);
+				}
+			}
+
+			if (lit) {
+				// From the light's center, as raster (a light with a size keeps a sharp projection); before the shadow ray,
+				// which has nothing to find where the projector is black.
+				projector = lights_positional_projector(light, -to_light / max(dist, 0.0001));
+				lit = !all(lessThanEqual(projector, vec3(0.0)));
+
+				// Distance attenuation.
+				LightSample ls_atten;
+				ls_atten.distance_sq = dist_sq;
+				atten = lights_get_attenuation(ls_atten, light.inv_max_range, light.attenuation) * spot_atten;
+			}
 		}
-
-		// From the light's center, as raster (a light with a size keeps a sharp projection); before the shadow ray, which
-		// has nothing to find where the projector is black.
-		vec3 projector = lights_positional_projector(light, -to_light / max(dist, 0.0001));
-		if (all(lessThanEqual(projector, vec3(0.0)))) {
-			return vec3(0.0);
-		}
-
-		bool through = has_backlight && dot(geometry_normal, L) < 0.0;
-		RT_SHADOW_VISIBILITY visibility = lights_shadow_visibility(light, through ? hit_pos_back : hit_pos, L, shadow_dist, p_shadow_ray_flags, rng_state RT_SHADOW_RECEIVER_ARG);
-#ifdef NRD_DIRECT_LIGHT
-		r_shadow_ray = vec4(L, RT_SHADOW_BLOCKED(visibility) ? -shadow_dist : shadow_dist);
-#endif
-		if (RT_SHADOW_BLOCKED(visibility)) {
-			return vec3(0.0);
-		}
-
-		// Evaluate BRDF (diffuse + specular separately for specular_amount control).
-		vec3 brdf_diffuse, brdf_specular;
-		evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
-
-		// Distance attenuation.
-		LightSample ls_atten;
-		ls_atten.distance_sq = dist_sq;
-		float atten = lights_get_attenuation(ls_atten, light.inv_max_range, light.attenuation) * spot_atten;
-
-		float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
-		vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
-		if (has_backlight) {
-			brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);
-		}
-
-		float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
-
-		// NdotL is already included in brdf_value (evalLambertian/evalMicrofacet bake it in).
-#ifdef NRD_ENABLED
-		r_specular = brdf_specular * spec_mul * light.emission * projector * atten * indirect_mul * visibility;
-#endif
-		return brdf_value * light.emission * projector * atten * indirect_mul * visibility;
 	}
 	// === CONE LIGHT PATH (directional) ===
 	else {
 		LightSample ls = lights_prepare_sample(hit_pos, light);
-		float light_pdf;
-		vec3 L = lights_sample_cone(ls, u, light_pdf);
+		float light_pdf = 0.0;
+		L = lights_sample_cone(ls, u, light_pdf);
+		shadow_dist = ls.max_distance;
 
-		if (!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0) {
-			return vec3(0.0);
+		if (!(!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0)) {
+			// Before the shadow ray: where the projector is black (a cloud's full shadow) there is nothing to trace.
+			projector = lights_directional_projector(light, hit_pos);
+			lit = !all(lessThanEqual(projector, vec3(0.0)));
 		}
-
-		// Before the shadow ray: where the projector is black (a cloud's full shadow) there is nothing to trace.
-		vec3 projector = lights_directional_projector(light, hit_pos);
-		if (all(lessThanEqual(projector, vec3(0.0)))) {
-			return vec3(0.0);
-		}
-
-		bool through = has_backlight && dot(geometry_normal, L) < 0.0;
-		RT_SHADOW_VISIBILITY visibility = lights_shadow_visibility(light, through ? hit_pos_back : hit_pos, L, ls.max_distance, p_shadow_ray_flags, rng_state RT_SHADOW_RECEIVER_ARG);
-#ifdef NRD_DIRECT_LIGHT
-		r_shadow_ray = vec4(L, RT_SHADOW_BLOCKED(visibility) ? -ls.max_distance : NRD_MISS_HIT_T);
-#endif
-		if (RT_SHADOW_BLOCKED(visibility)) {
-			return vec3(0.0);
-		}
-
-		vec3 brdf_diffuse, brdf_specular;
-		evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
-
-		float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
-		vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
-		if (has_backlight) {
-			brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);
-		}
-
-		float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
-
-#ifdef NRD_ENABLED
-		r_specular = brdf_specular * spec_mul * light.emission * projector * indirect_mul * visibility;
-#endif
-		return brdf_value * light.emission * projector * indirect_mul * visibility;
 	}
+
+	if (lit) {
+		const bool positional = light.type == RT_LIGHT_TYPE_OMNI || light.type == RT_LIGHT_TYPE_SPOT;
+		bool through = has_backlight && dot(geometry_normal, L) < 0.0;
+		RT_SHADOW_VISIBILITY visibility = lights_shadow_visibility(light, through ? hit_pos_back : hit_pos, L, shadow_dist, p_shadow_ray_flags, rng_state RT_SHADOW_RECEIVER_ARG);
+#ifdef NRD_DIRECT_LIGHT
+		// A directional light reached: NRD_MISS_HIT_T.
+		r_shadow_ray = vec4(L, RT_SHADOW_BLOCKED(visibility) ? -shadow_dist : (positional ? shadow_dist : NRD_MISS_HIT_T));
+#endif
+		if (!RT_SHADOW_BLOCKED(visibility)) {
+			// Evaluate BRDF (diffuse + specular separately for specular_amount control).
+			vec3 brdf_diffuse = vec3(0.0);
+			vec3 brdf_specular = vec3(0.0);
+			evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
+
+			float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
+			vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
+			if (has_backlight) {
+				brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);
+			}
+
+			float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
+
+			// NdotL is already included in brdf_value (evalLambertian/evalMicrofacet bake it in). A directional light has no
+			// distance attenuation: its factor is left out, not multiplied by 1, so its light is the same float as before.
+			if (positional) {
+#ifdef NRD_ENABLED
+				r_specular = brdf_specular * spec_mul * light.emission * projector * atten * indirect_mul * visibility;
+#endif
+				result = brdf_value * light.emission * projector * atten * indirect_mul * visibility;
+			} else {
+#ifdef NRD_ENABLED
+				r_specular = brdf_specular * spec_mul * light.emission * projector * indirect_mul * visibility;
+#endif
+				result = brdf_value * light.emission * projector * indirect_mul * visibility;
+			}
+		}
+	}
+	return result;
 }
 
 #if defined(NRD_ENABLED) && defined(RT_STAGE_RAYGEN)
@@ -803,47 +809,54 @@ vec3 lights_evaluate_sigma_sun(
 	bool has_backlight = any(greaterThan(backlight, vec3(0.0)));
 	vec2 u = rand2(rng_state);
 
+	// One exit, every local assigned where it is declared (live state, NEE above).
+	vec3 result = vec3(0.0);
 	LightSample ls = lights_prepare_sample(hit_pos, light);
-	float light_pdf;
+	float light_pdf = 0.0;
 	vec3 L = lights_sample_cone(ls, u, light_pdf);
-	if (!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0) {
-		return vec3(0.0);
-	}
-	vec3 projector = lights_directional_projector(light, hit_pos);
-	if (all(lessThanEqual(projector, vec3(0.0)))) {
-		r_occluder_t = NRD_MISS_HIT_T; // No light to shadow.
-		return vec3(0.0);
+	vec3 projector = vec3(0.0);
+	bool lit = false;
+	if (!(!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0)) {
+		projector = lights_directional_projector(light, hit_pos);
+		lit = !all(lessThanEqual(projector, vec3(0.0)));
+		if (!lit) {
+			r_occluder_t = NRD_MISS_HIT_T; // No light to shadow.
+		}
 	}
 
-	vec3 brdf_diffuse, brdf_specular;
-	evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
-	float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
-	vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
-	if (has_backlight) {
-		brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);
-	}
-	const vec3 light_value = brdf_value * light.emission * projector;
-	const vec3 specular_value = brdf_specular * spec_mul * light.emission * projector;
+	if (lit) {
+		vec3 brdf_diffuse = vec3(0.0);
+		vec3 brdf_specular = vec3(0.0);
+		evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
+		float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
+		vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
+		if (has_backlight) {
+			brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);
+		}
+		const vec3 light_value = brdf_value * light.emission * projector;
+		const vec3 specular_value = brdf_specular * spec_mul * light.emission * projector;
 
-	bool through = has_backlight && dot(geometry_normal, L) < 0.0;
-	const vec3 origin = through ? hit_pos_back : hit_pos;
-	// A primary hit: its shadow keeps the cut-outs, Performance preset or not (no ray flags added).
+		bool through = has_backlight && dot(geometry_normal, L) < 0.0;
+		const vec3 origin = through ? hit_pos_back : hit_pos;
+		// A primary hit: its shadow keeps the cut-outs, Performance preset or not (no ray flags added).
 #ifdef RT_TRANSPARENT_SHADOWS
-	vec3 transmittance = lights_trace_shadow_transmittance(origin, L, ls.max_distance, 0u, rng_state RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light)));
+		vec3 transmittance = lights_trace_shadow_transmittance(origin, L, ls.max_distance, 0u, rng_state RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light)));
 #else
-	bool visible = lights_trace_shadow_ray(origin, L, ls.max_distance, 0u, rng_state RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light)));
-	const vec3 transmittance = vec3(visible ? 1.0 : 0.0);
+		bool visible = lights_trace_shadow_ray(origin, L, ls.max_distance, 0u, rng_state RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light)));
+		const vec3 transmittance = vec3(visible ? 1.0 : 0.0);
 #endif
 
-	const float opacity = light.shadow_opacity;
-	if (all(lessThanEqual(transmittance, vec3(0.0)))) {
-		r_shadowable = light_value * opacity;
-		r_occluder_t = light.radius > 0.0 ? nrd_sigma_occluder_distance(origin, L, ls.max_distance RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light))) : 1.0;
-	} else {
-		r_shadowable = light_value * opacity * transmittance;
-		r_occluder_t = NRD_MISS_HIT_T;
+		const float opacity = light.shadow_opacity;
+		if (all(lessThanEqual(transmittance, vec3(0.0)))) {
+			r_shadowable = light_value * opacity;
+			r_occluder_t = light.radius > 0.0 ? nrd_sigma_occluder_distance(origin, L, ls.max_distance RT_SHADOW_MASK_ARG(RT_LIGHT_SHADOW_MASK(light))) : 1.0;
+		} else {
+			r_shadowable = light_value * opacity * transmittance;
+			r_occluder_t = NRD_MISS_HIT_T;
+		}
+		r_specular = specular_value * (1.0 - opacity);
+		result = light_value * (1.0 - opacity);
 	}
-	r_specular = specular_value * (1.0 - opacity);
-	return light_value * (1.0 - opacity);
+	return result;
 }
 #endif
