@@ -314,7 +314,8 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 	if (r.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 		rayQueryEXT spec_rq;
-		rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS | gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
+		// The nearest hit (no TerminateOnFirstHit), as shade_and_bounce()'s.
+		rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
 		while (rayQueryProceedEXT(spec_rq)) {
 			if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
 					ray_query_alpha_test(

@@ -377,8 +377,10 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		vec3 spec_origin = offset_ray_origin(hit_pos, spec_dir);
 		// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 		if (roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
+			// The nearest hit: no TerminateOnFirstHit, with which the hit returned may not be the closest (DXR spec, "Ray
+			// flags", ACCEPT_FIRST_HIT_AND_END_SEARCH), as rt_specular_motion_vector() searches.
 			rayQueryEXT spec_rq;
-			rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS | gl_RayFlagsTerminateOnFirstHitEXT,
+			rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS,
 					RT_MASK_BOUNCE, spec_origin, 0.001, spec_dir, 10000.0);
 			while (rayQueryProceedEXT(spec_rq)) {
 				if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -401,7 +403,8 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 			// Without SER, procedural geometry is missing from this guide.
 			if ((uint(get_rt_param(RT_PARAM_PROCEDURAL_MASKS)) & RT_MASK_PROCEDURAL_CAMERA) != 0u) {
 				hitObjectEXT spec_hit_object;
-				hitObjectTraceRayEXT(spec_hit_object, tlas, RT_RAY_FLAGS | gl_RayFlagsTerminateOnFirstHitEXT,
+				// The nearest procedural hit within the triangles' (no TerminateOnFirstHit).
+				hitObjectTraceRayEXT(spec_hit_object, tlas, RT_RAY_FLAGS,
 						RT_MASK_PROCEDURAL_CAMERA, 0, 0, 0, spec_origin, 0.001, spec_dir, spec_t_max, 0);
 				if (hitObjectIsHitEXT(spec_hit_object)) {
 					spec_hit_dist = hitObjectGetRayTMaxEXT(spec_hit_object);
