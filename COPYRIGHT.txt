@@ -195,6 +195,14 @@ Copyright: 2013, Jorge Jimenez
  2013, Diego Gutierrez
 License: Expat
 
+Files: servers/rendering/renderer_rd/shaders/raytracing/brdf_inc.glsl
+Comment: Blender Cycles' consistent shading normal (ensure_valid_specular_reflection), adapted from Open Shading Language
+Copyright: 2009-2010, Sony Pictures Imageworks Inc., et al.
+ 2011-2022, Blender Foundation
+ 2014-present, Godot Engine contributors
+ 2007-2014, Juan Linietsky, Ariel Manzur
+License: Expat and BSD-3-clause
+
 Files: thirdparty/accesskit/*
 Comment: AccessKit
 Copyright: 2023, The AccessKit Authors.

@@ -970,9 +970,25 @@ float3 evalMicrofacet(const BrdfData data) {
 // of them land below it; those are rejected (evalIndirectCombinedBRDF()) and end the path, as pbrt-v4's BxDFs
 // (SameHemisphere()), Cycles and Unity HDRP's path tracer (IsAbove()) reject them.
 //
-// Blender Cycles' ensure_valid_specular_reflection() (intern/cycles/kernel/closure/bsdf_util.h; BSD-3-Clause, Copyright
-// 2011-2022 Blender Foundation, adapted from Open Shading Language), whose threshold and closed form this follows: the
-// new normal N' stays in the plane of N and Ng (N' = Nx X + Nz Ng, X the unit part of N across Ng), and
+// Blender Cycles' ensure_valid_specular_reflection() (intern/cycles/kernel/closure/bsdf_util.h, adapted there from Open
+// Shading Language), whose threshold and closed form this follows:
+//   SPDX-FileCopyrightText: 2009-2010 Sony Pictures Imageworks Inc., et al. All Rights Reserved.
+//   SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//   SPDX-License-Identifier: BSD-3-Clause
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met: 1. Redistributions of source code must retain the above copyright notice, this list of
+//   conditions and the following disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice,
+//   this list of conditions and the following disclaimer in the documentation and/or other materials provided with the
+//   distribution. 3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse
+//   or promote products derived from this software without specific prior written permission.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+//   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// The new normal N' stays in the plane of N and Ng (N' = Nx X + Nz Ng, X the unit part of N across Ng), and
 // dot(Ng, reflect(-V, N')) = t solves, with Iz = dot(V, Ng), Ix = dot(V, X), a = Ix^2 + Iz^2, b = 2 (a + Iz t) and
 // c = (Iz + t)^2, as 4 a Nz^4 - 2 b Nz^2 + c = 0, of which one root is valid. Unity HDRP's path tracer makes the same
 // choice (ComputeConsistentShadingNormal(), PathTracingMaterial.hlsl): the material's normal wherever its reflection is
