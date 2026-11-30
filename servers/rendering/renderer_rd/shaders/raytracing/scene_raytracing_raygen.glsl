@@ -215,13 +215,13 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 			break;
 		}
 		const HitRecord r = hit_unpack(payload);
-		const vec3 hit_pos = ray_origin + p_direction * r.hit_t;
+		const vec3 hit_pos = rt_hit_point(ray_origin, p_direction, r.hit_t);
 		if ((r.flags & HIT_FLAG_PASS_THROUGH) == 0u) {
 			opaque_t = distance(p_origin, hit_pos);
 			break;
 		}
 		layers += 1.0;
-		ray_origin = offset_ray_origin(hit_pos, p_direction);
+		ray_origin = rt_spawn_point(hit_pos, r, p_direction);
 	}
 #ifdef RT_TRANSPARENCY_PEELING
 	// rendering/pathtracing/max_transparency_layers: the layers the camera rays peel (peel_camera_segment()).
@@ -285,7 +285,7 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 /// Guide, 3.4.1). The layer is taken as still. Returns its NDC depth, for the depth guide.
 float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3 p_dir) {
 	const ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
-	const vec3 hit_pos = p_origin + p_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(p_origin, p_dir, r.hit_t);
 	const vec3 camera_relative = rt_camera_relative(p_origin, p_dir, r.hit_t);
 	const vec3 V = -p_dir;
 	const vec3 N = consistentShadingNormal(r.normal, r.geometry_normal, V); // The shading's (shade_and_bounce()).
@@ -310,7 +310,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	// As shade_and_bounce()'s, procedural geometry left out.
 	float spec_hit_dist = -1.0;
 	const vec3 spec_dir = reflect(-V, N);
-	const vec3 spec_origin = offset_ray_origin(hit_pos, spec_dir);
+	const vec3 spec_origin = rt_spawn_point(hit_pos, r, spec_dir);
 	// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 	if (r.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 		rayQueryEXT spec_rq;
@@ -665,7 +665,7 @@ void main() {
 			path_cone_bounce(rs, fr.hit_t, true, fr.roughness, fr.cone_curvature_spread);
 #endif
 #endif
-			vec3 ray_origin = offset_ray_origin(origin.xyz + direction.xyz * fr.hit_t, fr.geometry_normal);
+			vec3 ray_origin = rt_spawn_point(rt_hit_point(origin.xyz, direction.xyz, fr.hit_t), fr, front_dir);
 			vec3 ray_dir = front_dir;
 			// The reflected point's direct light and one indirect bounce, as Lumen's front layer reflections: a full path
 			// for every pixel of a window close to the camera doubled the cost of the trace.
@@ -1058,11 +1058,11 @@ void main() {
 	bool rt_front_face = h.is_front_face;
 
 	// A point vertex() removed (NaN position) lets the ray pass through, as raster draws nothing there.
-#define RT_CUSTOM_REMOVED_POINT                          \
-	{                                                    \
-		payload.hit_t = gl_HitTEXT;                      \
-		payload_write_light(payload, vec3(0.0), HIT_FLAG_PASS_THROUGH); \
-		return;                                          \
+#define RT_CUSTOM_REMOVED_POINT                                                                    \
+	{                                                                                              \
+		payload.hit_t = gl_HitTEXT;                                                                \
+		payload_write_pass_through(payload, h.geometry_normal, hit_spawn_offset(h.geometry_normal)); \
+		return;                                                                                    \
 	}
 #include "raytracing_custom_fragment_inc.glsl"
 

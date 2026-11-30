@@ -203,6 +203,13 @@ Copyright: 2009-2010, Sony Pictures Imageworks Inc., et al.
  2007-2014, Juan Linietsky, Ariel Manzur
 License: Expat and BSD-3-clause
 
+Files: servers/rendering/renderer_rd/shaders/raytracing/raytracing_closest_hit_common_inc.glsl
+Comment: NVIDIA self-intersection-avoidance sample (safeSpawnOffset)
+Copyright: 2023, NVIDIA CORPORATION & AFFILIATES
+ 2014-present, Godot Engine contributors
+ 2007-2014, Juan Linietsky, Ariel Manzur
+License: Expat and BSD-3-clause
+
 Files: thirdparty/accesskit/*
 Comment: AccessKit
 Copyright: 2023, The AccessKit Authors.

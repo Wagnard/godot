@@ -53,13 +53,49 @@
 // state (raytracing_shade_inc.glsl). NVIDIA, "Best Practices for Using NVIDIA RTX Ray Tracing (Updated)", Hit shading:
 // "Consider moving common code outside of hit and miss shaders", and "Minimize live state across ray-trace calls": no hit
 // shader traces a ray. In: packed_bounces_flags (the path's flags, read by the primary writes and the front layer) and
-// hit_t (a front layer ray: the opaque surface's distance behind). Normals are 16-bit unorm octahedral pairs.
+// hit_t (a front layer ray: the opaque surface's distance behind). Normals are 16-bit unorm octahedral pairs. The spawn
+// offset (rt_spawn_offset_encode(), hit_spawn_offset()) takes 8 bits of the metalness / specular word.
 
-// PT_PAYLOAD_COMPACT: 40 bytes, no term below 10 bits: albedo fp16 and normals 16-bit octahedral as in the 48-byte layout,
-// roughness / metalness / specular / AO / AO light affect 10-12-bit unorm (finer than the 8-bit textures they come from),
-// emissive and backlight in the shared exponent format RGB9E5 (9-bit mantissas, the range of fp16), at most 2^22 geometries.
+// PT_PAYLOAD_COMPACT: 40 bytes: albedo fp16 and normals 16-bit octahedral as in the 48-byte layout, roughness / AO / AO
+// light affect 10-12-bit unorm (finer than the 8-bit textures they come from), metalness and specular 7-bit unorm (the
+// spawn offset takes the rest of their word), emissive and backlight in the shared exponent format RGB9E5 (9-bit mantissas,
+// the range of fp16), at most 2^22 geometries.
 // Measured on 2026-10-25: no gain over 48 bytes in the forest (PT-SHADE-IN-RAYGEN-STUDY.md, 2d). Off.
 //#define PT_PAYLOAD_COMPACT
+
+uint pack_unorm_bits(float p_value, uint p_bits) {
+	return uint(round(clamp(p_value, 0.0, 1.0) * float((1u << p_bits) - 1u)));
+}
+
+float unpack_unorm_bits(uint p_value, uint p_bits) {
+	return float(p_value & ((1u << p_bits) - 1u)) / float((1u << p_bits) - 1u);
+}
+
+// The hit's spawn offset (hit_spawn_offset()) in 8 bits: a power of two in eighths of an octave, rounded up (at most 9 %
+// more than the bound), from 2^-26 m (15 nm, code 1; smaller offsets round up to it) to 16 m (code 240); code 0 is no
+// offset.
+#define RT_SPAWN_OFFSET_LOG2_MIN -26.0
+#define RT_SPAWN_OFFSET_CODE_MAX 240.0
+
+uint rt_spawn_offset_encode(float p_offset) {
+	if (!(p_offset > 0.0)) {
+		return 0u;
+	}
+	const float code = ceil((log2(p_offset) - RT_SPAWN_OFFSET_LOG2_MIN) * 8.0);
+	return uint(clamp(code, 1.0, RT_SPAWN_OFFSET_CODE_MAX));
+}
+
+float rt_spawn_offset_decode(uint p_code) {
+	return p_code == 0u ? 0.0 : exp2(float(p_code) * 0.125 + RT_SPAWN_OFFSET_LOG2_MIN);
+}
+
+/// The point p_t along the ray p_origin + t * p_dir, as the closest hit (hit_spawn_offset()) and the raygen
+/// (rt_spawn_point()) both compute it: not contracted, so the two stages get the same floats (a multiply and an add, each
+/// correctly rounded in Vulkan's and D3D's float32 rules), and the spawn offset measured in one holds in the other.
+vec3 rt_hit_point(vec3 p_origin, vec3 p_dir, float p_t) {
+	precise vec3 p = p_origin + p_dir * p_t;
+	return p;
+}
 
 #define HIT_FLAG_UNSHADED (1u << 28u)
 #define HIT_FLAG_SPECULAR_DISABLED (1u << 29u)
@@ -76,21 +112,13 @@ struct PathPayload {
 	uint oct_normal; // The material's shading normal, world space.
 	uint albedo_rg; // fp16 pair.
 	uint albedo_b_ao_light_affect_flags; // fp16 albedo b, 12-bit AO light affect, HIT_FLAG_* in bits 28-31.
-	uint roughness_metalness_specular; // unorm 10 / 11 / 11 bits.
+	uint roughness_metalness_specular_spawn; // unorm 10 / 7 / 7 bits, the spawn offset's 8-bit code.
 	uint emissive; // RGB9E5. A miss: the light it brings, by the multiple importance sampling weight.
 	uint backlight; // RGB9E5.
 	uint geometry_idx_ao; // Bits 0-21: the geometry index; 22-31: AO (unorm10).
 };
 
 #define HIT_GEOMETRY_IDX_MASK 0x003FFFFFu
-
-uint pack_unorm_bits(float p_value, uint p_bits) {
-	return uint(round(clamp(p_value, 0.0, 1.0) * float((1u << p_bits) - 1u)));
-}
-
-float unpack_unorm_bits(uint p_value, uint p_bits) {
-	return float(p_value & ((1u << p_bits) - 1u)) / float((1u << p_bits) - 1u);
-}
 
 // The shared exponent format of GL_EXT_texture_shared_exponent (N = 9, B = 15), as the extension's specification encodes it.
 uint pack_rgb9e5(vec3 p_c) {
@@ -120,22 +148,12 @@ struct PathPayload {
 	uint emissive_rg; // A miss: the light it brings, by the multiple importance sampling weight.
 	uint emissive_b_backlight_r;
 	uint backlight_gb;
-	uint metalness_specular; // unorm16 pairs.
+	uint metalness_specular_spawn; // unorm12 pair (finer than the 8-bit textures they come from), the spawn offset's 8-bit code.
 	uint ao_ao_light_affect; // RT_RAY_CONES: unorm12 pair, and in bits 24-31 the hit's curvature spread (rt_cone_curvature_pack()).
 	uint geometry_idx_flags; // Bits 0-27: the geometry index; 28-31: HIT_FLAG_*.
 };
 
 #define HIT_GEOMETRY_IDX_MASK 0x0FFFFFFFu
-
-#ifdef RT_RAY_CONES
-uint pack_unorm_bits(float p_value, uint p_bits) {
-	return uint(round(clamp(p_value, 0.0, 1.0) * float((1u << p_bits) - 1u)));
-}
-
-float unpack_unorm_bits(uint p_value, uint p_bits) {
-	return float(p_value & ((1u << p_bits) - 1u)) / float((1u << p_bits) - 1u);
-}
-#endif
 
 #endif
 
@@ -154,6 +172,8 @@ struct HitRecord {
 	float ao_light_affect;
 	uint geometry_idx;
 	uint flags;
+	// How far along geometry_normal a ray leaving the hit starts from origin + hit_t * direction (rt_spawn_point()).
+	float spawn_offset;
 #ifdef RT_RAY_CONES
 	float cone_curvature_spread; // What a reflection at the hit adds to the cone's spread (hit_cone_curvature_spread()).
 #endif
@@ -197,14 +217,14 @@ float rt_cone_curvature_unpack(uint p_packed) {
 uint rt_payload_cone_curvature = 0u;
 #endif // RT_RAY_CONES
 
-/// What the closest hit returns (hit_t aside).
-void payload_write_material(inout PathPayload p, vec3 p_geometry_normal, vec3 p_normal, vec3 p_albedo, float p_roughness, float p_metalness, float p_specular, vec3 p_emissive, vec3 p_backlight, float p_ao, float p_ao_light_affect, uint p_geometry_idx, uint p_flags) {
+/// What the closest hit returns (hit_t aside). p_spawn_offset: hit_spawn_offset().
+void payload_write_material(inout PathPayload p, vec3 p_geometry_normal, vec3 p_normal, vec3 p_albedo, float p_roughness, float p_metalness, float p_specular, vec3 p_emissive, vec3 p_backlight, float p_ao, float p_ao_light_affect, uint p_geometry_idx, uint p_flags, float p_spawn_offset) {
 #ifdef PT_PAYLOAD_COMPACT
 	p.oct_geometry_normal = packUnorm2x16(vec3_to_oct(p_geometry_normal));
 	p.oct_normal = packUnorm2x16(vec3_to_oct(p_normal));
 	p.albedo_rg = pack_half2_clamped(p_albedo.rg);
 	p.albedo_b_ao_light_affect_flags = (pack_half2_clamped(vec2(p_albedo.b, 0.0)) & 0xFFFFu) | (pack_unorm_bits(p_ao_light_affect, 12u) << 16u) | p_flags;
-	p.roughness_metalness_specular = pack_unorm_bits(p_roughness, 10u) | (pack_unorm_bits(p_metalness, 11u) << 10u) | (pack_unorm_bits(p_specular, 11u) << 21u);
+	p.roughness_metalness_specular_spawn = pack_unorm_bits(p_roughness, 10u) | (pack_unorm_bits(p_metalness, 7u) << 10u) | (pack_unorm_bits(p_specular, 7u) << 17u) | (rt_spawn_offset_encode(p_spawn_offset) << 24u);
 	p.emissive = pack_rgb9e5(p_emissive);
 	p.backlight = pack_rgb9e5(p_backlight);
 	p.geometry_idx_ao = (p_geometry_idx & HIT_GEOMETRY_IDX_MASK) | (pack_unorm_bits(p_ao, 10u) << 22u);
@@ -216,7 +236,7 @@ void payload_write_material(inout PathPayload p, vec3 p_geometry_normal, vec3 p_
 	p.emissive_rg = pack_half2_clamped(p_emissive.rg);
 	p.emissive_b_backlight_r = pack_half2_clamped(vec2(p_emissive.b, p_backlight.r));
 	p.backlight_gb = pack_half2_clamped(p_backlight.gb);
-	p.metalness_specular = packUnorm2x16(vec2(p_metalness, p_specular));
+	p.metalness_specular_spawn = pack_unorm_bits(p_metalness, 12u) | (pack_unorm_bits(p_specular, 12u) << 12u) | (rt_spawn_offset_encode(p_spawn_offset) << 24u);
 #ifdef RT_RAY_CONES
 	p.ao_ao_light_affect = pack_unorm_bits(p_ao, 12u) | (pack_unorm_bits(p_ao_light_affect, 12u) << 12u) | (rt_payload_cone_curvature << 24u);
 #else
@@ -238,6 +258,18 @@ void payload_write_light(inout PathPayload p, vec3 p_light, uint p_flags) {
 #endif
 }
 
+/// A point vertex() removed (HIT_FLAG_PASS_THROUGH): the ray goes on from the hit, past its triangle, which needs the
+/// triangle's normal and spawn offset (rt_spawn_point()).
+void payload_write_pass_through(inout PathPayload p, vec3 p_geometry_normal, float p_spawn_offset) {
+	payload_write_light(p, vec3(0.0), HIT_FLAG_PASS_THROUGH);
+	p.oct_geometry_normal = packUnorm2x16(vec3_to_oct(p_geometry_normal));
+#ifdef PT_PAYLOAD_COMPACT
+	p.roughness_metalness_specular_spawn = rt_spawn_offset_encode(p_spawn_offset) << 24u;
+#else
+	p.metalness_specular_spawn = rt_spawn_offset_encode(p_spawn_offset) << 24u;
+#endif
+}
+
 HitRecord hit_unpack(PathPayload p) {
 	HitRecord r;
 	r.hit_t = p.hit_t;
@@ -246,9 +278,10 @@ HitRecord hit_unpack(PathPayload p) {
 	r.normal = oct_to_vec3(unpackUnorm2x16(p.oct_normal) * 2.0 - 1.0);
 	r.albedo = vec3(unpackHalf2x16(p.albedo_rg), unpackHalf2x16(p.albedo_b_ao_light_affect_flags & 0xFFFFu).x);
 	r.ao_light_affect = unpack_unorm_bits(p.albedo_b_ao_light_affect_flags >> 16u, 12u);
-	r.roughness = unpack_unorm_bits(p.roughness_metalness_specular, 10u);
-	r.metalness = unpack_unorm_bits(p.roughness_metalness_specular >> 10u, 11u);
-	r.specular = unpack_unorm_bits(p.roughness_metalness_specular >> 21u, 11u);
+	r.roughness = unpack_unorm_bits(p.roughness_metalness_specular_spawn, 10u);
+	r.metalness = unpack_unorm_bits(p.roughness_metalness_specular_spawn >> 10u, 7u);
+	r.specular = unpack_unorm_bits(p.roughness_metalness_specular_spawn >> 17u, 7u);
+	r.spawn_offset = rt_spawn_offset_decode(p.roughness_metalness_specular_spawn >> 24u);
 	r.emissive = unpack_rgb9e5(p.emissive);
 	r.backlight = unpack_rgb9e5(p.backlight);
 	r.ao = unpack_unorm_bits(p.geometry_idx_ao >> 22u, 10u);
@@ -265,9 +298,9 @@ HitRecord hit_unpack(PathPayload p) {
 	const vec2 e_b_bl_r = unpackHalf2x16(p.emissive_b_backlight_r);
 	r.emissive = vec3(e_rg, e_b_bl_r.x);
 	r.backlight = vec3(e_b_bl_r.y, unpackHalf2x16(p.backlight_gb));
-	const vec2 ms = unpackUnorm2x16(p.metalness_specular);
-	r.metalness = ms.x;
-	r.specular = ms.y;
+	r.metalness = unpack_unorm_bits(p.metalness_specular_spawn, 12u);
+	r.specular = unpack_unorm_bits(p.metalness_specular_spawn >> 12u, 12u);
+	r.spawn_offset = rt_spawn_offset_decode(p.metalness_specular_spawn >> 24u);
 #ifdef RT_RAY_CONES
 	r.ao = unpack_unorm_bits(p.ao_ao_light_affect, 12u);
 	r.ao_light_affect = unpack_unorm_bits(p.ao_ao_light_affect >> 12u, 12u);
@@ -654,23 +687,19 @@ vec2 rand2(inout uint state) {
 }
 
 // ============================================================================
-// RAY ORIGIN OFFSET (prevents self-intersection)
-// Wachter-Binder method: offsets in integer float representation so the
-// displacement scales naturally with position magnitude.
+// RAY ORIGINS (self-intersection avoidance)
 // ============================================================================
-float _offset_component(float p, float n_comp, int of_comp) {
-	const float origin = 1.0 / 32.0;
-	const float float_scale = 1.0 / 65536.0;
-	int shifted = floatBitsToInt(p) + ((p >= 0.0) ? of_comp : -of_comp);
-	float p_i = intBitsToFloat(shifted);
-	return (abs(p) < origin) ? (p + float_scale * n_comp) : p_i;
-}
+// A ray leaving a hit starts off its surface by the error bound of the hit's position, which the closest hit computes
+// (hit_spawn_offset(), NVIDIA's method: "Solving Self-Intersection Artifacts in DirectX Raytracing", 2023) and returns in
+// the payload. Ray Tracing Gems, chapter 6 (Wachter and Binder), which this replaced, offset by 256 ulps of each world
+// coordinate whatever the error: 25 cm along an axis 8-16 km from the origin, where occluders that close to a surface
+// cast no shadow (PT-RAY-ORIGIN-OFFSET-FIXES.md).
 
-vec3 offset_ray_origin(vec3 p, vec3 n) {
-	const float int_scale = 256.0;
-	ivec3 of = ivec3(int_scale * n);
-	return vec3(
-			_offset_component(p.x, n.x, of.x),
-			_offset_component(p.y, n.y, of.y),
-			_offset_component(p.z, n.z, of.z));
+/// Where a ray leaving the hit r toward p_dir starts, from p_hit_pos (rt_hit_point() of the ray that met r): the front
+/// spawn point (along r.geometry_normal) for a direction on the normal's side, the back one for a direction through the
+/// surface (NVIDIA's front and back spawn points).
+vec3 rt_spawn_point(vec3 p_hit_pos, HitRecord r, vec3 p_dir) {
+	const float offset = dot(p_dir, r.geometry_normal) < 0.0 ? -r.spawn_offset : r.spawn_offset;
+	precise vec3 p = fma(vec3(offset), r.geometry_normal, p_hit_pos);
+	return p;
 }

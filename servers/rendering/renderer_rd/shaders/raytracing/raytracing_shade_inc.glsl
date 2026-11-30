@@ -163,7 +163,7 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 	const vec3 reflector_motion = rt_primary_motion(r, p_ray_origin, p_ray_dir, hit_relative);
 	const vec3 N = r.geometry_normal;
 	const vec3 spec_dir = reflect(-V, N);
-	const vec3 spec_origin = offset_ray_origin(p_ray_origin + p_ray_dir * r.hit_t, N);
+	const vec3 spec_origin = rt_spawn_point(rt_hit_point(p_ray_origin, p_ray_dir, r.hit_t), r, spec_dir);
 	if (!rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 		return p_surface_motion_vector; // An untraceable ray (rt_ray_is_finite()): the surface's own motion, as a rough one.
 	}
@@ -279,7 +279,7 @@ void path_cone_bounce(inout PathState ps, float p_hit_t, bool p_specular, float 
 bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p_ray_dir, out vec3 r_offset_normal, out vec3 r_next_dir) {
 	r_offset_normal = r.geometry_normal;
 	r_next_dir = p_ray_dir;
-	const vec3 hit_pos = p_ray_origin + p_ray_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(p_ray_origin, p_ray_dir, r.hit_t);
 	const bool unshaded = (r.flags & HIT_FLAG_UNSHADED) != 0u;
 	float metalness = r.metalness;
 	float roughness = r.roughness;
@@ -374,7 +374,7 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		// Specular hit distance via inline ray query (only for smooth surfaces).
 		float spec_hit_dist = -1.0;
 		vec3 spec_dir = reflect(-V, N);
-		vec3 spec_origin = offset_ray_origin(hit_pos, spec_dir);
+		vec3 spec_origin = rt_spawn_point(hit_pos, r, spec_dir);
 		// An untraceable ray (rt_ray_is_finite()): no reflection distance, as a rough surface.
 		if (roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 			// The nearest hit: no TerminateOnFirstHit, with which the hit returned may not be the closest (DXR spec, "Ray
@@ -431,8 +431,8 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	const uint shadow_ray_flags = rt_performance_ray_flags(ps.packed_bounces_flags);
 	uint rt_light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
 	if (rt_light_count > 0u) {
-		vec3 hit_pos_offset = offset_ray_origin(hit_pos, r.geometry_normal);
-		vec3 hit_pos_back = offset_ray_origin(hit_pos, -r.geometry_normal);
+		vec3 hit_pos_offset = rt_spawn_point(hit_pos, r, r.geometry_normal);
+		vec3 hit_pos_back = rt_spawn_point(hit_pos, r, -r.geometry_normal);
 		bool is_indirect = (diffuse_bounces > 0u);
 #ifdef NRD_ENABLED
 		// SIGMA's sun at the primary hit: lit apart, its shadow denoised by SIGMA (lights_evaluate_sigma_sun()), and left out
@@ -508,9 +508,9 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	if (env_sampling.diffuse || env_sampling.specular) {
 #ifdef NRD_ENABLED
 		vec3 env_specular;
-		vec3 env_light = rt_environment_nee(env_sampling, offset_ray_origin(hit_pos, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state, env_specular);
+		vec3 env_light = rt_environment_nee(env_sampling, rt_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state, env_specular);
 #else
-		vec3 env_light = rt_environment_nee(env_sampling, offset_ray_origin(hit_pos, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state);
+		vec3 env_light = rt_environment_nee(env_sampling, rt_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state);
 #endif
 		ps.radiance += ps.throughput * env_light;
 #ifdef NRD_ENABLED
@@ -656,15 +656,15 @@ bool debug_reflection_view(int p_mode, inout PathState ps, HitRecord r, bool p_m
 		}
 		return false;
 	}
-	const vec3 hit_pos = ray_origin + ray_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
 	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = offset_ray_origin(hit_pos, ray_dir);
+		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 		return true;
 	}
 	if (p_mode == 1) {
 		if (first) {
 			ps.packed_bounces_flags = inc_total_bounce(ps.packed_bounces_flags);
-			ray_origin = offset_ray_origin(hit_pos, r.geometry_normal);
+			ray_origin = rt_spawn_point(hit_pos, r, r.geometry_normal);
 			ray_dir = reflect(ray_dir, r.geometry_normal);
 			return true;
 		}
@@ -675,8 +675,8 @@ bool debug_reflection_view(int p_mode, inout PathState ps, HitRecord r, bool p_m
 		ps.radiance = vec3(0.1, 0.1, 0.4);
 		if (r.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD) {
 			ps.packed_bounces_flags = inc_total_bounce(ps.packed_bounces_flags);
-			ray_origin = offset_ray_origin(hit_pos, r.normal);
 			ray_dir = reflect(ray_dir, r.normal);
+			ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 			return true;
 		}
 		return false;
@@ -719,7 +719,8 @@ bool debug_camera_sees(uint p_geometry_idx, uint p_primitive, vec3 p_origin, vec
 /// Yellow: only transparent casters (rendering/pathtracing/transparent_shadows) in the way, darker with less light through.
 /// Red: an opaque caster the camera rays do not see blocks it. Blue: one they see. Darker: farther. Dark gray: the surface
 /// faces away from the light. Magenta: no directional light.
-vec3 debug_directional_shadow_blocker(vec3 p_hit_pos, vec3 p_geometry_normal) {
+vec3 debug_directional_shadow_blocker(vec3 p_hit_pos, HitRecord r) {
+	const vec3 p_geometry_normal = r.geometry_normal;
 	const uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
 	int sun = -1;
 	for (uint i = 0u; i < light_count; i++) {
@@ -736,7 +737,7 @@ vec3 debug_directional_shadow_blocker(vec3 p_hit_pos, vec3 p_geometry_normal) {
 		return vec3(0.1);
 	}
 
-	const vec3 origin = offset_ray_origin(p_hit_pos, p_geometry_normal);
+	const vec3 origin = rt_spawn_point(p_hit_pos, r, to_sun);
 	if (!rt_ray_is_finite(origin, to_sun, 10000.0)) {
 		return vec3(0.1); // An untraceable ray (rt_ray_is_finite()): as a surface facing away.
 	}
@@ -785,12 +786,12 @@ bool debug_shadow_blocker_view(inout PathState ps, HitRecord r, bool p_missed, i
 		ps.radiance = r.emissive;
 		return false;
 	}
-	const vec3 hit_pos = ray_origin + ray_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
 	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = offset_ray_origin(hit_pos, ray_dir);
+		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 		return true;
 	}
-	ps.radiance = debug_directional_shadow_blocker(hit_pos, r.geometry_normal);
+	ps.radiance = debug_directional_shadow_blocker(hit_pos, r);
 	return false;
 }
 
@@ -806,9 +807,9 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 		ps.radiance = get_total_bounces(ps.packed_bounces_flags) == 0u ? r.emissive : vec3(0.0);
 		return false;
 	}
-	const vec3 hit_pos = ray_origin + ray_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
 	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = offset_ray_origin(hit_pos, ray_dir);
+		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 #ifdef RT_RAY_CONES
 		path_cone_advance(ps, r.hit_t);
 #endif
@@ -819,7 +820,7 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 #ifdef RT_RAY_CONES
 		path_cone_bounce(ps, r.hit_t, true, r.roughness, r.cone_curvature_spread);
 #endif
-		ray_origin = offset_ray_origin(hit_pos, r.geometry_normal);
+		ray_origin = rt_spawn_point(hit_pos, r, r.geometry_normal);
 		ray_dir = reflect(ray_dir, r.geometry_normal);
 		return true;
 	}
@@ -903,7 +904,7 @@ void visibility_fade_keep() {
 // ============================================================================
 
 /// Traces the path's next ray and shades its hit. False when the path ends there (a miss, a debug view, or the shading
-/// ended it); else the ray to trace next. r_hit_t: the hit's distance.
+/// ended it); else the ray to trace next, from the hit's spawn point (rt_spawn_point()). r_hit_t: the hit's distance.
 bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_dir, out float r_hit_t, bool p_camera_ray) {
 	if (!rt_ray_is_finite(ray_origin, ray_dir, 10000.0)) {
 		// An untraceable ray (rt_ray_is_finite(), a degenerate sample): the path ends here and brings nothing more.
@@ -1016,9 +1017,9 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 		ps.radiance += ps.throughput * r.emissive;
 		return false;
 	}
-	const vec3 hit_pos = ray_origin + ray_dir * r.hit_t;
+	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
 	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = offset_ray_origin(hit_pos, ray_dir);
+		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 #ifdef RT_RAY_CONES
 		path_cone_advance(ps, r.hit_t);
 #endif
@@ -1035,7 +1036,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	if (!shade_and_bounce(ps, r, ray_origin, ray_dir, offset_normal, next_dir)) {
 		return false;
 	}
-	ray_origin = offset_ray_origin(hit_pos, offset_normal);
+	ray_origin = rt_spawn_point(hit_pos, r, offset_normal);
 	ray_dir = next_dir;
 	return true;
 }
@@ -1195,7 +1196,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 				if (rand(ps.rng_state) * total_weight < weight) {
 					chosen_throughput = ls.throughput;
 					chosen_flags = ls.packed_bounces_flags;
-					chosen_origin = offset_ray_origin(p_camera_origin + p_camera_dir * r.hit_t, offset_normal);
+					chosen_origin = rt_spawn_point(rt_hit_point(p_camera_origin, p_camera_dir, r.hit_t), r, offset_normal);
 					chosen_dir = next_dir;
 					chosen_weight = weight;
 					layer_chosen = true;

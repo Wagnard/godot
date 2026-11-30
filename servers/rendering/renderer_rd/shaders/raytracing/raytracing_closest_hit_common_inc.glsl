@@ -432,6 +432,106 @@ void debug_visualize(
 #endif // RT_DEBUG_ENABLED
 
 // ============================================================================
+// SPAWN OFFSET (self-intersection avoidance)
+// ============================================================================
+// NVIDIA's method: van Antwerpen, "Solving Self-Intersection Artifacts in DirectX Raytracing", NVIDIA Technical Blog,
+// 2023, and its sample github.com/NVIDIA/self-intersection-avoidance, SelfIntersectionAvoidance.glsl (safeSpawnOffset()),
+// whose computation this follows:
+//   SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+//   SPDX-License-Identifier: BSD-3-Clause
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met: 1. Redistributions of source code must retain the above copyright notice, this list of
+//   conditions and the following disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice,
+//   this list of conditions and the following disclaimer in the documentation and/or other materials provided with the
+//   distribution. 3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse
+//   or promote products derived from this software without specific prior written permission.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+//   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// The hit is rebuilt from its triangle's vertices as the BLAS has them and its barycentrics, in object space (the base
+// vertex added last), then in world space (the translation added last), and the error of that position is bounded:
+// reconstruction and intersection in object space (c0, c1, the triangle's extent), the object-to-world transform (c1, c2)
+// and the world-to-object transform the traversal applied to the ray (c2). The bound, along the triangle's normal, is
+// what a ray must start off the surface: about 1 mm per 4 km from the world origin (the blog), against 256 ulps of each
+// coordinate with Ray Tracing Gems' method (25 cm at 8-16 km).
+//
+// The shading is in the raygen, which has the ray but not the triangle, and starts from origin + hit_t * direction
+// (rt_hit_point(), the same floats in both stages). So the offset returned also covers how far that point lies from the
+// rebuilt one along the normal (measured here), one ulp of it for the rounding of the spawn point itself, and it is
+// measured along the payload's geometry normal, which the raygen offsets along. 8 bits of the payload
+// (rt_spawn_offset_encode()).
+
+/// The spawn offset of this hit, along p_normal (the payload's geometry normal, which may be a smooth normal).
+float hit_spawn_offset(vec3 p_normal) {
+	const float c0 = 5.9604644775390625E-8;
+	const float c1 = 1.788139769587360206060111522674560546875E-7;
+	const float c2 = 1.19209317972490680404007434844970703125E-7;
+	const mat4x3 o2w = gl_ObjectToWorldEXT;
+	const mat4x3 w2o = gl_WorldToObjectEXT;
+	precise vec3 obj_position;
+	vec3 obj_normal;
+	vec3 obj_err;
+#ifdef ENABLE_INTERSECTION_SHADERS
+	if ((geometries[gl_InstanceCustomIndexEXT].flags & FLAG_PROCEDURAL) != 0u) {
+		// No triangle: the point the intersection shader reported, whose error its own code decides. Ray Tracing Gems'
+		// 256 ulps, in object space, where that code computed it.
+		obj_position = gl_ObjectRayOriginEXT + gl_ObjectRayDirectionEXT * gl_HitTEXT;
+		obj_normal = transpose(mat3(o2w)) * p_normal; // So that the world normal below is p_normal.
+		obj_err = (256.0 * c2) * abs(obj_position) + c1;
+	} else
+#endif
+	{
+		const GeometryData geom = geometries[gl_InstanceCustomIndexEXT];
+		uint i0, i1, i2;
+		get_triangle_indices(geom, i0, i1, i2);
+		const vec3 v0 = fetch_blas_position(geom, i0);
+		const vec3 v1 = fetch_blas_position(geom, i1);
+		const vec3 v2 = fetch_blas_position(geom, i2);
+		precise vec3 edge1 = v1 - v0;
+		precise vec3 edge2 = v2 - v0;
+		// Interpolate with the barycentrics, the base vertex added last.
+		obj_position = v0 + fma(vec3(attribs.x), edge1, vec3(attribs.y) * edge2);
+		obj_normal = cross(edge1, edge2);
+		const vec3 extent3 = abs(edge1) + abs(edge2) + abs(edge1 - edge2);
+		const float extent = max(max(extent3.x, extent3.y), extent3.z);
+		// Object space error of the reconstruction and the intersection.
+		obj_err = fma(vec3(c0), abs(v0), vec3(c1 * extent));
+	}
+	// To world space, the translation added last.
+	precise vec3 wld_position;
+	wld_position.x = o2w[3][0] + fma(o2w[0][0], obj_position.x, fma(o2w[1][0], obj_position.y, o2w[2][0] * obj_position.z));
+	wld_position.y = o2w[3][1] + fma(o2w[0][1], obj_position.x, fma(o2w[1][1], obj_position.y, o2w[2][1] * obj_position.z));
+	wld_position.z = o2w[3][2] + fma(o2w[0][2], obj_position.x, fma(o2w[1][2], obj_position.y, o2w[2][2] * obj_position.z));
+	// The normal by the inverse transpose, normalized here: its inverse length scales the object space bound.
+	vec3 wld_normal = transpose(mat3(w2o)) * obj_normal;
+	const float wld_scale = inversesqrt(dot(wld_normal, wld_normal));
+	wld_normal *= wld_scale;
+	// World space error of the object-to-world transform.
+	const mat4x3 abs_o2w = mat4x3(abs(o2w[0]), abs(o2w[1]), abs(o2w[2]), abs(o2w[3]));
+	const vec3 wld_err = fma(vec3(c1), mat3(abs_o2w) * abs(obj_position), c2 * abs(o2w[3]));
+	// Object space error of the world-to-object transform of the ray during traversal.
+	const mat4x3 abs_w2o = mat4x3(abs(w2o[0]), abs(w2o[1]), abs(w2o[2]), abs(w2o[3]));
+	obj_err = fma(vec3(c2), abs_w2o * vec4(abs(wld_position), 1.0), obj_err);
+	float wld_offset = fma(wld_scale, dot(obj_err, abs(obj_normal)), dot(wld_err, abs(wld_normal)));
+
+	// The raygen's point: its distance to the rebuilt point along the normal, and one ulp for the spawn point's rounding.
+	const vec3 ray_point = rt_hit_point(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, gl_HitTEXT);
+	wld_offset += abs(dot(ray_point - wld_position, wld_normal)) + c2 * dot(abs(ray_point), abs(wld_normal));
+	// Along the payload's normal: as far again as it leans from the triangle's (at most 4 times, past 75 degrees).
+	const float along = wld_offset / max(abs(dot(p_normal, wld_normal)), 0.25);
+	if (along >= 0.0 && along < 16.0) {
+		return along;
+	}
+	// A degenerate triangle (no normal): 256 ulps of the point, as Ray Tracing Gems' method offset every hit.
+	return (256.0 * c2) * dot(abs(ray_point), abs(p_normal)) + c1;
+}
+
+// ============================================================================
 // THE HIT'S MATERIAL, FOR THE RAYGEN
 // ============================================================================
 
@@ -448,7 +548,7 @@ void hit_pack(HitData h, MaterialResult m) {
 	}
 #endif
 	payload_write_material(payload, h.geometry_normal, m.normal, m.albedo, m.roughness, m.metalness, m.specular, m.emissive, m.backlight, m.ao, m.ao_light_affect,
-			h.geometry_idx, (m.unshaded ? HIT_FLAG_UNSHADED : 0u) | (m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u));
+			h.geometry_idx, (m.unshaded ? HIT_FLAG_UNSHADED : 0u) | (m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u), hit_spawn_offset(h.geometry_normal));
 #ifdef RT_TRANSPARENCY_PEELING
 	if (is_front_layer_ray(payload.packed_bounces_flags)) {
 		payload_write_peel_alpha(payload, m.ao, m.ao_light_affect, m.alpha);
