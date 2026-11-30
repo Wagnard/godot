@@ -3130,6 +3130,12 @@ void RenderingDeviceDriverD3D12::_report_device_removed(const char *p_where) {
 	if (context_driver->is_dred_enabled()) {
 		_print_dred_report();
 	}
+
+	// Godot cannot recreate a device, and every call made on a removed one fails: going on only reaches third-party
+	// code that does not check (AMD's FSR 3.1 context creation dereferenced a descriptor heap it failed to create, and
+	// the game froze in the crash handler). Stop here, as the Vulkan driver does when vkQueueSubmit() reports
+	// VK_ERROR_DEVICE_LOST.
+	CRASH_NOW_MSG("D3D12 device was removed. This could be due to a driver issue, a hardware issue, or the driver resetting itself because it was unresponsive for too long (TDR).");
 }
 
 static const char *_dred_op_name(D3D12_AUTO_BREADCRUMB_OP p_op) {
