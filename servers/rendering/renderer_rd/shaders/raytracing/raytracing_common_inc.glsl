@@ -132,8 +132,8 @@ vec3 rt_camera_relative_to_object(vec3 p_camera_relative, mat4x3 p_object_to_wor
 	return mat3(p_world_to_object) * relative_to_object;
 }
 
-// The images of a pixel's primary surface that several stages write (the closest hit, the miss, the raygen) and the raygen
-// reads back, all across TraceRay and reorder points: `coherent` (DXIL globallycoherent), and every stage that writes
+// The images of a pixel's primary surface that several stages write (the miss, the raygen) and the raygen reads back, all
+// across TraceRay and reorder points: `coherent` (DXIL globallycoherent), and every stage that writes
 // them follows its writes with rt_primary_outputs_barrier(), before its next TraceRay / reorder point. DXR, "Execution and
 // memory ordering": memory operations of a callee "can similarly be guaranteed to be visible to the caller [...] with
 // similar UAV declaration and writes followed by memory barrier in the writing shader", the UAV [globallycoherent]; DXR,
@@ -142,7 +142,8 @@ vec3 rt_camera_relative_to_object(vec3 p_camera_relative, mat4x3 p_object_to_wor
 // closesthit shader and read in the raygeneration shader", a [globallycoherent] UAV whose writer issues a
 // DeviceMemoryBarrier "between the write and the reorder point" (the stronger form of [reordercoherent]). Vulkan: a
 // Coherent image with a device scope barrier covers the ShaderCallKHR scope. NVIDIA showed the writes without them;
-// nothing guaranteed it.
+// nothing guaranteed it. Which stage writes each one is said where it is declared; no closest hit writes any
+// (PT-PRIMARY-OUTPUTS-RAYGEN-FIXES).
 #define RT_PRIMARY_OUTPUT coherent
 void rt_primary_outputs_barrier() {
 	memoryBarrierImage();
@@ -154,11 +155,15 @@ void rt_primary_outputs_barrier() {
 // code that writes them is under DLSS_RR_ENABLED / NRD_ENABLED.
 
 // The guides of the primary surfaces: DLSS Ray Reconstruction's, which NRD (NRD_ENABLED) also takes: its normal and
-// roughness, and the albedos the diffuse and specular light were divided by (raytracing_nrd_composite.glsl).
+// roughness, and the albedos the diffuse and specular light were divided by (raytracing_nrd_composite.glsl). Written by the
+// miss shader where the camera ray misses and by the raygen (shade_and_bounce(), the front layer, the peeled layers),
+// which reads them back across later traces: RT_PRIMARY_OUTPUT.
 layout(set = 0, binding = 9, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_diffuse_albedo;
 layout(set = 0, binding = 10, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_specular_albedo;
 layout(set = 0, binding = 11, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_normal_roughness;
 
+// Ray Reconstruction's specular hit distance: the miss shader and the raygen write it, and the raygen writes it again over
+// the front layer or a peeled layer: RT_PRIMARY_OUTPUT.
 layout(set = 0, binding = 12, r16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_specular_hit_dist;
 // The primary hit's depth guide, written by the raygen: NDC depth for Ray Reconstruction (RenderRaytracing::
 // dlss_rr_get_depth()); NRD's IN_VIEWZ in the NRD variants, the view depth, NRD_SKY_VIEW_Z where the camera ray missed.
@@ -170,8 +175,11 @@ layout(set = 0, binding = 44, rg16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_s
 // Binding 14 is reserved for GlobalShaderUniformData (declared above).
 // Samplers occupy 16-27 (see raytracing_samplers_inc.glsl); velocity sits at
 // the first free slot past them so we do not collide with either.
-layout(set = 0, binding = 28, rg16f) RT_PRIMARY_OUTPUT uniform image2D rt_velocity_image;
-layout(set = 0, binding = 15, r32f) RT_PRIMARY_OUTPUT uniform image2D rt_depth_image;
+// The primary surface's motion vectors and NDC depth: written once per pixel by the raygen alone, from sample 0's camera
+// ray (rt_primary_depth / rt_primary_velocity, raytracing_shade_inc.glsl), and never read back by the path tracer: no
+// coherence needed. The closest hit wrote them, and the raygen read them back, until PT-PRIMARY-OUTPUTS-RAYGEN-FIXES.
+layout(set = 0, binding = 28, rg16f) uniform image2D rt_velocity_image;
+layout(set = 0, binding = 15, r32f) uniform image2D rt_depth_image;
 
 #endif // !RT_STAGE_ANY_HIT
 

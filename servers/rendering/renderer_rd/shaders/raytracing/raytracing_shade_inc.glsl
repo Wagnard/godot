@@ -63,6 +63,87 @@ void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float segment_dist, in
 	throughput *= (1.0 - fog.a);
 }
 
+// ============================================================================
+// THE PRIMARY SURFACE'S DEPTH AND MOTION
+// ============================================================================
+// Sample 0's camera ray, its last trace at bounce 0 (past the points vertex() removed and the hits a visibility fade
+// dropped): the raygen keeps its NDC depth and motion vector in these variables and writes rt_depth_image and
+// rt_velocity_image once, at the end of the pixel (rt_primary_outputs_store()). Nothing reads those images back. The
+// closest hit wrote them and the raygen read them back across TraceRay until PT-PRIMARY-OUTPUTS-RAYGEN-FIXES: legal with
+// RT_PRIMARY_OUTPUT, but not the vendors' shape (NVIDIA, "Best Practices for Using NVIDIA RTX Ray Tracing (Updated)":
+// shading and its outputs in the raygen; on Intel's D3D12 driver only values loaded by another pass proved reliable,
+// PT-NRD-COMPOSITE-NAN-WA.md).
+float rt_primary_depth = 0.0; // 0 where the camera ray left the scene (the far plane, reverse Z), as raster's depth.
+vec2 rt_primary_velocity = vec2(0.0); // rt_motion_vector()'s convention.
+vec3 rt_primary_point_motion = vec3(0.0); // The hit point's own motion (rt_point_motion()), for the specular motion vectors.
+
+#ifdef USE_SER
+// The hit's attributes, from its hit object (hitObjectGetAttributesEXT()): of the type its hit group's shaders declare (HLSL
+// SER proposal 0027, HitObject::GetAttributes: "attr_t must match the committed attributes' type"): a triangle's
+// barycentrics (BuiltInTriangleIntersectionAttributes), or the structure a procedural hit group's intersection shader
+// reports (HitAttribs, raytracing_common_inc.glsl).
+struct RTProceduralHitAttribs {
+	vec2 bary_or_uv;
+	uint packed_normal;
+	uint packed_tangent;
+	uint prev_pos_delta_yz;
+};
+layout(location = 0) hitObjectAttributeEXT vec2 rt_hit_object_barycentrics;
+layout(location = 1) hitObjectAttributeEXT RTProceduralHitAttribs rt_hit_object_procedural;
+
+/// The motion of the point at camera-relative position p_pos that the hit object p_hit hit (rt_point_motion()), from what
+/// the hit object holds: its geometry, primitive, transforms and attributes, what the closest hit reads from its built-ins.
+vec3 rt_hit_object_motion(hitObjectEXT p_hit, vec3 p_pos) {
+	const uint geometry_idx = uint(hitObjectGetInstanceCustomIndexEXT(p_hit));
+	if (!rt_geometry_has_motion(geometry_idx)) {
+		return vec3(0.0);
+	}
+	vec2 barycentrics = vec2(0.0);
+	vec3 procedural_delta = vec3(0.0);
+	if ((geometries[geometry_idx].flags & FLAG_PROCEDURAL) != 0u) {
+		hitObjectGetAttributesEXT(p_hit, 1);
+		procedural_delta = rt_procedural_prev_delta(rt_hit_object_procedural.packed_normal, rt_hit_object_procedural.packed_tangent, rt_hit_object_procedural.prev_pos_delta_yz);
+	} else {
+		hitObjectGetAttributesEXT(p_hit, 0);
+		barycentrics = rt_hit_object_barycentrics;
+	}
+	return rt_point_motion(geometry_idx, uint(hitObjectGetPrimitiveIndexEXT(p_hit)), barycentrics, hitObjectGetObjectToWorldEXT(p_hit),
+			hitObjectGetWorldToObjectEXT(p_hit), p_pos, procedural_delta);
+}
+#else
+/// Without SER: a motion ray through the shadow ray type (RT_SHADOW_RAY_TYPE, SceneShaderRaytracing::hit_sbt_records_per_slot()),
+/// whose closest hit returns the hit's geometry index and motion (payload_write_hit_motion()), what the closest hit of the
+/// material, its payload full, cannot return. The ray p_origin + t * p_dir again, kept to a short interval around its hit at
+/// p_t on geometry p_geometry_idx, of mask p_mask, and only where that geometry may have moved: a still one is found from
+/// its data alone. Opaque (no any-hit), back faces culled as the camera rays: the nearest triangle there, its own unless a
+/// coplanar triangle of another geometry lies in front within the interval, then taken as still. A procedural slot's
+/// shadow record is its own hit group, whose closest hit returns the material: taken as still.
+vec3 rt_motion_trace(vec3 p_origin, vec3 p_dir, float p_t, uint p_mask, uint p_geometry_idx) {
+	if (!rt_geometry_has_motion(p_geometry_idx) || (geometries[p_geometry_idx].flags & FLAG_PROCEDURAL) != 0u) {
+		return vec3(0.0);
+	}
+	const float margin = p_t * 1e-3 + 1e-3;
+	if (!rt_ray_is_finite(p_origin, p_dir, p_t + margin)) {
+		return vec3(0.0); // An untraceable ray (rt_ray_is_finite()): taken as still.
+	}
+	// A shadow ray for the miss shader, which ends it at once (as nrd_sigma_occluder_distance()).
+	payload.packed_bounces_flags = set_shadow_ray(0u);
+	traceRayEXT(tlas, RT_RAY_FLAGS | gl_RayFlagsOpaqueEXT, p_mask, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, max(p_t - margin, 0.0), p_dir, p_t + margin, 0);
+	if (is_path_terminated(payload.packed_bounces_flags)) {
+		return vec3(0.0);
+	}
+	uint geometry_idx;
+	const vec3 motion = hit_unpack_motion(payload, geometry_idx);
+	return geometry_idx == p_geometry_idx ? motion : vec3(0.0);
+}
+#endif
+
+/// The images of rt_primary_depth and rt_primary_velocity, once per pixel.
+void rt_primary_outputs_store(ivec2 p_pixel) {
+	imageStore(rt_depth_image, p_pixel, vec4(rt_primary_depth));
+	imageStore(rt_velocity_image, p_pixel, vec4(rt_primary_velocity, 0.0, 0.0));
+}
+
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 // ============================================================================
 // SPECULAR MOTION VECTORS (DLSS Ray Reconstruction)
@@ -73,78 +154,8 @@ void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float segment_dist, in
 // Required bindings: motion_indices[], motion_transforms[] (the raygen declares them).
 // Positions are camera-relative and motions previous minus current (rt_motion_vector(), raytracing_common_inc.glsl).
 
-/// The motion since the previous frame of the point at camera-relative position p_pos, on triangle p_primitive (at
-/// p_barycentrics) of geometry p_geometry_idx that a ray query met: as write_primary_hit_velocity() finds it in the closest
-/// hit (the instance's previous transform, a deformed mesh's previous vertices, a merged MultiMesh's previous instance
-/// transforms).
-vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics, mat4x3 p_object_to_world, mat4x3 p_world_to_object, vec3 p_pos) {
-	const GeometryData geom = geometries[p_geometry_idx];
-	const int mi = motion_indices[p_geometry_idx];
-	const bool deformed = (geom.flags & FLAG_DEFORMED) != 0u && (geom.prev_vertex_address_lo | geom.prev_vertex_address_hi) != 0u;
-	if (mi < 0 && !deformed && geom.multimesh_previous_offset == geom.multimesh_offset) {
-		return vec3(0.0);
-	}
-	mat4x3 prev_object_to_world = p_object_to_world;
-	if (mi >= 0) {
-		const InstanceMotionData m = motion_transforms[mi];
-		prev_object_to_world = mat4x3(transpose(mat4(
-				vec4(m.prev_xform[0], m.prev_xform[1], m.prev_xform[2], m.prev_xform[3]),
-				vec4(m.prev_xform[4], m.prev_xform[5], m.prev_xform[6], m.prev_xform[7]),
-				vec4(m.prev_xform[8], m.prev_xform[9], m.prev_xform[10], m.prev_xform[11]),
-				vec4(0.0, 0.0, 0.0, 1.0))));
-	}
-	vec3 obj_pos = rt_camera_relative_to_object(p_pos, p_object_to_world, p_world_to_object);
-	vec3 prev_obj_pos = obj_pos;
-	if (deformed) {
-		// The current and the previous point from the vertices, at the same barycentrics (write_primary_hit_velocity()).
-		uint i0, i1, i2;
-		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);
-		const vec3 bary = vec3(1.0 - p_barycentrics.x - p_barycentrics.y, p_barycentrics.x, p_barycentrics.y);
-		const uint stride_floats = geom.position_stride >> 2;
-		obj_pos = interpolate_deformed_position(geom.vertex_address, stride_floats, i0, i1, i2, bary);
-		prev_obj_pos = interpolate_deformed_position(packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi)), stride_floats, i0, i1, i2, bary);
-	} else if (geom.multimesh_previous_offset != geom.multimesh_offset) {
-		uint i0, i1, i2;
-		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);
-		prev_obj_pos = multimesh_previous_position(geom, i0, obj_pos);
-	}
-	return rt_instance_motion(p_object_to_world, prev_object_to_world, obj_pos, prev_obj_pos);
-}
-
-/// The motion since the previous frame of the hit r of the ray p_ray_origin + t * p_ray_dir, at camera-relative position
-/// p_pos. A geometry that did not move is found from its data alone; one that moved is met again by a ray query along the
-/// same ray, kept to that geometry and to a short interval around the hit, which gives what the closest hit had: its
-/// triangle and transforms. Procedural geometry, which a ray query cannot intersect, is taken as still. Not through the
-/// payload: two more fields written by the closest hit broke the path tracer on NVIDIA's Vulkan driver with SER (no light
-/// but the albedo, black areas), the driver defect of PT-VK-SER-PAYLOAD-WA.md.
-vec3 rt_primary_motion(HitRecord r, vec3 p_ray_origin, vec3 p_ray_dir, vec3 p_pos) {
-	const GeometryData geom = geometries[r.geometry_idx];
-	const bool deformed = (geom.flags & FLAG_DEFORMED) != 0u && (geom.prev_vertex_address_lo | geom.prev_vertex_address_hi) != 0u;
-	const bool moved = motion_indices[r.geometry_idx] >= 0 || deformed || geom.multimesh_previous_offset != geom.multimesh_offset;
-	if (!moved || (geom.flags & FLAG_PROCEDURAL) != 0u) {
-		return vec3(0.0);
-	}
-	const float margin = r.hit_t * 1e-3 + 1e-3;
-	if (!rt_ray_is_finite(p_ray_origin, p_ray_dir, r.hit_t + margin)) {
-		return vec3(0.0); // An untraceable ray (rt_ray_is_finite()): taken as still.
-	}
-	rayQueryEXT rq;
-	// Every candidate of the interval comes to the loop (no opaque shortcut), so the hit's own triangle is the one kept.
-	rayQueryInitializeEXT(rq, tlas, RT_RAY_FLAGS | gl_RayFlagsNoOpaqueEXT, RT_MASK_BOUNCE, p_ray_origin, max(r.hit_t - margin, 0.0), p_ray_dir, r.hit_t + margin);
-	while (rayQueryProceedEXT(rq)) {
-		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT && uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) == r.geometry_idx) {
-			rayQueryConfirmIntersectionEXT(rq);
-		}
-	}
-	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-		return vec3(0.0);
-	}
-	return rt_point_motion(r.geometry_idx, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)), rayQueryGetIntersectionBarycentricsEXT(rq, true),
-			rayQueryGetIntersectionObjectToWorldEXT(rq, true), rayQueryGetIntersectionWorldToObjectEXT(rq, true), p_pos);
-}
-
 /// The specular motion vector of the primary hit r of the ray p_ray_origin + t * p_ray_dir, whose own motion vector is
-/// p_surface_motion_vector.
+/// p_surface_motion_vector and own motion p_reflector_motion (the camera ray's, rt_primary_point_motion).
 /// NVIDIA's design (dlss_rr_specular_motion_vector(), raytracing_closest_hit_common_inc.glsl:703-743 at 49a825dc52): the
 /// surface is a mirror plane, whose virtual image of the reflected point lies on the view ray at the reflection's distance
 /// and moves with the mirror, plus the reflected point's own motion mirrored through the plane. Past the roughness of
@@ -152,7 +163,7 @@ vec3 rt_primary_motion(HitRecord r, vec3 p_ray_origin, vec3 p_ray_dir, vec3 p_po
 /// geometry normal: the waves of a normal map would scatter the virtual image per pixel. The reflected point is the
 /// closest hit of the reflection ray (NVIDIA's query stopped at the first hit found, a farther one at times). r_hit_dist:
 /// the reflection's distance, -1 where it reaches the sky, as dlss_rr_specular_hit_dist holds it.
-vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin, vec3 p_ray_dir, vec2 p_surface_motion_vector, out float r_hit_dist) {
+vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin, vec3 p_ray_dir, vec2 p_surface_motion_vector, vec3 p_reflector_motion, out float r_hit_dist) {
 	r_hit_dist = -1.0;
 	if (p_roughness >= MAX_DENOISER_SPECULAR_HIT_THRESHOLD) {
 		return p_surface_motion_vector;
@@ -160,7 +171,7 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 	const vec3 V = -p_ray_dir;
 	// The hit's camera-relative position, for its motion; its absolute one only as the reflection ray's origin.
 	const vec3 hit_relative = rt_camera_relative(p_ray_origin, p_ray_dir, r.hit_t);
-	const vec3 reflector_motion = rt_primary_motion(r, p_ray_origin, p_ray_dir, hit_relative);
+	const vec3 reflector_motion = p_reflector_motion;
 	const vec3 N = r.geometry_normal;
 	const vec3 spec_dir = reflect(-V, N);
 	const vec3 spec_origin = rt_spawn_point(rt_hit_point(p_ray_origin, p_ray_dir, r.hit_t), r, spec_dir);
@@ -186,7 +197,7 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 		reflected_motion = rt_point_motion(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, true)),
 				uint(rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, true)), rayQueryGetIntersectionBarycentricsEXT(spec_rq, true),
 				rayQueryGetIntersectionObjectToWorldEXT(spec_rq, true), rayQueryGetIntersectionWorldToObjectEXT(spec_rq, true),
-				rt_camera_relative(spec_origin, spec_dir, spec_t));
+				rt_camera_relative(spec_origin, spec_dir, spec_t), vec3(0.0));
 	}
 #ifdef USE_SER
 	// Procedural geometry, found by its hit group's intersection shader only (see the specular hit distance below): nearer
@@ -363,11 +374,8 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		// Ray Reconstruction takes the specular motion vectors instead of the hit distance (dlss.cpp), which stays written
 		// for its debug view, from the same reflection ray.
 		float spec_hit_dist;
-		// The surface's own motion vector, which the closest hit wrote to the velocity in this sample's camera ray
-		// (write_primary_hit_velocity(), visible here through RT_PRIMARY_OUTPUT), as the raygen reads its depth back for
-		// the depth guides (rt_depth_image).
-		const vec2 surface_motion_vector = imageLoad(rt_velocity_image, pixel).xy;
-		const vec2 specular_motion_vector = rt_specular_motion_vector(r, roughness, p_ray_origin, p_ray_dir, surface_motion_vector, spec_hit_dist);
+		// The surface's own motion vector and motion, from this sample's camera ray (rt_primary_velocity, trace_path_ray()).
+		const vec2 specular_motion_vector = rt_specular_motion_vector(r, roughness, p_ray_origin, p_ray_dir, rt_primary_velocity, rt_primary_point_motion, spec_hit_dist);
 		imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(specular_motion_vector, 0.0, 0.0));
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 #elif defined(DLSS_RR_ENABLED)
@@ -986,6 +994,24 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #endif
 #endif
 	r_hit_t = r.hit_t;
+	if (get_total_bounces(ps.packed_bounces_flags) == 0u && is_sample_zero(ps.packed_bounces_flags)) {
+		// Sample 0's camera ray (rt_primary_depth): its depth and motion, as the closest hit and the miss shader computed them
+		// from the same ray (rt_camera_relative() of the ray and the hit's distance; a miss, a far point along the ray).
+		const vec3 primary_pos = rt_camera_relative(ray_origin, ray_dir, missed ? 10000.0 : r.hit_t);
+		rt_primary_depth = missed ? 0.0 : rt_ndc_depth(primary_pos);
+		rt_primary_point_motion = vec3(0.0);
+		if (!missed) {
+#ifdef USE_SER
+			rt_primary_point_motion = rt_hit_object_motion(hitObject, primary_pos);
+#else
+			// A hit that returns no geometry index (a debug view's color, a point vertex() removed) is taken as still.
+			if ((r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
+				rt_primary_point_motion = rt_motion_trace(ray_origin, ray_dir, r.hit_t, mask, r.geometry_idx);
+			}
+#endif
+		}
+		rt_primary_velocity = rt_motion_vector(primary_pos, rt_primary_point_motion);
+	}
 #ifdef RT_DEBUG_ENABLED
 	{
 		const int vis_mode = int(get_rt_param(RT_PARAM_VIS_MODE));

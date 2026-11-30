@@ -263,12 +263,13 @@ uint rt_light_shadow_mask(RTLightData p_light, bool p_self_shadowing_receiver) {
 // The shadow ray functions below take p_ray_flags, added to their own: gl_RayFlagsOpaqueEXT from the hits that
 // rendering/pathtracing/quality_preset Performance traces without any-hit shaders (rt_performance_ray_flags()), else 0.
 
-// The shadow ray type of the variants that have one (rendering/pathtracing/use_simple_shadows, NRD): the second of the two
-// hit SBT records of each material slot (SceneShaderRaytracing::hit_sbt_records_per_slot()), the sbtRecordOffset added to
-// the instance's record; the stride stays 0, every geometry of a BLAS takes its instance's records. That record holds the
-// shadow hit group: hit group 0's any-hit, the generic alpha test (the material's albedo alpha, as ray_query_alpha_test())
-// and, with transparent shadows, the generic transmittance filter, instead of the material's own any-hit, and a closest
-// hit that writes the hit's distance only; a procedural slot's holds its own hit group, intersection shader included.
+// The shadow ray type of the variants that have one (rendering/pathtracing/use_simple_shadows, NRD, the variants without
+// SER): the second of the two hit SBT records of each material slot (SceneShaderRaytracing::hit_sbt_records_per_slot()),
+// the sbtRecordOffset added to the instance's record; the stride stays 0, every geometry of a BLAS takes its instance's
+// records. That record holds the shadow hit group: hit group 0's any-hit, the generic alpha test (the material's albedo
+// alpha, as ray_query_alpha_test()) and, with transparent shadows, the generic transmittance filter, instead of the
+// material's own any-hit, and a closest hit that writes the hit's distance, and for a motion ray (rt_motion_trace(),
+// without SER) the hit's motion; a procedural slot's holds its own hit group, intersection shader included.
 // Through TraceRay, not inline ray queries in the ray generation shader: Intel's D3D12 driver gave non-finite pixels with
 // the queries next to the shader's TraceRay calls (INTEL-D3D12-SIMPLE-SHADOWS-DOTS-DIAG, PT-FAST-SHADOWS-SBT-FIXES).
 #define RT_SHADOW_RAY_TYPE 1

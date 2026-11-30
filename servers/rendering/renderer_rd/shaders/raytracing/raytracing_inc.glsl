@@ -270,6 +270,30 @@ void payload_write_pass_through(inout PathPayload p, vec3 p_geometry_normal, flo
 #endif
 }
 
+/// A motion ray's hit (the shadow ray type's closest hit, raytracing_motion_inc.glsl), without SER: the hit's geometry index
+/// and the motion of its point (rt_point_motion()), hit_t aside. In words the material's hit writes too: NVIDIA's Vulkan
+/// driver broke the image when the closest hits wrote more payload fields (PT-VK-SER-PAYLOAD-WA.md).
+void payload_write_hit_motion(inout PathPayload p, uint p_geometry_idx, vec3 p_motion) {
+	p.oct_geometry_normal = floatBitsToUint(p_motion.x);
+	p.oct_normal = floatBitsToUint(p_motion.y);
+	p.albedo_rg = floatBitsToUint(p_motion.z);
+#ifdef PT_PAYLOAD_COMPACT
+	p.geometry_idx_ao = p_geometry_idx & HIT_GEOMETRY_IDX_MASK;
+#else
+	p.geometry_idx_flags = p_geometry_idx & HIT_GEOMETRY_IDX_MASK;
+#endif
+}
+
+/// payload_write_hit_motion()'s motion; r_geometry_idx its geometry index.
+vec3 hit_unpack_motion(PathPayload p, out uint r_geometry_idx) {
+#ifdef PT_PAYLOAD_COMPACT
+	r_geometry_idx = p.geometry_idx_ao & HIT_GEOMETRY_IDX_MASK;
+#else
+	r_geometry_idx = p.geometry_idx_flags & HIT_GEOMETRY_IDX_MASK;
+#endif
+	return vec3(uintBitsToFloat(p.oct_geometry_normal), uintBitsToFloat(p.oct_normal), uintBitsToFloat(p.albedo_rg));
+}
+
 HitRecord hit_unpack(PathPayload p) {
 	HitRecord r;
 	r.hit_t = p.hit_t;
