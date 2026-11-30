@@ -1020,6 +1020,14 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 // ============================================================================
 // MAIN
 // ============================================================================
+#ifdef RT_SHADOW_HIT_GROUP
+// The shadow ray type's closest hit (SceneShaderRaytracing::hit_sbt_records_per_slot(), with hit group 0's any-hit): the
+// hit's distance only, for the rays that ask for the nearest occluder (nrd_sigma_occluder_distance()). The shadow rays
+// skip it (gl_RayFlagsSkipClosestHitShaderEXT).
+void main() {
+	payload.hit_t = gl_HitTEXT;
+}
+#else
 void main() {
 #ifdef RT_RAY_CONES
 	// The path's cone (trace_path_ray()), before the hit's distance is written over it. A front layer ray carries the
@@ -1313,6 +1321,7 @@ void main() {
 	hit_pack(h, m);
 #endif
 }
+#endif // RT_SHADOW_HIT_GROUP
 
 #[any_hit]
 

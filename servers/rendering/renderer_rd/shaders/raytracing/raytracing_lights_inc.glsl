@@ -1,6 +1,6 @@
 // Light sampling and Next Event Estimation (NEE) for raytracing.
 // Requires: raytracing_inc.glsl, brdf_inc.glsl, tlas at binding 1, payload at location 0, bindless_textures[].
-// Note: ray_query_alpha_test() still requires GL_EXT_ray_query (used by DLSS-RR path or when USE_RAY_QUERY_SHADOWS is defined).
+// Note: ray_query_alpha_test() still requires GL_EXT_ray_query (the DLSS-RR guides, NRD's occluder distances).
 
 // ============================================================================
 // Light Types and Constants
@@ -263,6 +263,23 @@ uint rt_light_shadow_mask(RTLightData p_light, bool p_self_shadowing_receiver) {
 // The shadow ray functions below take p_ray_flags, added to their own: gl_RayFlagsOpaqueEXT from the hits that
 // rendering/pathtracing/quality_preset Performance traces without any-hit shaders (rt_performance_ray_flags()), else 0.
 
+// The shadow ray type of the variants that have one (rendering/pathtracing/use_simple_shadows, NRD): the second of the two
+// hit SBT records of each material slot (SceneShaderRaytracing::hit_sbt_records_per_slot()), the sbtRecordOffset added to
+// the instance's record; the stride stays 0, every geometry of a BLAS takes its instance's records. That record holds the
+// shadow hit group: hit group 0's any-hit, the generic alpha test (the material's albedo alpha, as ray_query_alpha_test())
+// and, with transparent shadows, the generic transmittance filter, instead of the material's own any-hit, and a closest
+// hit that writes the hit's distance only; a procedural slot's holds its own hit group, intersection shader included.
+// Through TraceRay, not inline ray queries in the ray generation shader: Intel's D3D12 driver gave non-finite pixels with
+// the queries next to the shader's TraceRay calls (INTEL-D3D12-SIMPLE-SHADOWS-DOTS-DIAG, PT-FAST-SHADOWS-SBT-FIXES).
+#define RT_SHADOW_RAY_TYPE 1
+#ifdef USE_RAY_QUERY_SHADOWS
+// use_simple_shadows: the shadow rays take it.
+#define RT_SHADOW_SBT_OFFSET RT_SHADOW_RAY_TYPE
+#else
+// The material's own hit group (record 0).
+#define RT_SHADOW_SBT_OFFSET 0
+#endif
+
 /// Returns true if nothing p_mask selects blocks the ray.
 /// Uses SkipClosestHitShader so only intersection, any_hit (alpha test) and miss are invoked.
 /// TerminateOnFirstHit causes early exit on first confirmed opaque hit.
@@ -274,7 +291,7 @@ bool lights_trace_shadow_ray_pipeline(vec3 origin, vec3 direction, float max_dis
 	hitObjectEXT hitObject;
 	hitObjectTraceRayEXT(hitObject, tlas,
 			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-			p_mask, 0, 0, 0,
+			p_mask, RT_SHADOW_SBT_OFFSET, 0, 0,
 			origin, 0.001, direction, max_dist - 0.001, 0);
 
 	return !(hitObjectIsHitEXT(hitObject));
@@ -285,7 +302,7 @@ bool lights_trace_shadow_ray_pipeline(vec3 origin, vec3 direction, float max_dis
 
 	traceRayEXT(tlas,
 			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-			p_mask, 0, 0, 0,
+			p_mask, RT_SHADOW_SBT_OFFSET, 0, 0,
 			origin, 0.001, direction, max_dist - 0.001, 0);
 
 	return is_path_terminated(payload.packed_bounces_flags);
@@ -302,39 +319,8 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, uint p
 	if (!(max_dist > 0.002)) {
 		return true;
 	}
-#ifdef USE_RAY_QUERY_SHADOWS
-	// Ray queries are significantly faster, but can not handle complex alpha materials
-	rayQueryEXT shadow_rq;
-	rayQueryInitializeEXT(shadow_rq, tlas,
-			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT,
-			RT_SHADOW_MASK, origin, 0.001, direction, max_dist - 0.001);
-
-	while (rayQueryProceedEXT(shadow_rq)) {
-		if (rayQueryGetIntersectionTypeEXT(shadow_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-			// quick and dirty way to check transparency by sampling the alpha texture
-			// this completely ignores the actual material, so might not be accurate
-			if (ray_query_alpha_test(
-						rayQueryGetIntersectionInstanceCustomIndexEXT(shadow_rq, false),
-						rayQueryGetIntersectionPrimitiveIndexEXT(shadow_rq, false),
-						rayQueryGetIntersectionBarycentricsEXT(shadow_rq, false))) {
-				rayQueryConfirmIntersectionEXT(shadow_rq);
-			}
-		}
-	}
-
-	if (rayQueryGetIntersectionTypeEXT(shadow_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-		return false;
-	}
-	// The query skipped the AABB candidates: the shader must find their hit itself (GL_EXT_ray_query
-	// rayQueryGenerateIntersectionEXT, DXR spec RayQuery::CommitProceduralPrimitiveHit), and it is the material's
-	// intersection code, which only its hit group has. The procedural shadow casters are traced through the pipeline, when the TLAS holds any.
-	if ((uint(get_rt_param(RT_PARAM_PROCEDURAL_MASKS)) & RT_MASK_PROCEDURAL_SHADOW) != 0u) {
-		return lights_trace_shadow_ray_pipeline(origin, direction, max_dist, RT_MASK_PROCEDURAL_SHADOW, p_ray_flags);
-	}
-	return true;
-#else
+	// With use_simple_shadows too: its ray type (RT_SHADOW_SBT_OFFSET) runs the generic alpha test.
 	return lights_trace_shadow_ray_pipeline(origin, direction, max_dist, RT_SHADOW_MASK, p_ray_flags);
-#endif
 }
 
 #ifdef RT_TRANSPARENT_SHADOWS
@@ -352,14 +338,14 @@ vec3 lights_trace_shadow_transmittance_pipeline(vec3 origin, vec3 direction, flo
 	hitObjectEXT hitObject;
 	hitObjectTraceRayEXT(hitObject, tlas,
 			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-			p_mask, 0, 0, 0,
+			p_mask, RT_SHADOW_SBT_OFFSET, 0, 0,
 			origin, 0.001, direction, max_dist - 0.001, 0);
 
 	return hitObjectIsHitEXT(hitObject) ? vec3(0.0) : shadow_transmittance_load(payload);
 #else
 	traceRayEXT(tlas,
 			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-			p_mask, 0, 0, 0,
+			p_mask, RT_SHADOW_SBT_OFFSET, 0, 0,
 			origin, 0.001, direction, max_dist - 0.001, 0);
 
 	return is_path_terminated(payload.packed_bounces_flags) ? shadow_transmittance_load(payload) : vec3(0.0);
@@ -373,40 +359,8 @@ vec3 lights_trace_shadow_transmittance(vec3 origin, vec3 direction, float max_di
 	if (!(max_dist > 0.002)) {
 		return vec3(1.0);
 	}
-#ifdef USE_RAY_QUERY_SHADOWS
-	// As lights_trace_shadow_ray(), hit group 0's albedo for any material.
-	vec3 transmittance = vec3(1.0);
-	rayQueryEXT shadow_rq;
-	rayQueryInitializeEXT(shadow_rq, tlas,
-			RT_SHADOW_RAY_FLAGS | p_ray_flags | gl_RayFlagsTerminateOnFirstHitEXT,
-			RT_SHADOW_MASK, origin, 0.001, direction, max_dist - 0.001);
-
-	while (rayQueryProceedEXT(shadow_rq)) {
-		if (rayQueryGetIntersectionTypeEXT(shadow_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-			const uint geometry_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(shadow_rq, false);
-			const uint primitive_id = rayQueryGetIntersectionPrimitiveIndexEXT(shadow_rq, false);
-			const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(shadow_rq, false);
-			if ((geometries[geometry_idx].flags & FLAG_TRANSPARENT_SHADOW) != 0u) {
-				const vec4 color = ray_query_shadow_color(geometry_idx, primitive_id, bary);
-				if (!shadow_transmittance_filter(transmittance, color.rgb, color.a)) {
-					rayQueryConfirmIntersectionEXT(shadow_rq);
-				}
-			} else if (ray_query_alpha_test(geometry_idx, primitive_id, bary)) {
-				rayQueryConfirmIntersectionEXT(shadow_rq);
-			}
-		}
-	}
-
-	if (rayQueryGetIntersectionTypeEXT(shadow_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-		return vec3(0.0);
-	}
-	if ((uint(get_rt_param(RT_PARAM_PROCEDURAL_MASKS)) & RT_MASK_PROCEDURAL_SHADOW) != 0u) {
-		return lights_trace_shadow_ray_pipeline(origin, direction, max_dist, RT_MASK_PROCEDURAL_SHADOW, p_ray_flags) ? transmittance : vec3(0.0);
-	}
-	return transmittance;
-#else
+	// With use_simple_shadows too: hit group 0's any-hit filters the transparent copies by their albedo for any material.
 	return lights_trace_shadow_transmittance_pipeline(origin, direction, max_dist, RT_SHADOW_MASK, p_ray_flags);
-#endif
 }
 #endif
 
@@ -791,21 +745,32 @@ uint nrd_sigma_sun_index() {
 
 // The distance to the nearest opaque occluder along a ray toward a light, as NRD's README asks of SIGMA's input ("Distance
 // to occluder (SIGMA)": cast from the point toward the light, and "ACCEPT_FIRST_HIT_AND_END_SEARCH ray flag can't be used",
-// so the search runs to the nearest hit) and of the direct light signal's hit distance. Cut-outs through the alpha test;
-// procedural geometry is not found (its intersection code runs in its hit group only): 0, a hard edge.
+// so the search runs to the nearest hit) and of the direct light signal's hit distance: no TerminateOnFirstHit. Through
+// the shadow ray type (RT_SHADOW_RAY_TYPE): cut-outs through the generic alpha test, procedural geometry through its own
+// hit group. With SER, the hit object's distance (hitObjectGetRayTMaxEXT(), no shader executed); without, the shadow hit
+// group's closest hit writes it into the payload, and the miss shader ends a shadow ray at once. 0 when nothing is hit.
 float nrd_sigma_occluder_distance(vec3 p_origin, vec3 p_direction, float p_max_dist RT_SHADOW_MASK_PARAM) {
 	if (!rt_ray_is_finite(p_origin, p_direction, p_max_dist) || !(p_max_dist > 0.002)) {
 		return 0.0; // Untraceable or empty (tmin 0.001 must not exceed tmax): an occluder at the point.
 	}
-	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, tlas, RT_SHADOW_RAY_FLAGS, RT_SHADOW_MASK, p_origin, 0.001, p_direction, p_max_dist - 0.001);
-	while (rayQueryProceedEXT(rq)) {
-		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-				ray_query_alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false), rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false))) {
-			rayQueryConfirmIntersectionEXT(rq);
-		}
-	}
-	return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? rayQueryGetIntersectionTEXT(rq, true) : 0.0;
+	// A shadow ray for the miss shader and, with transparent shadows, for hit group 0's any-hit (the copies filter it, as
+	// the shadow rays' own). With SER no miss runs and the payload is written only where the any-hit reads it, as
+	// lights_trace_shadow_ray_pipeline() / lights_trace_shadow_transmittance_pipeline() do (PT-VK-SER-PAYLOAD-WA: NVIDIA's
+	// Vulkan driver can hand the raygen's own payload writes back after a later call).
+#if !defined(USE_SER) || defined(RT_TRANSPARENT_SHADOWS)
+	payload.packed_bounces_flags = set_shadow_ray(0u);
+#endif
+#ifdef RT_TRANSPARENT_SHADOWS
+	shadow_transmittance_store(payload, vec3(1.0));
+#endif
+#if defined(USE_SER)
+	hitObjectEXT hit_object;
+	hitObjectTraceRayEXT(hit_object, tlas, RT_SHADOW_RAY_FLAGS, RT_SHADOW_MASK, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, 0.001, p_direction, p_max_dist - 0.001, 0);
+	return hitObjectIsHitEXT(hit_object) ? hitObjectGetRayTMaxEXT(hit_object) : 0.0;
+#else
+	traceRayEXT(tlas, RT_SHADOW_RAY_FLAGS, RT_SHADOW_MASK, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, 0.001, p_direction, p_max_dist - 0.001, 0);
+	return is_path_terminated(payload.packed_bounces_flags) ? 0.0 : payload.hit_t;
+#endif
 }
 
 // SIGMA's sun at a camera path's primary hit, lit apart from the other lights (NRD's README: "SIGMA - per-light shadow-only

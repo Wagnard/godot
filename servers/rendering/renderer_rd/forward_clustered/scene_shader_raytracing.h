@@ -104,6 +104,10 @@ public:
 		// (1 << 2) was the fog until it was read from the scene data (SCENE_DATA_FLAGS_USE_FOG).
 		RT_FLAG_NRD_ENABLED = (1 << 2),
 		RT_FLAG_SER_ENABLED = (1 << 3),
+		// rendering/pathtracing/use_simple_shadows (USE_RAY_QUERY_SHADOWS, a historical name: no ray query since
+		// PT-FAST-SHADOWS-SBT-FIXES): the shadow rays take the shadow ray type, hit group 0's generic alpha test
+		// (hit_sbt_records_per_slot()). Changes the ray generation shader, the hit SBT's layout and the pipeline (the shadow
+		// hit group), not the hit stages of the slots.
 		RT_FLAG_RAY_QUERY_SHADOWS_ENABLED = (1 << 4),
 		// The device has opacity micromaps: rays and ray queries are allowed to meet them (RT_OPACITY_MICROMAPS). A flag,
 		// not a define of every program, so the shader baker bakes both (an editor's device is not the player's).
@@ -538,8 +542,13 @@ public:
 		LocalVector<uint32_t> slot_groups;
 		uint32_t pipeline_group_count = 0;
 		uint32_t empty_group = 0;
+		// The variants with a shadow ray type (hit_sbt_records_per_slot() 2): its closest hit's program (its ray generation
+		// and miss the layout stub's), and the pipeline's hit group that records 2s + 1 hold (after the slots' and the
+		// sentinel in a full build, after the initial pipeline's first two in the initial one).
+		RID shadow_hit_group_shader;
+		uint32_t shadow_group = 0;
 		RD::HitShaderBindingTableRange hit_sbt_range = 0;
-		uint32_t hit_sbt_capacity = 0; // Records in hit_sbt_range.
+		uint32_t hit_sbt_capacity = 0; // Material slots in hit_sbt_range, hit_sbt_records_per_slot() records each.
 
 		bool dirty = false;
 		bool initial_pipeline_built = false;
@@ -625,6 +634,18 @@ public:
 
 	RID get_raytracing_pipeline(uint32_t p_rt_flags) { return ensure_pipeline_bundle(p_rt_flags).pipeline; }
 	RID get_hit_sbt(uint32_t p_rt_flags) { return ensure_pipeline_bundle(p_rt_flags).hit_sbt; }
+	// The hit SBT records each material slot has: one per ray type that selects its own hit group (DXR spec "Hit group
+	// table indexing", Vulkan "Hit Shader Binding Table Indexing"). The TLAS instance of slot s starts at record
+	// s * hit_sbt_records_per_slot() (InstanceContributionToHitGroupIndex / instanceShaderBindingTableRecordOffset); a
+	// ray type adds its index (RayContributionToHitGroupIndex / sbtRecordOffset), the geometry multiplier is 0 (every
+	// geometry of a BLAS takes its instance's records). The variants with a shadow ray type have a second record per slot
+	// (RT_SHADOW_RAY_TYPE, raytracing_lights_inc.glsl): the shadow hit group (PipelineBundle::shadow_group), a closest hit
+	// that writes the hit's distance only and hit group 0's any-hit, the generic alpha test, instead of the material's own
+	// hit group; a procedural slot's own (an AABB needs its intersection shader). The ray types adjacent per instance, as
+	// the DXR spec lays them out. rendering/pathtracing/use_simple_shadows (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED) traces its
+	// shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances (nrd_sigma_occluder_distance()). The other
+	// variants have one record per slot, as before.
+	static constexpr uint32_t hit_sbt_records_per_slot(uint32_t p_rt_flags) { return (p_rt_flags & (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED | RT_FLAG_NRD_ENABLED)) ? 2u : 1u; }
 	RID get_pipeline_base_shader(uint32_t p_rt_flags) { return ensure_pipeline_bundle(p_rt_flags).base_shader; }
 
 	// Uniform set layout shader (same as base_shader).
@@ -640,9 +661,13 @@ private:
 	// Bundle build / rebuild.
 	void _bundle_resize_for_slots(PipelineBundle &r_bundle);
 	// A variant's first pipeline, hit group 0 only (any thread: RenderingDevice's pipeline creation is thread safe).
-	static RID _create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags);
+	// p_shadow_shader: the shadow hit group's closest hit (PipelineBundle::shadow_hit_group_shader), null without one.
+	static RID _create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags, RID p_shadow_shader);
 	// Its shader binding table, on the render thread; takes p_pipeline (freed on failure).
 	bool _install_initial_pipeline(uint32_t p_rt_flags, PipelineBundle &r_bundle, RID p_pipeline);
+	// Writes the hit SBT records of p_slot_groups (the pipeline's hit group behind each material slot) from record 0 of
+	// p_range, hit_sbt_records_per_slot() records per slot; p_shadow_group: the shadow hit group's index in the pipeline.
+	void _hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group) const;
 	void _kick_rebuild_if_idle();
 	const PipelineBundle *_get_last_traced_bundle() const;
 	// Hit groups compiled or compiling whose slot is not live in p_bundle's pipeline yet.
@@ -678,6 +703,10 @@ private:
 		// The base any-hit for procedural hit groups without their own: their hit attributes are the intersection
 		// shader's (ENABLE_INTERSECTION_SHADERS), hit group 0's are a triangle's.
 		String ah_procedural_src;
+		// The variants with a shadow ray type (hit_sbt_records_per_slot()): its closest hit's program (RT_SHADOW_HIT_GROUP,
+		// with hit_group_base_sources' layout stub), shared by the variants with the same hit stages. Empty otherwise.
+		Vector<String> shadow_hit_group_sources;
+		String shadow_hit_group_key;
 	};
 	HashMap<uint32_t, VariantCompileContext> variant_compile_contexts;
 	HashMap<uint32_t, VariantCompileContext> bake_compile_contexts; // The shader baker's, which create no bundle.

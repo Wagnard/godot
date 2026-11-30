@@ -3904,6 +3904,8 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 		RD::get_singleton()->set_resource_name(p_state->tlas, "RT TLAS");
 	}
 
+	// The instance's first hit SBT record: its material slot's, in the traced variant's layout (one record per ray type).
+	const uint32_t sbt_records_per_slot = SceneShaderRaytracing::hit_sbt_records_per_slot(p_state->traced_rt_flags);
 	LocalVector<RD::AccelerationStructureInstance> instances;
 	instances.resize(blass.size());
 	for (uint32_t i = 0; i < blass.size(); i++) {
@@ -3914,7 +3916,7 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 		inst.flags = BitField<RD::AccelerationStructureInstanceFlagBits>(instance_flags[i]);
 		inst.mask = instance_masks[i];
 		uint32_t sbt_off = (i < sbt_offsets.size()) ? sbt_offsets[i] : 0;
-		inst.hit_sbt_range = RD::HitShaderBindingTableRange((1ULL << 32) | uint64_t(sbt_off));
+		inst.hit_sbt_range = RD::HitShaderBindingTableRange((1ULL << 32) | uint64_t(sbt_off * sbt_records_per_slot));
 	}
 
 	if (tlas_expand_instance_count > 0) {
@@ -3947,6 +3949,7 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 	thread_local LocalVector<RD::AccelerationStructureInstance> templates;
 	thread_local LocalVector<uint8_t> encoded;
 	templates.resize(job_count);
+	const uint32_t sbt_records_per_slot = SceneShaderRaytracing::hit_sbt_records_per_slot(p_state->traced_rt_flags);
 	for (uint32_t i = 0; i < job_count; i++) {
 		const TlasExpandJob &job = tlas_expand_jobs[i];
 		RD::AccelerationStructureInstance &inst = templates[i];
@@ -3954,7 +3957,7 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 		inst.blas = job.blas;
 		inst.mask = job.mask;
 		inst.flags = BitField<RD::AccelerationStructureInstanceFlagBits>(job.flags);
-		inst.hit_sbt_range = RD::HitShaderBindingTableRange((1ULL << 32) | uint64_t(job.sbt_offset));
+		inst.hit_sbt_range = RD::HitShaderBindingTableRange((1ULL << 32) | uint64_t(job.sbt_offset * sbt_records_per_slot));
 	}
 	encoded.resize(MAX(cpu_count, job_count) * instance_size);
 	ERR_FAIL_COND(rd->tlas_instances_encode(templates, encoded.ptr()) != OK);
