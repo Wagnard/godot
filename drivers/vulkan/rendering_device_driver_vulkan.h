@@ -114,6 +114,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		// VK_KHR_pipeline_library: ray tracing pipelines linked from libraries, to which hit groups can be added.
 		bool pipeline_library_support = false;
 		bool position_fetch = false; // VK_KHR_ray_tracing_position_fetch.
+		// rayTraversalPrimitiveCulling (optional): VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR needs it enabled
+		// (VUID-VkRayTracingPipelineCreateInfoKHR-rayTraversalPrimitiveCulling-03596).
+		bool primitive_culling = false;
 	};
 
 	struct DescriptorIndexingCapabilities {

@@ -1220,6 +1220,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 					enabled_device_extension_names.has(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 					OS::get_singleton()->get_environment("GODOT_RT_PIPELINE_LIBRARIES") != "0";
 			raytracing_capabilities.position_fetch = raytracing_position_fetch_features.rayTracingPositionFetch;
+			raytracing_capabilities.primitive_culling = raytracing_pipeline_features.rayTraversalPrimitiveCulling;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
@@ -1607,6 +1608,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		raytracing_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 		raytracing_pipeline_features.pNext = create_info_next;
 		raytracing_pipeline_features.rayTracingPipeline = raytracing_capabilities.raytracing_pipeline_support;
+		// For VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR (raytracing_pipeline_create()).
+		raytracing_pipeline_features.rayTraversalPrimitiveCulling = raytracing_capabilities.primitive_culling;
 		create_info_next = &raytracing_pipeline_features;
 	}
 
@@ -7926,6 +7929,21 @@ RDD::RaytracingPipelineID RenderingDeviceDriverVulkan::raytracing_pipeline_creat
 		// Without it, the pipeline's rays must not meet a geometry that references an opacity micromap.
 		pipeline->vk_flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
 	}
+	// No hit group intersects procedural primitives: the pipeline's trace rays skip AABBs ("Ray Primitive Culling": as if
+	// SkipAABBsKHR were in every trace's flags; NVIDIA's RTX best practices: "Use SKIP_PROCEDURAL_PRIMITIVES, SKIP_AABBS,
+	// and SKIP_TRIANGLES whenever possible"). Its libraries and the added ones carry the same flags (vk_flags, VUID-
+	// VkRayTracingPipelineCreateInfoKHR-flags-04718); a procedural hit group is never added to it
+	// (raytracing_pipeline_add_hit_groups()). GODOT_VK_RT_SKIP_AABBS=0: never (comparisons).
+	static const bool skip_aabbs_disabled = OS::get_singleton()->get_environment("GODOT_VK_RT_SKIP_AABBS") == "0";
+	bool skip_aabbs = raytracing_capabilities.primitive_culling && !skip_aabbs_disabled;
+	for (uint32_t i = 0; i < p_hit_groups.size() && skip_aabbs; i++) {
+		if (p_hit_groups[i].intersection_shader_index != UINT32_MAX) {
+			skip_aabbs = false;
+		}
+	}
+	if (skip_aabbs) {
+		pipeline->vk_flags |= VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR;
+	}
 
 	// One library holding every stage and group given, linked alone: hit groups can be added later
 	// (raytracing_pipeline_add_hit_groups()) without compiling these again. Its payload and hit attribute sizes bound the
@@ -8023,6 +8041,16 @@ RDD::RaytracingPipelineID RenderingDeviceDriverVulkan::raytracing_pipeline_add_h
 		// Every library of a pipeline declares the same interface: the caller makes the whole pipeline again.
 		print_verbose(vformat("Vulkan: hit groups not added to a raytracing pipeline: payload %d / hit attribute %d bytes, the pipeline's are %d / %d.", max_payload_size, max_hit_attribute_size, base->max_payload_size, base->max_hit_attribute_size));
 		return RaytracingPipelineID();
+	}
+	if (base->vk_flags & VK_PIPELINE_CREATE_RAY_TRACING_SKIP_AABBS_BIT_KHR) {
+		for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
+			if (p_hit_groups[i].intersection_shader_index != UINT32_MAX) {
+				// Its trace rays skip AABBs, and every library linked into it shares its flags (VUID-
+				// VkRayTracingPipelineCreateInfoKHR-flags-04718): the caller makes the whole pipeline again, without it.
+				print_verbose("Vulkan: a procedural hit group is not added to a raytracing pipeline that skips AABBs.");
+				return RaytracingPipelineID();
+			}
+		}
 	}
 
 	RaytracingPipelineInfo *pipeline = memnew(RaytracingPipelineInfo);
