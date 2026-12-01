@@ -7243,7 +7243,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	RaytracingPipelineInfo config;
 	config.layout_defining_shader_info = layout_defining_shader_info;
 	config.max_payload_size = max_payload_size_in_bytes;
-	config.max_attribute_size = max_attribute_size_in_bytes;
+	config.max_attribute_size = STEPIFY(max_attribute_size_in_bytes, raytracing_capabilities.attribute_size_granularity);
 	config.max_recursion_depth = p_max_trace_recursion_depth;
 	config.allows_additions = raytracing_capabilities.state_object_additions_supported;
 	// SKIP_PROCEDURAL_PRIMITIVES (D3D12_RAYTRACING_PIPELINE_CONFIG1, ray tracing tier 1.1) when no hit group intersects
@@ -7570,6 +7570,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 			max_attribute_size_in_bytes = MAX(max_attribute_size_in_bytes, shader_config->attribute_size_in_bytes);
 		}
 	}
+	max_attribute_size_in_bytes = STEPIFY(max_attribute_size_in_bytes, raytracing_capabilities.attribute_size_granularity);
 	if (max_payload_size_in_bytes > base->max_payload_size || max_attribute_size_in_bytes > base->max_attribute_size) {
 		// An addition declares the pipeline's shader config: the caller makes the whole pipeline again.
 		print_verbose(vformat("D3D12: hit groups not added to a raytracing pipeline: payload %d / attribute %d bytes, the pipeline's are %d / %d.", max_payload_size_in_bytes, max_attribute_size_in_bytes, base->max_payload_size, base->max_attribute_size));
@@ -8679,6 +8680,15 @@ Error RenderingDeviceDriverD3D12::_check_capabilities() {
 		raytracing_capabilities.state_object_additions_supported = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
 				SUCCEEDED(device->QueryInterface(device_7.GetAddressOf())) &&
 				OS::get_singleton()->get_environment("GODOT_RT_STATE_OBJECT_ADDITIONS") != "0";
+		// Intel's D3D12 driver (Arc Pro B50, driver 32.0.101.9175) removes the device (DXGI_ERROR_DRIVER_INTERNAL_ERROR) while
+		// compiling a ray tracing pipeline whose MaxAttributeSizeInBytes is not a multiple of 8 (12, 20, 28 bytes; 8, 16, 24,
+		// 32 compile), although the DXR spec counts it in 4-byte scalars: the procedural hit groups' 20-byte attributes never
+		// compiled there. A larger maximum than the attributes is valid: D3D12-RT-ATTRIBUTE-SIZE-INTEL-WA.md.
+		// GODOT_D3D12_RT_ATTRIBUTE_SIZE_ROUND=0|1 turns it off or on for any vendor (comparisons, retests).
+		const String attribute_size_round = OS::get_singleton()->get_environment("GODOT_D3D12_RT_ATTRIBUTE_SIZE_ROUND");
+		if (attribute_size_round.is_empty() ? context_device.vendor == RenderingContextDriver::Vendor::VENDOR_INTEL : attribute_size_round == "1") {
+			raytracing_capabilities.attribute_size_granularity = 8;
+		}
 		print_verbose(vformat("D3D12: ray tracing tier %d.%d, opacity micromaps %s.", options5.RaytracingTier / 10, options5.RaytracingTier % 10, raytracing_capabilities.opacity_micromap_supported ? "supported" : "unsupported"));
 	}
 

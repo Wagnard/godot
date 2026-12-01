@@ -132,6 +132,9 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 		bool opacity_micromap_supported = false;
 		// Ray tracing tier 1.1 and ID3D12Device7: hit groups added to a pipeline (AddToStateObject).
 		bool state_object_additions_supported = false;
+		// A pipeline's MaxAttributeSizeInBytes is rounded up to a multiple of this (4: the DXR spec's scalars; 8 on Intel,
+		// D3D12-RT-ATTRIBUTE-SIZE-INTEL-WA.md).
+		uint32_t attribute_size_granularity = 4;
 	};
 
 	RenderingContextDriverD3D12 *context_driver = nullptr;
