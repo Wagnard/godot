@@ -147,16 +147,16 @@ layout(set = 0, binding = 31, std430) restrict buffer RTProbes {
 	vec4 probe_data[];
 };
 
-// A dispatch of depth 2 (the camera's has depth 1): x the ray, y the probe; its second layer only marks it.
-void trace_probe_ray() {
+// A dispatch of depth 2 (the camera's has depth 1): x the ray, y the probe; its second layer only marks it. Begins the probe
+// ray's path in ps, which main()'s path loop traces; false where this invocation traces none.
+bool probe_path_begin(out PathState ps, out vec3 r_origin, out vec3 r_dir) {
 	const uint ray = gl_LaunchIDEXT.x;
 	const uint probe = gl_LaunchIDEXT.y;
 	const vec4 position = probe_data[probe];
 	if (gl_LaunchIDEXT.z != 0u || ray >= RT_PROBE_RAYS || probe >= RT_PROBE_MAX || position.w < 0.0) {
-		return;
+		return false;
 	}
 
-	PathState ps;
 	ps.radiance = vec3(0.0);
 	ps.throughput = vec3(1.0);
 	// As the ray a traced surface sends after its diffuse bounce, so the probe gets the indirect light such a surface there
@@ -177,22 +177,17 @@ void trace_probe_ray() {
 	const float z = 1.0 - 2.0 * ((float(ray) + rand(ps.rng_state)) / float(RT_PROBE_RAYS));
 	const float phi = 2.0 * PI * rand(ps.rng_state);
 	const float radius = sqrt(max(1.0 - z * z, 0.0));
-	const vec3 direction = vec3(radius * cos(phi), radius * sin(phi), z);
+	r_origin = position.xyz;
+	r_dir = vec3(radius * cos(phi), radius * sin(phi), z);
+	// Its direction for pt_probe_reduce.glsl now, its light once traced (probe_path_store()): nothing of it stays live
+	// across the path's trace calls.
+	probe_data[RT_PROBE_MAX + (probe * RT_PROBE_RAYS + ray) * 2u + 1u] = vec4(r_dir, 0.0);
+	return true;
+}
 
-	vec3 ray_origin = position.xyz;
-	vec3 ray_dir = direction;
-	const uint max_bounces = RT_GET_MAX_BOUNCES();
-	[[dont_unroll]] for (uint bounce = 1u; bounce <= max_bounces; bounce++) {
-		float hit_t;
-		// The first ray leaves the rasterized instances out, as the camera's: the probe's own sprite among them.
-		if (!trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == 1u)) {
-			break;
-		}
-	}
-
-	const uint at = RT_PROBE_MAX + (probe * RT_PROBE_RAYS + ray) * 2u;
-	probe_data[at] = vec4(ps.radiance, 0.0);
-	probe_data[at + 1u] = vec4(direction, 0.0);
+// The probe ray's light, which pt_probe_reduce.glsl reduces into the probe's SH with its direction.
+void probe_path_store(vec3 p_radiance) {
+	probe_data[RT_PROBE_MAX + (gl_LaunchIDEXT.y * RT_PROBE_RAYS + gl_LaunchIDEXT.x) * 2u] = vec4(p_radiance, 0.0);
 }
 
 #ifdef RT_DEBUG_ENABLED
@@ -345,11 +340,12 @@ void main() {
 	const vec4 unused = textureLod(sampler2D(bindless_textures[nonuniformEXT(gl_LaunchIDEXT.x)], SAMPLER_LINEAR_CLAMP), vec2(0.0), 0.0);
 }
 #else
+// A probe dispatch (depth 2: probe_path_begin()) and the bounce its path starts at.
+#define RT_PROBE_DISPATCH (gl_LaunchSizeEXT.z == 2u)
+#define RT_PATH_FIRST_BOUNCE (RT_PROBE_DISPATCH ? 1u : 0u)
+
 void main() {
-	if (gl_LaunchSizeEXT.z == 2u) {
-		trace_probe_ray();
-		return;
-	}
+	const bool probe_dispatch = RT_PROBE_DISPATCH;
 #ifdef RT_TIMING_ENABLED
 	const uvec2 start_clock = clockRealtime2x32EXT();
 #endif
@@ -378,7 +374,7 @@ void main() {
 		direction = inv_view * vec4(normalize(target.xyz), 0);
 	}
 #ifdef RT_DEBUG_ENABLED
-	if (int(get_rt_param(RT_PARAM_VIS_MODE)) == RT_VIS_TRANSPARENCY_LAYERS) {
+	if (!probe_dispatch && int(get_rt_param(RT_PARAM_VIS_MODE)) == RT_VIS_TRANSPARENCY_LAYERS) {
 		debug_transparency_layers(pixel, origin.xyz, direction.xyz);
 		return;
 	}
@@ -428,30 +424,40 @@ void main() {
 	float peel_reactive_alpha = 0.0;
 #endif
 
-	// TODO: when we have a spp > 0 the first raycast is always identical,
-	// we should move it out of the loop
-
-	[[dont_unroll]] for (uint sample_idx = 0u; sample_idx < samples_per_pixel; sample_idx++) {
+	// A probe dispatch traces its probe ray as the one sample of this loop: the same trace_path_ray() call as the camera's
+	// samples. That call holds the whole shading (shade_and_bounce()), and a loop of its own for the probe ray was a second
+	// copy of it in the DXIL, which Intel's driver took seconds to compile (Arc Pro B50).
+	[[dont_unroll]] for (uint sample_idx = 0u; sample_idx < (probe_dispatch ? 1u : samples_per_pixel); sample_idx++) {
 		PathState ps;
-		ps.radiance = vec3(0.0);
-		ps.throughput = vec3(1.0);
-		ps.packed_bounces_flags = (sample_idx == 0u) ? set_sample_zero(0u) : 0u;
-		ps.rng_state = init_rng(pixel, frame_index, sample_idx);
+		vec3 ray_origin;
+		vec3 ray_dir;
+		if (probe_dispatch) {
+			if (!probe_path_begin(ps, ray_origin, ray_dir)) {
+				return;
+			}
+		} else {
+			ps.radiance = vec3(0.0);
+			ps.throughput = vec3(1.0);
+			ps.packed_bounces_flags = (sample_idx == 0u) ? set_sample_zero(0u) : 0u;
+			ps.rng_state = init_rng(pixel, frame_index, sample_idx);
 #ifdef NRD_ENABLED
-		nrd_path_init(ps, true);
+			nrd_path_init(ps, true);
 #endif
 #ifdef RT_RAY_CONES
-		path_cone_init_camera(ps, direction.xyz);
+			path_cone_init_camera(ps, direction.xyz);
 #endif
+			ray_origin = origin.xyz;
+			ray_dir = direction.xyz;
+		}
 
-		vec3 ray_origin = origin.xyz;
-		vec3 ray_dir = direction.xyz;
-
-		[[dont_unroll]] for (uint bounce = 0u; bounce <= max_bounces; bounce++) {
+		// The probe's path starts as the ray a traced surface sends after its diffuse bounce (probe_path_begin()): at bounce 1.
+		// Derived from the launch size where it is needed, so that nothing more stays live across the trace calls.
+		[[dont_unroll]] for (uint bounce = RT_PATH_FIRST_BOUNCE; bounce <= max_bounces; bounce++) {
 			float hit_t;
-			const bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == 0u);
+			// The first ray leaves the rasterized instances out (a probe's own sprite among them).
+			const bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == RT_PATH_FIRST_BOUNCE);
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
-			if (visibility_fade_dropped) {
+			if (!probe_dispatch && visibility_fade_dropped) {
 				// The camera ray dropped its hit on an instance fading through its visibility range: the same ray again,
 				// from past that hit (trace_path_ray()). Still bounce 0: the unsigned counter wraps and comes back.
 				visibility_fade_dropped = false;
@@ -486,7 +492,6 @@ void main() {
 				break;
 			}
 		}
-
 		total_radiance += ps.radiance;
 #ifdef NRD_ENABLED
 		const uint nrd_stage = nrd_path_stage(ps);
@@ -528,6 +533,12 @@ void main() {
 			}
 		}
 #endif
+	}
+	if (probe_dispatch) {
+		// The probe ray's light (its one sample); a probe dispatch writes none of the camera's outputs. Stored here, after
+		// the loop, rather than inside it: an exit of its own in the camera's loop cost NVIDIA D3D12 + SER ~3 %.
+		probe_path_store(total_radiance);
+		return;
 	}
 
 	vec3 final_radiance = total_radiance / float(samples_per_pixel);
