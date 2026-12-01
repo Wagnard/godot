@@ -30,6 +30,8 @@
 
 #include "rendering_shader_container_d3d12.h"
 
+#include "core/config/engine.h"
+#include "core/os/os.h"
 #include "core/templates/sort_array.h"
 #include "drivers/d3d12/dxil_hash.h"
 
@@ -38,6 +40,12 @@
 #include <drivers/d3d12/godot_nir.h>
 #include <wrl/client.h>
 #include <zlib.h>
+
+GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
+GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
+#include <dxcapi.h>
+GODOT_GCC_WARNING_POP
+GODOT_CLANG_WARNING_POP
 
 extern "C" {
 void dxil_reassign_driver_locations(nir_shader *s, nir_variable_mode modes,
@@ -269,6 +277,90 @@ uint32_t RenderingDXIL::patch_specialization_constant(
 void RenderingDXIL::sign_bytecode(RenderingDeviceCommons::ShaderStage p_stage, Vector<uint8_t> &r_dxil_blob) {
 	uint8_t *w = r_dxil_blob.ptrw();
 	compute_dxil_hash(w + 20, r_dxil_blob.size() - 20, w + 4);
+}
+
+// DXIL validation, a development aid. Godot builds DXIL with Mesa (NO_DXIL_VALIDATION) and signs it itself, so nothing
+// checks it: with GODOT_D3D12_DXIL_VALIDATION=1 or --gpu-validation, every container this compiles (at run time or by
+// the export baker) goes through Microsoft's validator (IDxcValidator, dxil.dll), as DXC does after each compilation.
+// dxil.dll is not shipped: GODOT_D3D12_DXIL_VALIDATOR names it (a DXC release's, for Shader Model 6.9), otherwise the
+// one in the search path. Validation only reports: the shader is kept either way.
+
+namespace {
+// The validator reads the container through IDxcBlob; it only lives for the call.
+class DXILValidationBlob : public IDxcBlob {
+	const void *data = nullptr;
+	SIZE_T size = 0;
+
+public:
+	DXILValidationBlob(const void *p_data, SIZE_T p_size) :
+			data(p_data), size(p_size) {}
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID p_riid, void **r_object) override {
+		if (p_riid == __uuidof(IUnknown) || p_riid == __uuidof(IDxcBlob)) {
+			*r_object = static_cast<IDxcBlob *>(this);
+			return S_OK;
+		}
+		*r_object = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+	ULONG STDMETHODCALLTYPE Release() override { return 1; }
+	LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return const_cast<void *>(data); }
+	SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return size; }
+	virtual ~DXILValidationBlob() = default;
+};
+} //namespace
+
+static DxcCreateInstanceProc _dxil_validator_create_instance() {
+	// Loaded once; every compilation thread then creates its own validator (IDxcValidator is not documented thread-safe).
+	static const DxcCreateInstanceProc create_instance = []() -> DxcCreateInstanceProc {
+		const bool enabled = OS::get_singleton()->get_environment("GODOT_D3D12_DXIL_VALIDATION") == "1" || Engine::get_singleton()->is_validation_layers_enabled();
+		if (!enabled) {
+			return nullptr;
+		}
+		const String path = OS::get_singleton()->get_environment("GODOT_D3D12_DXIL_VALIDATOR");
+		HMODULE module = LoadLibraryW(path.is_empty() ? L"dxil.dll" : (LPCWSTR)path.utf16().get_data());
+		if (module == nullptr) {
+			WARN_PRINT(vformat("D3D12: DXIL validation is on, but %s could not be loaded: shaders are not validated. Set GODOT_D3D12_DXIL_VALIDATOR to the dxil.dll of a DXC release.", path.is_empty() ? String("dxil.dll") : path));
+			return nullptr;
+		}
+		DxcCreateInstanceProc proc = (DxcCreateInstanceProc)(void *)GetProcAddress(module, "DxcCreateInstance");
+		ERR_FAIL_NULL_V_MSG(proc, nullptr, "D3D12: dxil.dll has no DxcCreateInstance: shaders are not validated.");
+
+		Microsoft::WRL::ComPtr<IDxcValidator> validator;
+		Microsoft::WRL::ComPtr<IDxcVersionInfo> version_info;
+		UINT32 major = 0;
+		UINT32 minor = 0;
+		if (SUCCEEDED(proc(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()))) && SUCCEEDED(validator.As(&version_info))) {
+			version_info->GetVersion(&major, &minor);
+		}
+		print_line(vformat("D3D12: validating every compiled shader with dxil.dll %d.%d (%s).", major, minor, path.is_empty() ? String("search path") : path));
+		return proc;
+	}();
+	return create_instance;
+}
+
+static void _dxil_validate(const CharString &p_shader_name, RenderingDeviceCommons::ShaderStage p_stage, const Vector<uint8_t> &p_dxil_blob) {
+	DxcCreateInstanceProc create_instance = _dxil_validator_create_instance();
+	if (create_instance == nullptr) {
+		return;
+	}
+	Microsoft::WRL::ComPtr<IDxcValidator> validator;
+	ERR_FAIL_COND(FAILED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()))));
+
+	DXILValidationBlob blob(p_dxil_blob.ptr(), p_dxil_blob.size());
+	Microsoft::WRL::ComPtr<IDxcOperationResult> result;
+	ERR_FAIL_COND(FAILED(validator->Validate(&blob, DxcValidatorFlags_Default, result.GetAddressOf())));
+	HRESULT status = S_OK;
+	result->GetStatus(&status);
+	if (SUCCEEDED(status)) {
+		return;
+	}
+	String message;
+	Microsoft::WRL::ComPtr<IDxcBlobEncoding> errors;
+	if (SUCCEEDED(result->GetErrorBuffer(errors.GetAddressOf())) && errors && errors->GetBufferSize() > 0) {
+		message = String::utf8((const char *)errors->GetBufferPointer(), errors->GetBufferSize());
+	}
+	ERR_PRINT(vformat("D3D12: DXIL validation failed for shader '%s', stage %s:\n%s", String::utf8(p_shader_name.get_data()), RenderingDeviceCommons::SHADER_STAGE_NAMES[p_stage], message.strip_edges()));
 }
 
 // RenderingShaderContainerD3D12
@@ -1579,6 +1671,7 @@ bool RenderingShaderContainerD3D12::_set_code_from_spirv(const ReflectShader &p_
 	uint32_t shader_index = 0;
 	for (KeyValue<RenderingDeviceCommons::ShaderStage, Vector<uint8_t>> &E : dxil_blobs) {
 		RenderingDXIL::sign_bytecode(E.key, E.value);
+		_dxil_validate(shader_name, E.key, E.value);
 	}
 
 	// Store compressed DXIL blobs as the shaders.
