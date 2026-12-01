@@ -7124,11 +7124,22 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	// Names from content (_raytracing_export_name()).
 	HashSet<String> used_names;
 	LocalVector<uint64_t> shader_hashes;
+	LocalVector<String> shader_names;
 	TightLocalVector<String> library_names;
+
+	// The pipeline's pieces (each ray generation and miss shader, each hit group that has a shader) compiled by the driver
+	// as collections of their own, in parallel, then linked: the driver compiles one call's shaders one after another, and
+	// an Arc Pro B50 took the sum of them (DXR spec, "Collection state object"). The hit groups added later are compiled the
+	// same way (raytracing_pipeline_add_hit_groups()). GODOT_D3D12_RT_COLLECTIONS=0: one call, for comparisons.
+	static const bool collections_disabled = OS::get_singleton()->get_environment("GODOT_D3D12_RT_COLLECTIONS") == "0";
+	// The hit groups without shaders go in the first ray generation or miss shader's collection: one is needed.
+	const bool use_collections = !collections_disabled && WorkerThreadPool::get_singleton() && WorkerThreadPool::get_singleton()->get_thread_count() > 1 &&
+			(p_raygen_shader_indices.size() + p_miss_shader_indices.size()) > 0;
 
 	for (uint32_t i = 0; i < p_shaders.size(); i++) {
 		const PipelineShader &shader = p_shaders[i];
 		const ShaderInfo *shader_info_in = (const ShaderInfo *)shader.shader.id;
+		shader_names.push_back(shader_info_in->name);
 
 		const Vector<uint8_t> *shader_bytecode_ptr = shader_info_in->stages_bytecode.getptr(shader.shader_stage);
 		ERR_FAIL_NULL_V(shader_bytecode_ptr, RaytracingPipelineID());
@@ -7137,45 +7148,59 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 		bool ok = _shader_apply_specialization_constants(shader_info_in, shader.specialization_constants, shader.shader_stage, shader_bytecode);
 		ERR_FAIL_COND_V(!ok, RaytracingPipelineID());
 
-		CD3DX12_DXIL_LIBRARY_SUBOBJECT *dxil_library_subobject = state_object_desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
-
-		D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { shader_bytecode.ptr(), (SIZE_T)shader_bytecode.size() };
-		dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
 		shader_hashes.push_back(_raytracing_bytecode_hash(shader_bytecode));
-		shader_bytecodes.push_back(std::move(shader_bytecode)); // Store the shader bytecode to prevent stale pointers.
-
 		const String export_name = _raytracing_export_name("lib", shader_hashes[i], used_names);
-		dxil_library_subobject->DefineExport((LPCWSTR)export_name.utf16().ptr(), L"main");
 		library_names.push_back(export_name);
+		if (!use_collections) {
+			CD3DX12_DXIL_LIBRARY_SUBOBJECT *dxil_library_subobject = state_object_desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
+			D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { shader_bytecode.ptr(), (SIZE_T)shader_bytecode.size() };
+			dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
+			dxil_library_subobject->DefineExport((LPCWSTR)export_name.utf16().ptr(), L"main");
+			export_names.push_back(((const D3D12_DXIL_LIBRARY_DESC &)*dxil_library_subobject).pExports[0].Name);
+		}
+		shader_bytecodes.push_back(std::move(shader_bytecode)); // Store the shader bytecode to prevent stale pointers.
 
 		const ShaderInfo::ShaderConfig *shader_config = shader_info_in->stages_shader_config.getptr(shader.shader_stage);
 		if (shader_config) {
 			max_payload_size_in_bytes = MAX(max_payload_size_in_bytes, shader_config->payload_size_in_bytes);
 			max_attribute_size_in_bytes = MAX(max_attribute_size_in_bytes, shader_config->attribute_size_in_bytes);
 		}
-
-		export_names.push_back(((const D3D12_DXIL_LIBRARY_DESC &)*dxil_library_subobject).pExports[0].Name);
 	}
 
-	thread_local LocalVector<LPCWSTR> shader_identifier_names;
-	shader_identifier_names.clear();
-
+	// Each group's identifier is queried by its export name (group_names, in group order).
+	LocalVector<uint32_t> collection_library_shaders;
 	for (uint32_t i = 0; i < p_raygen_shader_indices.size(); i++) {
-		shader_identifier_names.push_back(export_names[p_raygen_shader_indices[i]]);
 		group_names.push_back(library_names[p_raygen_shader_indices[i]]);
+		collection_library_shaders.push_back(p_raygen_shader_indices[i]);
 	}
-
 	for (uint32_t i = 0; i < p_miss_shader_indices.size(); i++) {
-		shader_identifier_names.push_back(export_names[p_miss_shader_indices[i]]);
 		group_names.push_back(library_names[p_miss_shader_indices[i]]);
+		collection_library_shaders.push_back(p_miss_shader_indices[i]);
 	}
 
+	LocalVector<HitGroup> collection_hit_groups;
+	LocalVector<String> collection_hit_group_names;
+	LocalVector<HitGroup> empty_hit_groups;
+	LocalVector<String> empty_hit_group_names;
 	for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
 		const HitGroup &hit_group = p_hit_groups[i];
-
-		CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = state_object_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
-
 		const String hit_group_export_name = _raytracing_export_name("hg", _raytracing_hit_group_hash(hit_group, shader_hashes), used_names);
+		group_names.push_back(hit_group_export_name);
+		const bool has_shader = hit_group.closest_hit_shader_index != UINT32_MAX || hit_group.any_hit_shader_index != UINT32_MAX || hit_group.intersection_shader_index != UINT32_MAX;
+		if (use_collections && !collection_library_shaders.is_empty()) {
+			// A collection of its own, or, without shaders, in the first library's collection (RaytracingCollectionBuild).
+			if (has_shader) {
+				collection_hit_groups.push_back(hit_group);
+				collection_hit_group_names.push_back(hit_group_export_name);
+			} else {
+				empty_hit_groups.push_back(hit_group);
+				empty_hit_group_names.push_back(hit_group_export_name);
+			}
+			continue;
+		}
+
+		// Without collections: in the pipeline's own description.
+		CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = state_object_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
 		hit_group_subobject->SetHitGroupExport((LPCWSTR)hit_group_export_name.utf16().ptr());
 		hit_group_subobject->SetHitGroupType(hit_group.intersection_shader_index != UINT32_MAX ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE : D3D12_HIT_GROUP_TYPE_TRIANGLES);
 
@@ -7190,9 +7215,6 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 		if (hit_group.intersection_shader_index != UINT32_MAX) {
 			hit_group_subobject->SetIntersectionShaderImport(export_names[hit_group.intersection_shader_index]);
 		}
-
-		shader_identifier_names.push_back(((const D3D12_HIT_GROUP_DESC &)*hit_group_subobject).HitGroupExport);
-		group_names.push_back(hit_group_export_name);
 	}
 
 	const ShaderInfo *layout_defining_shader_info = (const ShaderInfo *)p_layout_defining_shader.id;
@@ -7202,26 +7224,96 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	config.max_attribute_size = max_attribute_size_in_bytes;
 	config.max_recursion_depth = p_max_trace_recursion_depth;
 	config.allows_additions = raytracing_capabilities.state_object_additions_supported;
+
+	// The collections: they keep the compiled code alive until the pipeline that links them exists.
+	RaytracingCollectionBuild build;
+	if (use_collections && !collection_library_shaders.is_empty()) {
+		build.empty_hit_groups = &empty_hit_groups;
+		build.empty_hit_group_names = &empty_hit_group_names;
+		build.base = &config;
+		build.hit_group_names = &collection_hit_group_names;
+		build.hit_groups = VectorView<HitGroup>(collection_hit_groups.ptr(), collection_hit_groups.size());
+		build.shader_bytecodes = &shader_bytecodes;
+		build.shader_names = &shader_names;
+		build.library_shader_indices = &collection_library_shaders;
+		build.library_export_names = &library_names;
+		const uint32_t collection_count = collection_hit_groups.size() + collection_library_shaders.size();
+		build.collections.resize(collection_count);
+		build.results.resize(collection_count);
+		build.compile_usec.resize(collection_count);
+		const uint64_t collections_begin = OS::get_singleton()->get_ticks_usec();
+		WorkerThreadPool *pool = RenderingCompilationPool::get();
+		WorkerThreadPool::GroupID group = pool->add_template_group_task(this, &RenderingDeviceDriverD3D12::_raytracing_collection_create, &build, collection_count, MIN((int)collection_count, pool->get_thread_count()), true, SNAME("D3D12 raytracing collection compile"));
+		pool->wait_for_group_task_completion(group);
+		for (uint32_t i = 0; i < collection_count; i++) {
+			if (FAILED(build.results[i])) {
+				_report_device_removed("CreateStateObject (collection)");
+				ERR_FAIL_V_MSG(RaytracingPipelineID(), "CreateStateObject failed for a raytracing collection with error " + vformat("0x%08ux", (uint64_t)build.results[i]) + ".");
+			}
+			CD3DX12_EXISTING_COLLECTION_SUBOBJECT *collection_subobject = state_object_desc.CreateSubobject<CD3DX12_EXISTING_COLLECTION_SUBOBJECT>();
+			collection_subobject->SetExistingCollection(build.collections[i].Get());
+		}
+		// The hit groups' libraries, as _raytracing_collection_create() names them: an addition's names must differ.
+		for (uint32_t i = 0; i < collection_hit_groups.size(); i++) {
+			const HitGroup &hit_group = collection_hit_groups[i];
+			const uint32_t stages[3] = { hit_group.closest_hit_shader_index, hit_group.any_hit_shader_index, hit_group.intersection_shader_index };
+			const char *stage_names[3] = { "closest_hit", "any_hit", "intersection" };
+			for (uint32_t s = 0; s < 3; s++) {
+				if (stages[s] != UINT32_MAX) {
+					library_names.push_back(collection_hit_group_names[i] + "_" + stage_names[s]);
+				}
+			}
+		}
+		print_verbose(vformat("D3D12: raytracing pipeline: %d collections compiled in %d ms.", collection_count, int((OS::get_singleton()->get_ticks_usec() - collections_begin) / 1000)));
+		if (OS::get_singleton()->is_stdout_verbose()) {
+			for (uint32_t i = 0; i < collection_count; i++) {
+				uint32_t named_index = UINT32_MAX;
+				if (i < collection_hit_groups.size()) {
+					named_index = collection_hit_groups[i].closest_hit_shader_index != UINT32_MAX ? collection_hit_groups[i].closest_hit_shader_index : collection_hit_groups[i].any_hit_shader_index;
+				} else {
+					named_index = collection_library_shaders[i - collection_hit_groups.size()];
+				}
+				const String name = named_index != UINT32_MAX && !shader_names[named_index].is_empty() ? shader_names[named_index] : String("unnamed");
+				print_line(vformat("D3D12: raytracing pipeline collection %d (%s): driver compile %d ms.", i, name, int(build.compile_usec[i] / 1000)));
+			}
+		}
+	}
+
 	_raytracing_state_object_add_configs(state_object_desc, config);
 
 	ComPtr<ID3D12Device5> device_5;
 	device->QueryInterface(device_5.GetAddressOf());
 
+	const uint64_t link_begin = OS::get_singleton()->get_ticks_usec();
 	ComPtr<ID3D12StateObject> state_object;
 	HRESULT hr = device_5->CreateStateObject(state_object_desc, IID_PPV_ARGS(state_object.GetAddressOf()));
 	if (FAILED(hr)) {
 		_report_device_removed("CreateStateObject");
 	}
 	ERR_FAIL_COND_V_MSG(FAILED(hr), RaytracingPipelineID(), "CreateStateObject failed with error " + vformat("0x%08ux", (uint64_t)hr) + ".");
+	if (use_collections && !collection_library_shaders.is_empty()) {
+		print_verbose(vformat("D3D12: raytracing pipeline linked from its collections in %d ms.", int((OS::get_singleton()->get_ticks_usec() - link_begin) / 1000)));
+	}
 
 	ComPtr<ID3D12StateObjectProperties> state_object_properties;
 	state_object->QueryInterface(state_object_properties.GetAddressOf());
 
 	TightLocalVector<const void *> shader_identifiers;
-	shader_identifiers.resize(shader_identifier_names.size());
+	shader_identifiers.resize(group_names.size());
 
-	for (uint32_t i = 0; i < shader_identifier_names.size(); i++) {
-		shader_identifiers[i] = state_object_properties->GetShaderIdentifier(shader_identifier_names[i]);
+	for (uint32_t i = 0; i < group_names.size(); i++) {
+		shader_identifiers[i] = state_object_properties->GetShaderIdentifier((LPCWSTR)group_names[i].utf16().ptr());
+		if (shader_identifiers[i] == nullptr) {
+			// Which group, and how the pipeline was made: Intel's driver gave none to a hit group without shaders defined in
+			// the pipeline that links collections (RaytracingCollectionBuild::empty_hit_groups).
+			const uint32_t first_hit_group = p_raygen_shader_indices.size() + p_miss_shader_indices.size();
+			String what = "a ray generation or miss shader";
+			if (i >= first_hit_group) {
+				const HitGroup &hg = p_hit_groups[i - first_hit_group];
+				what = vformat("hit group %d of %d (closest hit %d, any-hit %d, intersection %d)", i - first_hit_group, p_hit_groups.size(), (int)hg.closest_hit_shader_index, (int)hg.any_hit_shader_index, (int)hg.intersection_shader_index);
+			}
+			ERR_FAIL_V_MSG(RaytracingPipelineID(), "CreateStateObject: no identifier for " + group_names[i] + ", " + what + (use_collections ? ", linked from collections." : "."));
+		}
 	}
 
 	// The system gives this pipeline its default stack size; the per type maxima are kept for the additions to it.
@@ -7321,6 +7413,35 @@ String RenderingDeviceDriverD3D12::_raytracing_export_name(const char *p_prefix,
 }
 
 void RenderingDeviceDriverD3D12::_raytracing_collection_create(uint32_t p_index, RaytracingCollectionBuild *p_build) {
+	ComPtr<ID3D12Device5> device_5;
+	device->QueryInterface(device_5.GetAddressOf());
+
+	if (p_index >= p_build->hit_groups.size()) {
+		// A new pipeline's ray generation or miss shader alone, under the export name the pipeline queries it by.
+		const uint32_t shader_index = (*p_build->library_shader_indices)[p_index - p_build->hit_groups.size()];
+		CD3DX12_STATE_OBJECT_DESC collection_desc(D3D12_STATE_OBJECT_TYPE_COLLECTION);
+		const Vector<uint8_t> &bytecode = (*p_build->shader_bytecodes)[shader_index];
+		CD3DX12_DXIL_LIBRARY_SUBOBJECT *dxil_library_subobject = collection_desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
+		D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { bytecode.ptr(), (SIZE_T)bytecode.size() };
+		dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
+		dxil_library_subobject->DefineExport((LPCWSTR)(*p_build->library_export_names)[shader_index].utf16().ptr(), L"main");
+		if (p_index == p_build->hit_groups.size() && p_build->empty_hit_groups) {
+			for (uint32_t i = 0; i < p_build->empty_hit_groups->size(); i++) {
+				CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = collection_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
+				hit_group_subobject->SetHitGroupExport((LPCWSTR)(*p_build->empty_hit_group_names)[i].utf16().ptr());
+				hit_group_subobject->SetHitGroupType((*p_build->empty_hit_groups)[i].intersection_shader_index != UINT32_MAX ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE : D3D12_HIT_GROUP_TYPE_TRIANGLES);
+			}
+		}
+		_raytracing_state_object_add_configs(collection_desc, *p_build->base);
+		const uint64_t compile_begin = OS::get_singleton()->get_ticks_usec();
+		p_build->results[p_index] = device_5->CreateStateObject(collection_desc, IID_PPV_ARGS(p_build->collections[p_index].GetAddressOf()));
+		p_build->compile_usec[p_index] = OS::get_singleton()->get_ticks_usec() - compile_begin;
+		if (SUCCEEDED(p_build->results[p_index]) && !(*p_build->shader_names)[shader_index].is_empty()) {
+			_set_object_name(p_build->collections[p_index].Get(), (*p_build->shader_names)[shader_index]);
+		}
+		return;
+	}
+
 	const HitGroup &hit_group = p_build->hit_groups[p_index];
 	CD3DX12_STATE_OBJECT_DESC collection_desc(D3D12_STATE_OBJECT_TYPE_COLLECTION);
 
@@ -7355,8 +7476,6 @@ void RenderingDeviceDriverD3D12::_raytracing_collection_create(uint32_t p_index,
 	// D3D12_STATE_OBJECT_FLAGS).
 	_raytracing_state_object_add_configs(collection_desc, *p_build->base);
 
-	ComPtr<ID3D12Device5> device_5;
-	device->QueryInterface(device_5.GetAddressOf());
 	const uint64_t compile_begin = OS::get_singleton()->get_ticks_usec();
 	p_build->results[p_index] = device_5->CreateStateObject(collection_desc, IID_PPV_ARGS(p_build->collections[p_index].GetAddressOf()));
 	p_build->compile_usec[p_index] = OS::get_singleton()->get_ticks_usec() - compile_begin;

@@ -1051,17 +1051,25 @@ private:
 	// what is added to it (DXR spec, AddToStateObject).
 	void _raytracing_state_object_add_configs(CD3DX12_STATE_OBJECT_DESC &r_desc, const RaytracingPipelineInfo &p_pipeline);
 
-	// Hit groups added to a pipeline, each compiled by the driver as a collection of its own on a WorkerThreadPool thread
-	// (DXR spec, "Collection state object"), then added together (AddToStateObject, EXISTING_COLLECTION).
+	// Hit groups added to a pipeline, or the pieces of a new pipeline, each compiled by the driver as a collection of its own
+	// on a compilation pool thread (DXR spec, "Collection state object"), then put together (AddToStateObject or
+	// CreateStateObject, EXISTING_COLLECTION). The driver compiles what one call holds one shader after another.
 	struct RaytracingCollectionBuild {
 		const RaytracingPipelineInfo *base = nullptr;
 		const LocalVector<String> *hit_group_names = nullptr; // Per hit group, unique in the grown state object.
 		VectorView<HitGroup> hit_groups;
 		const LocalVector<Vector<uint8_t>> *shader_bytecodes = nullptr; // Per added shader, specialized.
 		const LocalVector<String> *shader_names = nullptr; // Per added shader.
-		LocalVector<Microsoft::WRL::ComPtr<ID3D12StateObject>> collections; // Per hit group.
+		// A new pipeline's ray generation and miss shaders, a collection each, after the hit groups' (indices into the shaders).
+		const LocalVector<uint32_t> *library_shader_indices = nullptr;
+		const TightLocalVector<String> *library_export_names = nullptr; // Per shader.
+		// A new pipeline's hit groups without shaders, defined in its first library's collection: Intel's D3D12 driver gave
+		// one defined in the pipeline that links the collections no shader identifier (Arc Pro B50, driver 32.0.101.9175).
+		const LocalVector<HitGroup> *empty_hit_groups = nullptr;
+		const LocalVector<String> *empty_hit_group_names = nullptr;
+		LocalVector<Microsoft::WRL::ComPtr<ID3D12StateObject>> collections; // Per hit group, then per library.
 		LocalVector<HRESULT> results;
-		LocalVector<uint64_t> compile_usec; // Per hit group: CreateStateObject, the driver's compilation.
+		LocalVector<uint64_t> compile_usec; // Per collection: CreateStateObject, the driver's compilation.
 	};
 	void _raytracing_collection_create(uint32_t p_index, RaytracingCollectionBuild *p_build);
 	static uint64_t _raytracing_bytecode_hash(const Vector<uint8_t> &p_bytecode);
