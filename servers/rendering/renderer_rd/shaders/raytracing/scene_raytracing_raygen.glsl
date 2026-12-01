@@ -860,11 +860,11 @@ void main() {
 	// Miss always ends the path; a shadow ray that misses means the light is visible (no occluder).
 	payload.packed_bounces_flags = set_path_terminated(ps.packed_bounces_flags);
 	payload_write_light(payload, vec3(0.0), 0u);
-#if !defined(USE_SER)
+	// A shadow ray type's ray traced through TraceRay: a motion ray (rt_motion_trace(), with SER too) or, without SER, a
+	// shadow or occluder ray. With SER the others are hit objects that run no miss shader.
 	if (is_shadow_ray(ps.packed_bounces_flags)) {
 		return;
 	}
-#endif
 
 	// The primary depth and motion vectors of a camera ray that misses are the raygen's (rt_primary_depth / rt_primary_velocity).
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS

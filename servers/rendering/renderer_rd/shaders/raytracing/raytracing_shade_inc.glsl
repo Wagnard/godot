@@ -93,11 +93,23 @@ layout(location = 1) hitObjectAttributeEXT RTProceduralHitAttribs rt_hit_object_
 
 /// The motion of the point at camera-relative position p_pos that the hit object p_hit hit (rt_point_motion()), from what
 /// the hit object holds: its geometry, primitive, transforms and attributes, what the closest hit reads from its built-ins.
-vec3 rt_hit_object_motion(hitObjectEXT p_hit, vec3 p_pos) {
+/// r_motion_ray: with RT_SER_MOTION_RAYS (RD::DriverWorkarounds::ser_motion_rays, Intel D3D12), a hit whose motion needs
+/// vertex data (rt_motion_reads_vertices()) takes it from a motion ray (rt_motion_trace()), and 0 is returned: this
+/// stage then holds no vertex read at a hit object's primitive index, which made Intel's compiler give non-finite radiance
+/// (PT-SER-MOTION-RAYS-INTEL-WA.md).
+vec3 rt_hit_object_motion(hitObjectEXT p_hit, vec3 p_pos, out bool r_motion_ray) {
+	r_motion_ray = false;
 	const uint geometry_idx = uint(hitObjectGetInstanceCustomIndexEXT(p_hit));
 	if (!rt_geometry_has_motion(geometry_idx)) {
 		return vec3(0.0);
 	}
+#ifdef RT_SER_MOTION_RAYS
+	if (rt_motion_reads_vertices(geometries[geometry_idx])) {
+		r_motion_ray = true;
+		return vec3(0.0);
+	}
+	// Rigid motion only from here: rt_point_motion() is compiled without its vertex reads.
+#endif
 	vec2 barycentrics = vec2(0.0);
 	vec3 procedural_delta = vec3(0.0);
 	if ((geometries[geometry_idx].flags & FLAG_PROCEDURAL) != 0u) {
@@ -110,9 +122,11 @@ vec3 rt_hit_object_motion(hitObjectEXT p_hit, vec3 p_pos) {
 	return rt_point_motion(geometry_idx, uint(hitObjectGetPrimitiveIndexEXT(p_hit)), barycentrics, hitObjectGetObjectToWorldEXT(p_hit),
 			hitObjectGetWorldToObjectEXT(p_hit), p_pos, procedural_delta);
 }
-#else
-/// Without SER: a motion ray through the shadow ray type (RT_SHADOW_RAY_TYPE, SceneShaderRaytracing::hit_sbt_records_per_slot()),
-/// whose closest hit returns the hit's geometry index and motion (payload_write_hit_motion()), what the closest hit of the
+#endif
+
+/// A motion ray through the shadow ray type (RT_SHADOW_RAY_TYPE, SceneShaderRaytracing::hit_sbt_records_per_slot()), for
+/// every hit without SER and, with SER, where rt_hit_object_motion() asks for one (a driver workaround). Its closest
+/// hit returns the hit's geometry index and motion (payload_write_hit_motion()), what the closest hit of the
 /// material, its payload full, cannot return. The ray p_origin + t * p_dir again, kept to a short interval around its hit at
 /// p_t on geometry p_geometry_idx, of mask p_mask, and only where that geometry may have moved: a still one is found from
 /// its data alone. Opaque (no any-hit), back faces culled as the camera rays: the nearest triangle there, its own unless a
@@ -136,7 +150,6 @@ vec3 rt_motion_trace(vec3 p_origin, vec3 p_dir, float p_t, uint p_mask, uint p_g
 	const vec3 motion = hit_unpack_motion(payload, geometry_idx);
 	return geometry_idx == p_geometry_idx ? motion : vec3(0.0);
 }
-#endif
 
 /// The images of rt_primary_depth and rt_primary_velocity, once per pixel.
 void rt_primary_outputs_store(ivec2 p_pixel) {
@@ -179,7 +192,15 @@ bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, 
 	}
 	r_t = hitObjectGetRayTMaxEXT(hit_object);
 	if (p_motion) {
-		r_motion = rt_hit_object_motion(hit_object, rt_camera_relative(p_origin, p_dir, r_t));
+		bool motion_ray;
+		r_motion = rt_hit_object_motion(hit_object, rt_camera_relative(p_origin, p_dir, r_t), motion_ray);
+		if (motion_ray) {
+			// Its record's closest hit computes it from the vertex data, as the trace without SER runs it
+			// (RT_SHADOW_HIT_GROUP): RD::DriverWorkarounds::ser_motion_rays.
+			hitObjectExecuteShaderEXT(hit_object, 0);
+			uint geometry_idx;
+			r_motion = hit_unpack_motion(payload, geometry_idx);
+		}
 	}
 #else
 	payload.packed_bounces_flags = set_shadow_ray(0u);
@@ -998,13 +1019,17 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 		rt_primary_point_motion = vec3(0.0);
 		if (!missed) {
 #ifdef USE_SER
-			rt_primary_point_motion = rt_hit_object_motion(hitObject, primary_pos);
+			// From the hit object or, with RD::DriverWorkarounds::ser_motion_rays where it needs vertex data, from a motion
+			// ray as without SER.
+			bool motion_ray;
+			rt_primary_point_motion = rt_hit_object_motion(hitObject, primary_pos, motion_ray);
 #else
+			const bool motion_ray = true;
+#endif
 			// A hit that returns no geometry index (a debug view's color, a point vertex() removed) is taken as still.
-			if ((r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
+			if (motion_ray && (r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
 				rt_primary_point_motion = rt_motion_trace(ray_origin, ray_dir, r.hit_t, mask, r.geometry_idx);
 			}
-#endif
 		}
 		rt_primary_velocity = rt_motion_vector(primary_pos, rt_primary_point_motion);
 	}

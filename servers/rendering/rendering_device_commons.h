@@ -1101,6 +1101,9 @@ public:
 		bool disable_ubershaders = false;
 		// A frame with ray queries in draw or compute lists is recorded in one command list, not in parallel ones.
 		bool avoid_parallel_ray_queries = false;
+		// With SER, the path tracer's ray generation shader reads no vertex data at the index of a hit object's primitive:
+		// a motion ray's closest hit finds such a hit's motion (PT-SER-MOTION-RAYS-INTEL-WA.md).
+		bool ser_motion_rays = false;
 		bool avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = false;
 	};
 

@@ -1604,7 +1604,12 @@ uint32_t SceneShaderRaytracing::_hit_stage_flags(uint32_t p_rt_flags) {
 	return p_rt_flags & ~RT_RAYGEN_ONLY_FLAGS;
 }
 
-Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub) {
+bool SceneShaderRaytracing::_device_ser_motion_rays() {
+	static const bool ser_motion_rays = RD::get_singleton()->get_driver_workarounds().ser_motion_rays;
+	return ser_motion_rays;
+}
+
+Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays) {
 	ERR_FAIL_COND_V(!raygen_shader_version.is_valid(), Vector<String>());
 
 	int variant = (int)_raygen_variant_from_rt_flags(p_rt_flags);
@@ -1666,6 +1671,15 @@ Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags
 		inject_define(raygen_source, "#define VISIBILITY_RANGE_DITHERED_FADE\n");
 		sources.write[RD::SHADER_STAGE_RAYGEN] = raygen_source[0];
 	}
+	// RD::DriverWorkarounds::ser_motion_rays (Intel D3D12): in a SER variant, the ray generation stage takes the motion of
+	// the hits that need vertex data from a motion ray, and holds no vertex read at a hit object's primitive index. Intel's
+	// compiler gave non-finite radiance whenever the stage held that code, run or not (PT-SER-MOTION-RAYS-INTEL-WA.md): a
+	// define, not a run-time switch. Its own sources and cache keys; the other devices' stage is unchanged.
+	if (p_ser_motion_rays && !p_layout_stub && (p_rt_flags & RT_FLAG_SER_ENABLED) && sources.size() > RD::SHADER_STAGE_RAYGEN) {
+		Vector<String> raygen_source = { sources[RD::SHADER_STAGE_RAYGEN] };
+		inject_define(raygen_source, "#define RT_SER_MOTION_RAYS\n");
+		sources.write[RD::SHADER_STAGE_RAYGEN] = raygen_source[0];
+	}
 	// rendering/textures/streaming/enabled, as the rasterizer's scene shader takes it (read at startup): the closest hits
 	// write texture streaming feedback (binding 50). Disabled, the sources of every variant are those without it.
 	if (texture_streaming_feedback()) {
@@ -1688,8 +1702,8 @@ Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags
 	return sources;
 }
 
-bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx) {
-	Vector<String> sources = _variant_stage_sources(p_rt_flags, false);
+bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays) {
+	Vector<String> sources = _variant_stage_sources(p_rt_flags, false, p_ser_motion_rays);
 	ERR_FAIL_COND_V(sources.size() <= RD::SHADER_STAGE_INTERSECTION, false);
 	// Hit group 0 is a triangle hit group: the base has no intersection stage (the procedural templates are below).
 	sources.write[RD::SHADER_STAGE_INTERSECTION] = String();
@@ -1758,7 +1772,7 @@ bool SceneShaderRaytracing::_ensure_variant_compile_context(uint32_t p_rt_flags)
 		return true;
 	}
 	VariantCompileContext ctx;
-	if (!_build_variant_compile_context(p_rt_flags, ctx)) {
+	if (!_build_variant_compile_context(p_rt_flags, ctx, _device_ser_motion_rays())) {
 		return false;
 	}
 	variant_compile_contexts.insert(p_rt_flags, ctx);
@@ -2034,53 +2048,64 @@ void SceneShaderRaytracing::get_bake_programs(bool p_simple_shadows, bool p_ser,
 	if (!variants.has(RT_FLAG_NONE)) {
 		variants.push_back(RT_FLAG_NONE); // init()'s probe builds its base.
 	}
+	// bake_compile_contexts' key of a context built with RT_SER_MOTION_RAYS (no variant flag uses this bit).
+	static constexpr uint32_t BAKE_CONTEXT_SER_MOTION_RAYS = 1u << 31;
 	HashSet<String> shadow_keys;
-	for (const uint32_t flags : variants) {
-		if (!bake_compile_contexts.has(flags)) {
-			VariantCompileContext ctx;
-			if (!_build_variant_compile_context(flags, ctx)) {
+	for (const uint32_t variant_flags : variants) {
+		// A SER variant's ray generation stage both ways (_variant_stage_sources()): the players' devices decide it, not the
+		// exporting one's. Only the base and front layer programs differ; the shadow hit group's is shared (shadow_keys).
+		for (const bool ser_motion_rays : { false, true }) {
+			if (ser_motion_rays && !(variant_flags & RT_FLAG_SER_ENABLED)) {
 				continue;
 			}
-			bake_compile_contexts.insert(flags, ctx);
-		}
-		const VariantCompileContext &ctx = bake_compile_contexts[flags];
-		// As _ensure_variant_compile_context() compiles it (ShaderRD::compile_stages()).
-		BakeProgram program;
-		program.cache_key = ctx.base_sources_key;
-		program.name = "RT_base";
-		for (int i = 0; i < ctx.base_sources.size(); i++) {
-			if (!ctx.base_sources[i].strip_edges().is_empty()) {
-				program.stages.push_back(RD::ShaderStage(i));
-				program.sources.push_back(ctx.base_sources[i]);
+			const uint32_t flags = variant_flags;
+			const uint32_t context_key = flags | (ser_motion_rays ? BAKE_CONTEXT_SER_MOTION_RAYS : 0u);
+			if (!bake_compile_contexts.has(context_key)) {
+				VariantCompileContext ctx;
+				if (!_build_variant_compile_context(flags, ctx, ser_motion_rays)) {
+					continue;
+				}
+				bake_compile_contexts.insert(context_key, ctx);
 			}
-		}
-		r_programs.push_back(program);
-		// The shadow hit group's closest hit (_build_base()), once per key: the variants with the same hit stages share it.
-		if (!ctx.shadow_hit_group_key.is_empty() && !shadow_keys.has(ctx.shadow_hit_group_key)) {
-			shadow_keys.insert(ctx.shadow_hit_group_key);
-			BakeProgram shadow_program;
-			shadow_program.cache_key = ctx.shadow_hit_group_key;
-			shadow_program.name = "RT_shadow_hg";
-			for (int i = 0; i < ctx.shadow_hit_group_sources.size(); i++) {
-				if (!ctx.shadow_hit_group_sources[i].strip_edges().is_empty()) {
-					shadow_program.stages.push_back(RD::ShaderStage(i));
-					shadow_program.sources.push_back(ctx.shadow_hit_group_sources[i]);
+			const VariantCompileContext &ctx = bake_compile_contexts[context_key];
+			// As _ensure_variant_compile_context() compiles it (ShaderRD::compile_stages()).
+			BakeProgram program;
+			program.cache_key = ctx.base_sources_key;
+			program.name = "RT_base";
+			for (int i = 0; i < ctx.base_sources.size(); i++) {
+				if (!ctx.base_sources[i].strip_edges().is_empty()) {
+					program.stages.push_back(RD::ShaderStage(i));
+					program.sources.push_back(ctx.base_sources[i]);
 				}
 			}
-			r_programs.push_back(shadow_program);
-		}
-		// The front layer pass's ray generation (_build_base()), one per variant, as the base.
-		if (!ctx.front_layer_key.is_empty()) {
-			BakeProgram front_layer_program;
-			front_layer_program.cache_key = ctx.front_layer_key;
-			front_layer_program.name = "RT_front_layer";
-			for (int i = 0; i < ctx.front_layer_sources.size(); i++) {
-				if (!ctx.front_layer_sources[i].strip_edges().is_empty()) {
-					front_layer_program.stages.push_back(RD::ShaderStage(i));
-					front_layer_program.sources.push_back(ctx.front_layer_sources[i]);
+			r_programs.push_back(program);
+			// The shadow hit group's closest hit (_build_base()), once per key: the variants with the same hit stages share it.
+			if (!ctx.shadow_hit_group_key.is_empty() && !shadow_keys.has(ctx.shadow_hit_group_key)) {
+				shadow_keys.insert(ctx.shadow_hit_group_key);
+				BakeProgram shadow_program;
+				shadow_program.cache_key = ctx.shadow_hit_group_key;
+				shadow_program.name = "RT_shadow_hg";
+				for (int i = 0; i < ctx.shadow_hit_group_sources.size(); i++) {
+					if (!ctx.shadow_hit_group_sources[i].strip_edges().is_empty()) {
+						shadow_program.stages.push_back(RD::ShaderStage(i));
+						shadow_program.sources.push_back(ctx.shadow_hit_group_sources[i]);
+					}
 				}
+				r_programs.push_back(shadow_program);
 			}
-			r_programs.push_back(front_layer_program);
+			// The front layer pass's ray generation (_build_base()), one per variant, as the base.
+			if (!ctx.front_layer_key.is_empty()) {
+				BakeProgram front_layer_program;
+				front_layer_program.cache_key = ctx.front_layer_key;
+				front_layer_program.name = "RT_front_layer";
+				for (int i = 0; i < ctx.front_layer_sources.size(); i++) {
+					if (!ctx.front_layer_sources[i].strip_edges().is_empty()) {
+						front_layer_program.stages.push_back(RD::ShaderStage(i));
+						front_layer_program.sources.push_back(ctx.front_layer_sources[i]);
+					}
+				}
+				r_programs.push_back(front_layer_program);
+			}
 		}
 	}
 
@@ -2141,7 +2166,8 @@ void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_si
 	for (const uint32_t flags : _bake_rt_flags(p_simple_shadows, p_ser, p_specular_motion_vectors, p_transparent_shadows, p_decal_mode, p_transparency_peeling, p_shadow_groups, p_specular_energy_compensation, p_raster_brdf, p_nrd_direct_light, p_ray_cones)) {
 		if (!bake_compile_contexts.has(flags)) {
 			VariantCompileContext ctx;
-			if (!_build_variant_compile_context(flags, ctx)) {
+			// The hit groups' sources do not depend on RT_SER_MOTION_RAYS (a ray generation define).
+			if (!_build_variant_compile_context(flags, ctx, false)) {
 				continue;
 			}
 			bake_compile_contexts.insert(flags, ctx);

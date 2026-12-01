@@ -4,8 +4,9 @@
 //   - the ray generation shader, from the hit object of a ray it traced with SER (hitObjectGetObjectToWorldEXT,
 //     hitObjectGetWorldToObjectEXT, hitObjectGetPrimitiveIndexEXT, hitObjectGetAttributesEXT; HLSL SER proposal 0027,
 //     HitObject::GetObjectToWorld3x4 / GetWorldToObject3x4 / GetAttributes);
-//   - without SER, the shadow ray type's closest hit (RT_SHADOW_HIT_GROUP) of a motion ray, from its built-ins, returned in
-//     the payload (payload_write_hit_motion()).
+//   - without SER, and with SER for the hits that need vertex data under RD::DriverWorkarounds::ser_motion_rays (Intel
+//     D3D12, rt_motion_reads_vertices()), the shadow ray type's closest hit (RT_SHADOW_HIT_GROUP) of a motion ray, from
+//     its built-ins, returned in the payload (payload_write_hit_motion()).
 // The camera ray's closest hit used to write the velocity image, which the raygen read back across TraceRay
 // (PT-PRIMARY-OUTPUTS-RAYGEN-FIXES).
 //
@@ -41,6 +42,13 @@ bool rt_geometry_has_motion(uint p_geometry_idx) {
 	return motion_indices[p_geometry_idx] >= 0 || deformed || geom.multimesh_previous_offset != geom.multimesh_offset || (geom.flags & FLAG_PROCEDURAL) != 0u;
 }
 
+/// Whether the motion of geometry p_geom's points needs its vertex data (rt_point_motion()): a deformed mesh's previous
+/// vertices, or a merged MultiMesh's previous instance transforms (found through its index data).
+bool rt_motion_reads_vertices(in GeometryData p_geom) {
+	const bool deformed = (p_geom.flags & FLAG_DEFORMED) != 0u && (p_geom.prev_vertex_address_lo | p_geom.prev_vertex_address_hi) != 0u;
+	return deformed || p_geom.multimesh_previous_offset != p_geom.multimesh_offset;
+}
+
 /// The motion (previous world position minus current, rt_instance_motion()) of the point at camera-relative position p_pos
 /// on triangle p_primitive of geometry p_geometry_idx, at barycentrics p_barycentrics (the hit attributes), whose instance
 /// transforms are p_object_to_world / p_world_to_object. p_procedural_delta: the previous position's offset a procedural
@@ -62,6 +70,9 @@ vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics,
 	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
 		prev_obj_pos += p_procedural_delta;
 	}
+#ifndef RT_SER_MOTION_RAYS
+	// A ray generation stage with RT_SER_MOTION_RAYS (Intel D3D12) calls this for rigid motion only and holds no vertex
+	// read (rt_hit_object_motion()); the closest hits never have the define.
 	if (deformed) {
 		uint i0, i1, i2;
 		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);
@@ -74,5 +85,6 @@ vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics,
 		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);
 		prev_obj_pos = multimesh_previous_position(geom, i0, obj_pos);
 	}
+#endif
 	return rt_instance_motion(p_object_to_world, prev_object_to_world, obj_pos, prev_obj_pos);
 }

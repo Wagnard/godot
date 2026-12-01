@@ -8293,6 +8293,14 @@ RDD::DriverWorkarounds RenderingDeviceDriverD3D12::get_driver_workarounds() cons
 	// only), for an older Intel driver that faults.
 	workarounds.avoid_parallel_ray_queries = context_device.vendor == RenderingContextDriver::Vendor::VENDOR_INTEL &&
 			OS::get_singleton()->get_environment("GODOT_D3D12_INTEL_SERIAL_RAY_QUERIES") == "1";
+	// Intel's D3D12 driver (Arc Pro B50, driver 32.0.101.9175): with SER, the path tracer's ray generation shader reading a
+	// hit's vertex data at hitObjectGetPrimitiveIndexEXT()'s index (a deformed mesh's or merged MultiMesh's motion) gave
+	// ~240 non-finite radiance pixels per frame, in values that code never writes, whenever the stage held that code, run or
+	// not; valid DXIL (dxv), the vertex reads and the motion they give finite, NVIDIA unaffected:
+	// PT-SER-MOTION-RAYS-INTEL-WA.md. The stage is compiled without it (RT_SER_MOTION_RAYS) and a motion ray's closest hit
+	// reads them, as without SER. GODOT_D3D12_SER_MOTION_RAYS=0|1 turns it off or on for any vendor (comparisons, retests).
+	const String ser_motion_rays = OS::get_singleton()->get_environment("GODOT_D3D12_SER_MOTION_RAYS");
+	workarounds.ser_motion_rays = ser_motion_rays.is_empty() ? context_device.vendor == RenderingContextDriver::Vendor::VENDOR_INTEL : ser_motion_rays == "1";
 	return workarounds;
 }
 

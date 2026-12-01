@@ -641,17 +641,18 @@ public:
 	// table indexing", Vulkan "Hit Shader Binding Table Indexing"). The TLAS instance of slot s starts at record
 	// s * hit_sbt_records_per_slot() (InstanceContributionToHitGroupIndex / instanceShaderBindingTableRecordOffset); a
 	// ray type adds its index (RayContributionToHitGroupIndex / sbtRecordOffset), the geometry multiplier is 0 (every
-	// geometry of a BLAS takes its instance's records). The variants with a shadow ray type have a second record per slot
+	// geometry of a BLAS takes its instance's records). Every variant has a second record per slot, the shadow ray type
 	// (RT_SHADOW_RAY_TYPE, raytracing_lights_inc.glsl): the shadow hit group (PipelineBundle::shadow_group), a closest hit
-	// that writes the hit's distance only and hit group 0's any-hit, the generic alpha test, instead of the material's own
-	// hit group; a procedural slot's own (an AABB needs its intersection shader). The ray types adjacent per instance, as
-	// the DXR spec lays them out. rendering/pathtracing/use_simple_shadows (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED) traces its
-	// shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances (nrd_sigma_occluder_distance()); Ray
-	// Reconstruction (RT_FLAG_DLSS_RR_ENABLED) its reflection rays (rt_specular_trace(): the specular hit distance and
-	// motion vectors); the variants without SER their motion rays (rt_motion_trace(): the primary motion vectors, which a SER
-	// variant takes from the camera ray's hit object). The other variants have one record per slot, as before.
-	static constexpr uint32_t hit_sbt_records_per_slot(uint32_t p_rt_flags) {
-		return ((p_rt_flags & (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED | RT_FLAG_NRD_ENABLED | RT_FLAG_DLSS_RR_ENABLED)) || !(p_rt_flags & RT_FLAG_SER_ENABLED)) ? 2u : 1u;
+	// that writes the hit's distance (and a motion ray's motion) and hit group 0's any-hit, the generic alpha test, instead
+	// of the material's own hit group; a procedural slot's own (an AABB needs its intersection shader). The ray types
+	// adjacent per instance, as the DXR spec lays them out. rendering/pathtracing/use_simple_shadows
+	// (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED) traces its shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances
+	// (nrd_sigma_occluder_distance()); Ray Reconstruction (RT_FLAG_DLSS_RR_ENABLED) its reflection rays
+	// (rt_specular_trace(): the specular hit distance and motion vectors); the variants without SER, and the SER ones under
+	// RD::DriverWorkarounds::ser_motion_rays (Intel D3D12, RT_SER_MOTION_RAYS), their motion rays (rt_motion_trace(): the
+	// primary motion vectors; PT-SER-MOTION-RAYS-INTEL-WA.md). Kept as a function: the SBT writers handle any count.
+	static constexpr uint32_t hit_sbt_records_per_slot(uint32_t /*p_rt_flags*/) {
+		return 2u;
 	}
 	// The pipeline's ray generation shaders (raytracing_list_trace_rays()'s index): the camera's, which also traces the
 	// rasterized instances' probes (a dispatch of depth 2), and the front layer pass (RT_FRONT_LAYER_PASS,
@@ -738,9 +739,12 @@ private:
 	// ray generation and miss stages (RT_RAYGEN_ONLY_FLAGS).
 	static uint32_t _hit_stage_flags(uint32_t p_rt_flags);
 	// A variant's stage sources, with the defines its flags inject; p_layout_stub: its ray generation and miss stages
-	// reduced to their declarations.
-	Vector<String> _variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub);
-	bool _build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx);
+	// reduced to their declarations. p_ser_motion_rays: RT_SER_MOTION_RAYS in a SER variant's ray generation stage
+	// (RD::DriverWorkarounds::ser_motion_rays: the run's device decides it, the shader baker bakes both).
+	Vector<String> _variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays = false);
+	bool _build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays);
+	// RD::DriverWorkarounds::ser_motion_rays of the run's device (Intel D3D12).
+	static bool _device_ser_motion_rays();
 	// Its sources only (strings, on the render thread): its base is built by _start_base_build().
 	bool _ensure_variant_compile_context(uint32_t p_rt_flags);
 
