@@ -132,8 +132,8 @@ vec3 rt_camera_relative_to_object(vec3 p_camera_relative, mat4x3 p_object_to_wor
 	return mat3(p_world_to_object) * relative_to_object;
 }
 
-// The images of a pixel's primary surface that several stages write (the miss, the raygen) and the raygen reads back, all
-// across TraceRay and reorder points: `coherent` (DXIL globallycoherent), and every stage that writes
+// The images of a pixel's primary surface that the raygen writes and reads back across TraceRay and reorder points (no
+// other stage writes them): `coherent` (DXIL globallycoherent), and every stage that writes
 // them follows its writes with rt_primary_outputs_barrier(), before its next TraceRay / reorder point. DXR, "Execution and
 // memory ordering": memory operations of a callee "can similarly be guaranteed to be visible to the caller [...] with
 // similar UAV declaration and writes followed by memory barrier in the writing shader", the UAV [globallycoherent]; DXR,
@@ -156,20 +156,20 @@ void rt_primary_outputs_barrier() {
 
 // The guides of the primary surfaces: DLSS Ray Reconstruction's, which NRD (NRD_ENABLED) also takes: its normal and
 // roughness, and the albedos the diffuse and specular light were divided by (raytracing_nrd_composite.glsl). Written by the
-// miss shader where the camera ray misses and by the raygen (shade_and_bounce(), the front layer, the peeled layers),
-// which reads them back across later traces: RT_PRIMARY_OUTPUT.
+// raygen (trace_path_ray() where the camera ray misses, shade_and_bounce(), the front layer, the peeled layers), which
+// reads them back across later traces: RT_PRIMARY_OUTPUT.
 layout(set = 0, binding = 9, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_diffuse_albedo;
 layout(set = 0, binding = 10, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_specular_albedo;
 layout(set = 0, binding = 11, rgba16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_normal_roughness;
 
-// Ray Reconstruction's specular hit distance: the miss shader and the raygen write it, and the raygen writes it again over
-// the front layer or a peeled layer: RT_PRIMARY_OUTPUT.
+// Ray Reconstruction's specular hit distance: the raygen writes it, and again over the front layer or a peeled layer:
+// RT_PRIMARY_OUTPUT.
 layout(set = 0, binding = 12, r16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_specular_hit_dist;
 // The primary hit's depth guide, written by the raygen: NDC depth for Ray Reconstruction (RenderRaytracing::
 // dlss_rr_get_depth()); NRD's IN_VIEWZ in the NRD variants, the view depth, NRD_SKY_VIEW_Z where the camera ray missed.
 layout(set = 0, binding = 39, r32f) uniform image2D rt_guide_depth_image;
 // Ray Reconstruction's specular motion vectors (rendering/pathtracing/specular_motion_vectors), in rt_velocity_image's
-// convention: written by the raygen (rt_specular_motion_vector()) and, where the camera ray misses, by the miss shader.
+// convention: written by the raygen (rt_specular_motion_vector(); where the camera ray misses, trace_path_ray()).
 layout(set = 0, binding = 44, rg16f) RT_PRIMARY_OUTPUT uniform image2D dlss_rr_specular_motion_vectors;
 
 // Binding 14 is reserved for GlobalShaderUniformData (declared above).

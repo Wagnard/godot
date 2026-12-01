@@ -1032,6 +1032,26 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 			}
 		}
 		rt_primary_velocity = rt_motion_vector(primary_pos, rt_primary_point_motion);
+#if defined(DLSS_RR_ENABLED) || defined(NRD_ENABLED)
+		if (missed) {
+			// The background's guides, written here as a hit's are (shade_and_bounce()), from what the miss shader returned:
+			// no image is written by a called stage. The background shows no surface: its light is the diffuse albedo
+			// (raytracing_sky_guide.glsl writes the drawn background over it for Ray Reconstruction), no specular, the normal
+			// faces the camera; the specular motion is the background's own, a far point along the ray (rt_primary_velocity).
+			const ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+			imageStore(dlss_rr_diffuse_albedo, pixel, vec4(DLSSRR_encodeDiffuseAlbedo(r.emissive), 1.0));
+			imageStore(dlss_rr_specular_albedo, pixel, vec4(0.0));
+			imageStore(dlss_rr_normal_roughness, pixel, vec4(-ray_dir, 0.0));
+#ifdef DLSS_RR_ENABLED
+			imageStore(dlss_rr_specular_hit_dist, pixel, vec4(-1.0));
+#endif
+#ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
+			imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(rt_primary_velocity, 0.0, 0.0));
+#endif
+			// Read back by this raygen, written again over a front layer or a peeled layer (RT_PRIMARY_OUTPUT).
+			rt_primary_outputs_barrier();
+		}
+#endif
 	}
 #ifdef RT_DEBUG_ENABLED
 	{

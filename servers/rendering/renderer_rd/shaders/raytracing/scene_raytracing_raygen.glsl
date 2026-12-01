@@ -866,16 +866,8 @@ void main() {
 		return;
 	}
 
-	// The primary depth and motion vectors of a camera ray that misses are the raygen's (rt_primary_depth / rt_primary_velocity).
-#ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
-	if (get_total_bounces(ps.packed_bounces_flags) == 0u && is_sample_zero(ps.packed_bounces_flags)) {
-		// The sky reflects nothing: what it shows moves as the sky does, a far point along the ray, still (camera-relative:
-		// rt_motion_vector()).
-		const vec2 sky_motion = rt_motion_vector(rt_camera_relative(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, 10000.0), vec3(0.0));
-		imageStore(dlss_rr_specular_motion_vectors, ivec2(gl_LaunchIDEXT.xy), vec4(sky_motion, 0.0, 0.0));
-		rt_primary_outputs_barrier(); // The raygen writes it again over a front layer or a peeled layer (RT_PRIMARY_OUTPUT).
-	}
-#endif
+	// A camera ray that misses: its depth, motion vectors and denoiser guides are the raygen's (trace_path_ray()), from the
+	// light returned here.
 
 	const vec3 sky_dir = rt_world_to_sky() * gl_WorldRayDirectionEXT;
 
@@ -899,22 +891,6 @@ void main() {
 		sky_color = rt_environment_light(sky_dir, is_specular_lobe(ps.packed_bounces_flags));
 		mis_weight = get_env_mis_weight(ps.packed_bounces_flags);
 	}
-
-#if defined(DLSS_RR_ENABLED) || defined(NRD_ENABLED)
-	{
-		uint total_bounces = get_total_bounces(ps.packed_bounces_flags);
-		if (total_bounces == 0u && is_sample_zero(ps.packed_bounces_flags)) {
-			ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
-			imageStore(dlss_rr_diffuse_albedo, pixel, vec4(DLSSRR_encodeDiffuseAlbedo(sky_color), 1.0));
-			imageStore(dlss_rr_specular_albedo, pixel, vec4(0.0));
-			imageStore(dlss_rr_normal_roughness, pixel, vec4(-gl_WorldRayDirectionEXT, 0.0));
-#ifdef DLSS_RR_ENABLED
-			imageStore(dlss_rr_specular_hit_dist, pixel, vec4(-1.0));
-#endif
-			rt_primary_outputs_barrier(); // The raygen reads them back or writes them again (RT_PRIMARY_OUTPUT).
-		}
-	}
-#endif
 
 	// The light this ray brings; the raygen weighs it by the path's throughput.
 	vec3 light = sky_color * mis_weight;
