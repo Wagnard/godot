@@ -57,6 +57,7 @@
 #define RB_TEX_RAYTRACING SNAME("raytracing")
 #define RB_TEX_RT_DEPTH SNAME("rt_depth")
 #define RB_TEX_RT_FRONT_LAYER SNAME("rt_front_layer")
+#define RB_TEX_RT_FRONT_LAYER_OPAQUE_T SNAME("rt_front_layer_opaque_t")
 
 // Environment.RT_DEBUG_TIMING_HEATMAP: the device clock ticks of each pixel's raygen (RT_FLAG_TIMING_ENABLED, binding 46).
 #define RB_SCOPE_RT_TIMING SNAME("rt_timing")

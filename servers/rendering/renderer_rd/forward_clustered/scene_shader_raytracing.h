@@ -547,6 +547,9 @@ public:
 		// sentinel in a full build, after the initial pipeline's first two in the initial one).
 		RID shadow_hit_group_shader;
 		uint32_t shadow_group = 0;
+		// The front layer pass's program (has_front_layer_pass()): its ray generation stage, its other stages those of a
+		// custom hit group's binary (the layout). Null in the peeling variant.
+		RID front_layer_shader;
 		RD::HitShaderBindingTableRange hit_sbt_range = 0;
 		uint32_t hit_sbt_capacity = 0; // Material slots in hit_sbt_range, hit_sbt_records_per_slot() records each.
 
@@ -650,6 +653,15 @@ public:
 	static constexpr uint32_t hit_sbt_records_per_slot(uint32_t p_rt_flags) {
 		return ((p_rt_flags & (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED | RT_FLAG_NRD_ENABLED | RT_FLAG_DLSS_RR_ENABLED)) || !(p_rt_flags & RT_FLAG_SER_ENABLED)) ? 2u : 1u;
 	}
+	// The pipeline's ray generation shaders (raytracing_list_trace_rays()'s index): the camera's, which also traces the
+	// rasterized instances' probes (a dispatch of depth 2), and the front layer pass (RT_FRONT_LAYER_PASS,
+	// scene_raytracing_raygen.glsl), dispatched after it where the scene has front layer surfaces. The front layer pass
+	// is not in the peeling variant, whose camera rays peel those surfaces into the image.
+	static constexpr uint32_t RAYGEN_CAMERA = 0;
+	static constexpr uint32_t RAYGEN_FRONT_LAYER = 1;
+	static constexpr bool has_front_layer_pass(uint32_t p_rt_flags) {
+		return !(p_rt_flags & RT_FLAG_TRANSPARENCY_PEELING);
+	}
 	RID get_pipeline_base_shader(uint32_t p_rt_flags) { return ensure_pipeline_bundle(p_rt_flags).base_shader; }
 
 	// Uniform set layout shader (same as base_shader).
@@ -665,8 +677,11 @@ private:
 	// Bundle build / rebuild.
 	void _bundle_resize_for_slots(PipelineBundle &r_bundle);
 	// A variant's first pipeline, hit group 0 only (any thread: RenderingDevice's pipeline creation is thread safe).
-	// p_shadow_shader: the shadow hit group's closest hit (PipelineBundle::shadow_hit_group_shader), null without one.
-	static RID _create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags, RID p_shadow_shader);
+	// p_shadow_shader: the shadow hit group's closest hit (PipelineBundle::shadow_hit_group_shader), null without one;
+	// p_front_layer_shader: the front layer pass's ray generation (PipelineBundle::front_layer_shader), null without one.
+	static RID _create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags, RID p_shadow_shader, RID p_front_layer_shader);
+	// The pipeline's ray generation shaders, in RAYGEN_* order.
+	static LocalVector<RD::PipelineShader> _raygen_shaders(RID p_base_shader, RID p_front_layer_shader, const Vector<RD::PipelineSpecializationConstant> &p_spec_constants);
 	// Its shader binding table, on the render thread; takes p_pipeline (freed on failure).
 	bool _install_initial_pipeline(uint32_t p_rt_flags, PipelineBundle &r_bundle, RID p_pipeline);
 	// Writes the hit SBT records of p_slot_groups (the pipeline's hit group behind each material slot) from record 0 of
@@ -711,6 +726,10 @@ private:
 		// with hit_group_base_sources' layout stub), shared by the variants with the same hit stages. Empty otherwise.
 		Vector<String> shadow_hit_group_sources;
 		String shadow_hit_group_key;
+		// The front layer pass's program (has_front_layer_pass()): the variant's ray generation stage with
+		// RT_FRONT_LAYER_PASS, its other stages hit_group_base_sources' (the layout). Empty in the peeling variant.
+		Vector<String> front_layer_sources;
+		String front_layer_key;
 	};
 	HashMap<uint32_t, VariantCompileContext> variant_compile_contexts;
 	HashMap<uint32_t, VariantCompileContext> bake_compile_contexts; // The shader baker's, which create no bundle.

@@ -639,31 +639,47 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			ERR_PRINT_ONCE_ED("Failed to get raytracing pipeline. Aborting render.");
 			return;
 		}
-		RD::RaytracingListID raytracing_list = RD::get_singleton()->raytracing_list_begin();
-		RD::get_singleton()->raytracing_list_bind_raytracing_pipeline(raytracing_list, rt_pipeline);
-		RD::get_singleton()->raytracing_list_bind_uniform_set(raytracing_list, rt_uniform_set, 0);
+		// One list per dependent dispatch: the render graph orders lists by the resources they use (here the front layer
+		// pass reads what the camera's dispatch wrote), not the dispatches inside one list.
+		auto begin_raytracing_list = [&]() -> RD::RaytracingListID {
+			RD::RaytracingListID list = RD::get_singleton()->raytracing_list_begin();
+			RD::get_singleton()->raytracing_list_bind_raytracing_pipeline(list, rt_pipeline);
+			RD::get_singleton()->raytracing_list_bind_uniform_set(list, rt_uniform_set, 0);
 
-		// Bindless set 1 can be unset when no bindless textures are live
-		RID bindless_set = raytracing->get_bindless_uniform_set();
-		if (bindless_set.is_valid()) {
-			RD::get_singleton()->raytracing_list_bind_uniform_set(raytracing_list, bindless_set, 1);
-		}
-		RID bindless_array_set = raytracing->get_bindless_array_uniform_set();
-		if (bindless_array_set.is_valid()) {
-			RD::get_singleton()->raytracing_list_bind_uniform_set(raytracing_list, bindless_array_set, 2);
-		}
+			// Bindless set 1 can be unset when no bindless textures are live
+			RID bindless_set = raytracing->get_bindless_uniform_set();
+			if (bindless_set.is_valid()) {
+				RD::get_singleton()->raytracing_list_bind_uniform_set(list, bindless_set, 1);
+			}
+			RID bindless_array_set = raytracing->get_bindless_array_uniform_set();
+			if (bindless_array_set.is_valid()) {
+				RD::get_singleton()->raytracing_list_bind_uniform_set(list, bindless_array_set, 2);
+			}
 
-		// Make sure BDA referenced buffers are registered as dependencies -- these cannot be inferred by the draw graph.
-		raytracing->register_raytracing_buffer_dependencies(raytracing_list);
+			// Make sure BDA referenced buffers are registered as dependencies -- these cannot be inferred by the draw graph.
+			raytracing->register_raytracing_buffer_dependencies(list);
+			return list;
+		};
+		const RID hit_sbt = raytracing->get_shader()->get_hit_sbt(rt_flags);
 
 		// Raytracing dispatches at internal (pre-upscale) size
 		Size2i rt_size = rb->get_internal_size();
-		RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, 0, raytracing->get_shader()->get_hit_sbt(rt_flags), rt_size.width, rt_size.height, 1);
+		RD::RaytracingListID raytracing_list = begin_raytracing_list();
+		RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, rt_size.width, rt_size.height, 1);
 		// The rasterized instances' probes: one ray per x, one probe per y; the depth of 2 tells the raygen.
 		if (probe_dispatch_count > 0) {
-			RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, 0, raytracing->get_shader()->get_hit_sbt(rt_flags), RendererRD::PTProbes::RAYS, probe_dispatch_count, 2);
+			RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 2);
 		}
 		RD::get_singleton()->raytracing_list_end();
+		// The front layer pass, from where the camera rays stopped (scene_raytracing_raygen.glsl, RT_FRONT_LAYER_PASS): the
+		// camera's dispatch writes the front layer itself where it does not run (RT_PARAM_FRONT_LAYER_COUNT, the same count).
+		if (SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) {
+			RD::get_singleton()->draw_command_begin_label("Front Layer");
+			raytracing_list = begin_raytracing_list();
+			RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_FRONT_LAYER, hit_sbt, rt_size.width, rt_size.height, 1);
+			RD::get_singleton()->raytracing_list_end();
+			RD::get_singleton()->draw_command_end_label();
+		}
 		if (probe_dispatch_count > 0) {
 			pt_probes->reduce(probe_dispatch_count);
 		}

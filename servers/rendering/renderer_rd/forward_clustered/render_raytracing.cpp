@@ -318,6 +318,11 @@ void RenderRaytracing::rt_ensure_textures(RenderSceneBuffersRD *p_render_buffers
 	if (!p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_FRONT_LAYER)) {
 		p_render_buffers->create_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_FRONT_LAYER, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 	}
+	// The camera ray's hit distance, from the camera's dispatch to the front layer pass's (binding 51): 32-bit, the front
+	// layer ray's exact extent.
+	if (!p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_FRONT_LAYER_OPAQUE_T)) {
+		p_render_buffers->create_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_FRONT_LAYER_OPAQUE_T, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1);
+	}
 }
 
 bool RenderRaytracing::rt_timing_has_texture(RenderSceneBuffersRD *p_render_buffers) const {
@@ -7738,6 +7743,8 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		u.append_id(rt_get_front_layer_texture(rb));
 		uniforms.push_back(u);
 	}
+	// Binding 51: the camera ray's hit distance, for the front layer pass (R32F, rt_ensure_textures()).
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 51, rb->get_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_FRONT_LAYER_OPAQUE_T)));
 
 	// Binding 28: Velocity output (RG16F). Past the 16-27 sampler range.
 	{

@@ -29,13 +29,18 @@
 // clock (VK_KHR_shader_clock shaderDeviceClock) only, DXIL having no shader clock: the device clock ticks each pixel's
 // raygen took, overlaid after tone mapping (RenderForwardClusteredPT::_render_scene(), copy_to_fb.glsl MODE_TIMING_HEATMAP).
 #extension GL_EXT_shader_realtime_clock : require
-layout(set = 0, binding = 46, r32f) uniform writeonly image2D timing_image;
+layout(set = 0, binding = 46, r32f) uniform image2D timing_image;
 
 void store_path_timing(ivec2 p_pixel, uvec2 p_start_clock) {
 	const uvec2 end_clock = clockRealtime2x32EXT();
 	// Subtracted before the conversion to float, with the low word's borrow.
 	const uvec2 elapsed = uvec2(end_clock.x - p_start_clock.x, end_clock.y - p_start_clock.y - uint(end_clock.x < p_start_clock.x));
-	imageStore(timing_image, p_pixel, vec4(float(elapsed.y) * 4294967296.0 + float(elapsed.x)));
+	float ticks = float(elapsed.y) * 4294967296.0 + float(elapsed.x);
+#ifdef RT_FRONT_LAYER_PASS
+	// Added to the camera dispatch's: the heatmap shows the whole pixel.
+	ticks += imageLoad(timing_image, p_pixel).x;
+#endif
+	imageStore(timing_image, p_pixel, vec4(ticks));
 }
 #endif
 
@@ -52,6 +57,9 @@ void store_path_timing(ivec2 p_pixel, uvec2 p_start_clock) {
 layout(set = 0, binding = 0, rgba16f) uniform image2D image;
 // The reflection of the first transparent surface in front of the opaque ones, and that surface's view depth (0: none).
 layout(set = 0, binding = 29, rgba16f) uniform image2D front_layer_image;
+// Where the front layer pass (RT_FRONT_LAYER_PASS) traces up to: sample 0's camera ray hit distance (10000 where it missed),
+// written by the camera's dispatch where that pass runs (RT_PARAM_FRONT_LAYER_COUNT, outside the peeling variant).
+layout(set = 0, binding = 51, r32f) uniform image2D front_layer_opaque_t_image;
 // NRD's images, declared in every variant as the other denoisers' (raytracing_common_inc.glsl): written in the NRD ones.
 // The light of the primary surfaces NRD denoises (RenderRaytracing::nrd_ensure_buffers()): per lobe, its radiance divided
 // by the lobe's albedo guide, and the hit distance of the bounce that took it (0 where the bounce took the other lobe).
@@ -340,6 +348,192 @@ void main() {
 	const vec4 unused = textureLod(sampler2D(bindless_textures[nonuniformEXT(gl_LaunchIDEXT.x)], SAMPLER_LINEAR_CLAMP), vec2(0.0), 0.0);
 }
 #else
+mat4 camera_inv_view() {
+	return transpose(mat4(scene_data_block.data.inv_view_matrix[0],
+			scene_data_block.data.inv_view_matrix[1],
+			scene_data_block.data.inv_view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+}
+
+bool camera_orthogonal() {
+	return scene_data_block.data.projection_matrix[3][3] != 0.0;
+}
+
+// The pixel's camera ray, as both ray generation shaders (the camera's and the front layer pass's) trace it.
+void camera_ray(uvec2 p_pixel, out vec4 r_origin, out vec4 r_direction) {
+	const vec2 pixel_center = vec2(p_pixel) + vec2(0.5);
+	const vec2 in_uv = pixel_center / vec2(gl_LaunchSizeEXT.xy);
+	vec2 d = in_uv * 2.0 - 1.0;
+
+	const mat4 inv_view = camera_inv_view();
+	vec4 target = scene_data_block.data.inv_projection_matrix * vec4(d.x, d.y, 1.0, 1.0);
+	if (camera_orthogonal()) {
+		// An orthogonal projection: parallel rays from the pixel's point on the near plane (NDC z = 1, reverse Z), where
+		// raster clips, as NVIDIA (49a825dc52 scene_raytracing_raygen.glsl:166-171, which starts them at the camera plane).
+		r_origin = inv_view * vec4(target.xyz / target.w, 1.0);
+		r_direction = vec4(normalize((inv_view * vec4(0.0, 0.0, -1.0, 0.0)).xyz), 0.0);
+	} else {
+		r_origin = inv_view * vec4(0.0, 0.0, 0.0, 1.0);
+		r_direction = inv_view * vec4(normalize(target.xyz), 0);
+	}
+}
+
+#ifdef RT_FRONT_LAYER_PASS
+// The front layer pass: the first transparent surface before the camera ray's opaque hit, and one path along its
+// reflection, for the raster transparent pass (RenderForwardClustered::front_layer_reflection). A ray generation shader and
+// a dispatch of its own, after the camera's (RenderForwardClusteredPT::_render_scene()), as RTXGI traces its probes: in the
+// camera's shader, its path loop was a second copy of the whole shading (trace_path_ray()), which Intel's driver took
+// seconds more to compile (Arc Pro B50). The camera's dispatch leaves it the opaque hit's distance
+// (front_layer_opaque_t_image) and Ray Reconstruction's guides. Not a primary ray: no depth or motion; it adjusts those
+// guides where the surface's reflection matters (below). Not in the peeling variant, whose camera rays peel the transparent
+// surfaces into the image (SceneShaderRaytracing::has_front_layer_pass()).
+#ifdef RT_TRANSPARENCY_PEELING
+#error "The front layer pass is not built for the peeling variant."
+#endif
+void main() {
+#ifdef RT_TIMING_ENABLED
+	const uvec2 start_clock = clockRealtime2x32EXT();
+#endif
+	const uvec2 pixel = gl_LaunchIDEXT.xy;
+#ifdef RT_DEBUG_ENABLED
+	// The camera's dispatch drew this view alone (debug_transparency_layers()).
+	if (int(get_rt_param(RT_PARAM_VIS_MODE)) == RT_VIS_TRANSPARENCY_LAYERS) {
+		return;
+	}
+#endif
+	vec4 origin;
+	vec4 direction;
+	camera_ray(pixel, origin, direction);
+	const uint samples_per_pixel = RT_GET_SAMPLE_COUNT();
+	const uint frame_index = uint(get_rt_param(RT_PARAM_FRAME_INDEX));
+	const uint max_bounces = RT_GET_MAX_BOUNCES();
+	const float opaque_t = imageLoad(front_layer_opaque_t_image, ivec2(pixel)).x;
+
+	vec4 front_layer = vec4(0.0);
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(origin.xyz, direction.xyz, max(opaque_t, 0.001))) {
+		uint front_rng_state = init_rng(pixel, frame_index, samples_per_pixel);
+		payload.packed_bounces_flags = set_front_layer_ray(0u);
+		payload.hit_t = opaque_t; // Read by the hit shaders as DEPTH_TEXTURE (rt_depth_buffer_value()).
+#ifdef USE_SER
+		// Whether the ray hit, and where, from the hit object, as trace_path_ray() and peel_trace_layer() read them, not from
+		// the two payload fields written above: NVIDIA's Vulkan driver handed them back to the raygen as written before the
+		// call, for every pixel, depending on unrelated code after it (PT-VK-FRONT-LAYER-PAYLOAD-WA.md, the defect of
+		// PT-VK-SER-PAYLOAD-WA.md). A miss runs no shader.
+		hitObjectEXT front_hit_object;
+		hitObjectTraceRayEXT(front_hit_object, tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
+		const bool front_hit = hitObjectIsHitEXT(front_hit_object);
+		if (front_hit) {
+			hitObjectExecuteShaderEXT(front_hit_object, 0);
+		}
+		HitRecord fr = hit_unpack(payload);
+		fr.hit_t = front_hit ? hitObjectGetRayTMaxEXT(front_hit_object) : 0.0;
+#else
+		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
+		const bool front_hit = !is_path_terminated(payload.packed_bounces_flags);
+		const HitRecord fr = hit_unpack(payload);
+#endif
+
+		if (front_hit && (fr.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
+			const mat4 inv_view = camera_inv_view();
+			float view_depth = fr.hit_t * dot(direction.xyz, -normalize(inv_view[2].xyz));
+			if (camera_orthogonal()) {
+				// From the camera plane: an orthogonal camera's rays start on its near plane (a perspective camera's at the eye).
+				view_depth += dot(origin.xyz - inv_view[3].xyz, -normalize(inv_view[2].xyz));
+			}
+			const vec3 front_dir = front_layer_reflection_dir(fr, direction.xyz, front_rng_state);
+#ifdef DLSS_RR_ENABLED
+			// Ray Reconstruction's albedo and roughness guides blend toward this surface where its reflection dominates
+			// (DLSS-RR Integration Guide, 3.4.1): its specular albedo (with the geometry normal, so the waves of a normal map
+			// do not make the guides noisy) and roughness, and its diffuse albedo.
+			const float front_NdotV = max(dot(fr.geometry_normal, -direction.xyz), 0.0001);
+			const vec3 front_specular_albedo = DLSSRR_computeSpecularAlbedo(fr.albedo, fr.metalness, specular_to_f0(fr.specular), fr.roughness, front_NdotV);
+			const float front_reflectance = clamp(dot(front_specular_albedo, vec3(1.0 / 3.0)), 0.0, 1.0);
+			const float front_roughness = fr.roughness;
+			const vec3 front_diffuse_albedo = DLSSRR_computeDiffuseAlbedo(fr.albedo, fr.metalness);
+			const vec3 front_normal = fr.geometry_normal;
+#endif
+
+			PathState rs;
+			rs.radiance = vec3(0.0);
+			rs.throughput = vec3(1.0);
+			// As deep as a camera path; not sample zero: no primary writes. Along the transparent surface's specular lobe:
+			// a miss takes the reflected light, as the raster transparent pass reflects.
+			rs.packed_bounces_flags = set_specular_lobe(pack_bounces(0u, 0u), true);
+			if (fr.roughness > SINGULAR_ROUGHNESS_MAX) {
+				rs.packed_bounces_flags |= NON_SINGULAR_PATH_FLAG;
+			}
+			rs.rng_state = front_rng_state;
+#ifdef NRD_ENABLED
+			nrd_path_init(rs, false);
+#endif
+#ifdef RT_RAY_CONES
+			// The camera's cone, reflected in the front layer surface's specular lobe.
+			path_cone_init_camera(rs, direction.xyz);
+			path_cone_bounce(rs, fr.hit_t, true, fr.roughness, fr.cone_curvature_spread);
+#endif
+			vec3 ray_origin = rt_spawn_point(rt_hit_point(origin.xyz, direction.xyz, fr.hit_t), fr, front_dir);
+			vec3 ray_dir = front_dir;
+			// The reflected point's direct light and one indirect bounce, as Lumen's front layer reflections: a full path
+			// for every pixel of a window close to the camera doubled the cost of the trace.
+			uint front_layer_bounces = min(max_bounces, 1u);
+			float front_reflection_t = -1.0; // As dlss_rr_specular_hit_dist: -1 when the reflection reaches the sky.
+			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
+				if (bounce == front_layer_bounces) {
+					rs.packed_bounces_flags = set_unextended(rs.packed_bounces_flags);
+				}
+				// Reflections off a window diverge as much as camera bounces: regrouped by what they hit (with SER).
+				float hit_t;
+				if (!trace_path_ray(rs, ray_origin, ray_dir, hit_t, false)) {
+					break;
+				}
+				if (bounce == 0u) {
+					front_reflection_t = hit_t;
+				}
+			}
+			front_layer = vec4(rs.radiance, view_depth);
+
+#ifdef DLSS_RR_ENABLED
+			// Ray Reconstruction's guides describe the opaque surface behind, and it took the reflection of a transparent
+			// surface in front (water, a window) for noise on that surface and smeared it. As the DLSS-RR Integration Guide
+			// recommends (3.4.1, 3.4.8): the albedo and roughness guides blend toward the transparent surface's by its
+			// reflectance, and where its reflection dominates, depth, normal and specular hit distance are all the
+			// transparent surface's, consistent with each other as the guide requires without specular motion vectors.
+			// The reflectance comes from the geometry normal, so the switch follows the view angle, not a normal map's waves.
+			// The camera's dispatch wrote them for the opaque surface, the depth guide included (rt_guide_depth_image).
+			{
+				const ivec2 guide_pixel = ivec2(pixel);
+				const vec3 diffuse_albedo = imageLoad(dlss_rr_diffuse_albedo, guide_pixel).rgb;
+				const vec3 specular_albedo = imageLoad(dlss_rr_specular_albedo, guide_pixel).rgb;
+				const vec4 normal_roughness = imageLoad(dlss_rr_normal_roughness, guide_pixel);
+				// The floor of DLSSRR_encodeDiffuseAlbedo() (brdf_inc.glsl, not included in the raygen).
+				imageStore(dlss_rr_diffuse_albedo, guide_pixel, vec4(max(mix(diffuse_albedo, front_diffuse_albedo, front_reflectance), vec3(0.001)), 1.0));
+				imageStore(dlss_rr_specular_albedo, guide_pixel, vec4(clamp(mix(specular_albedo, vec3(front_reflectance), front_reflectance), vec3(0.04), vec3(1.0)), 1.0));
+				const float roughness = mix(normal_roughness.w, front_roughness, front_reflectance);
+				if (front_reflectance >= 0.5) {
+					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(front_normal, roughness));
+					imageStore(dlss_rr_specular_hit_dist, guide_pixel, vec4(front_reflection_t));
+#ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
+					// The motion of the reflection, as the hit distance tells it: the virtual point behind the surface along
+					// the view ray, the surface and what it reflects taken as still (the path traced through it leaves no ray
+					// query to find their motion).
+					const float front_virtual_t = front_reflection_t < 0.0 ? 10000.0 : fr.hit_t + front_reflection_t;
+					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(rt_camera_relative(origin.xyz, direction.xyz, front_virtual_t), vec3(0.0)), 0.0, 0.0));
+#endif
+					// NDC, as rt_primary_depth.
+					imageStore(rt_guide_depth_image, guide_pixel, vec4(rt_ndc_depth(rt_camera_relative(origin.xyz, direction.xyz, fr.hit_t))));
+				} else {
+					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(normal_roughness.xyz, roughness));
+				}
+			}
+#endif
+		}
+	}
+	imageStore(front_layer_image, ivec2(pixel), front_layer);
+#ifdef RT_TIMING_ENABLED
+	store_path_timing(ivec2(pixel), start_clock);
+#endif
+}
+#else
 // A probe dispatch (depth 2: probe_path_begin()) and the bounce its path starts at.
 #define RT_PROBE_DISPATCH (gl_LaunchSizeEXT.z == 2u)
 #define RT_PATH_FIRST_BOUNCE (RT_PROBE_DISPATCH ? 1u : 0u)
@@ -351,28 +545,9 @@ void main() {
 #endif
 
 	uvec2 pixel = gl_LaunchIDEXT.xy;
-	const vec2 pixel_center = vec2(pixel) + vec2(0.5);
-	const vec2 in_uv = pixel_center / vec2(gl_LaunchSizeEXT.xy);
-	vec2 d = in_uv * 2.0 - 1.0;
-
-	mat4 inv_view = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
-			scene_data_block.data.inv_view_matrix[1],
-			scene_data_block.data.inv_view_matrix[2],
-			vec4(0.0, 0.0, 0.0, 1.0)));
-
-	vec4 target = scene_data_block.data.inv_projection_matrix * vec4(d.x, d.y, 1.0, 1.0);
 	vec4 origin;
 	vec4 direction;
-	const bool orthogonal = scene_data_block.data.projection_matrix[3][3] != 0.0;
-	if (orthogonal) {
-		// An orthogonal projection: parallel rays from the pixel's point on the near plane (NDC z = 1, reverse Z), where
-		// raster clips, as NVIDIA (49a825dc52 scene_raytracing_raygen.glsl:166-171, which starts them at the camera plane).
-		origin = inv_view * vec4(target.xyz / target.w, 1.0);
-		direction = vec4(normalize((inv_view * vec4(0.0, 0.0, -1.0, 0.0)).xyz), 0.0);
-	} else {
-		origin = inv_view * vec4(0.0, 0.0, 0.0, 1.0);
-		direction = inv_view * vec4(normalize(target.xyz), 0);
-	}
+	camera_ray(pixel, origin, direction);
 #ifdef RT_DEBUG_ENABLED
 	if (!probe_dispatch && int(get_rt_param(RT_PARAM_VIS_MODE)) == RT_VIS_TRANSPARENCY_LAYERS) {
 		debug_transparency_layers(pixel, origin.xyz, direction.xyz);
@@ -588,146 +763,28 @@ void main() {
 	imageStore(image, ivec2(pixel), vec4(final_radiance, image_alpha));
 #endif
 
-	// Front layer: the first transparent surface before the opaque hit, and one path along its reflection, for the raster
-	// transparent pass (RenderForwardClustered::front_layer_reflection). Not a primary ray: no depth or motion; it adjusts
-	// Ray Reconstruction's guides where the surface's reflection matters (below).
-	vec4 front_layer = vec4(0.0);
 #ifdef DLSS_RR_ENABLED
 	// Ray Reconstruction's depth guide: the opaque surface's (rt_primary_depth, sample 0's camera ray), unless a transparent
-	// surface in front dominates (below).
+	// surface in front dominates (below, or the front layer pass).
 	float rr_depth = rt_primary_depth;
 #endif
 #ifdef RT_TRANSPARENCY_PEELING
-	// The peeled layers are in the image: no front layer for the raster transparent pass, which leaves them out.
-	if (peel_budget > 0u) {
+	// The peeled layers are in the image: no front layer for the raster transparent pass, which leaves them out. The debug
+	// views peel nothing (peel_budget 0) and have none either: the front layer pass is not in this variant.
 #ifdef DLSS_RR_ENABLED
-		if (peel_first_alpha >= PEEL_DOMINANT_ALPHA) {
-			rr_depth = peel_write_dominant_guides(peel_first, peel_first_alpha, origin.xyz, direction.xyz);
-		}
-#endif
-	} else
-#endif
-	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(origin.xyz, direction.xyz, max(opaque_t, 0.001))) {
-		uint front_rng_state = init_rng(pixel, frame_index, samples_per_pixel);
-		payload.packed_bounces_flags = set_front_layer_ray(0u);
-		payload.hit_t = opaque_t; // Read by the hit shaders as DEPTH_TEXTURE (rt_depth_buffer_value()).
-#ifdef USE_SER
-		// Whether the ray hit, and where, from the hit object, as trace_path_ray() and peel_trace_layer() read them, not from
-		// the two payload fields written above: NVIDIA's Vulkan driver handed them back to the raygen as written before the
-		// call, for every pixel, depending on unrelated code after it (PT-VK-FRONT-LAYER-PAYLOAD-WA.md, the defect of
-		// PT-VK-SER-PAYLOAD-WA.md). A miss runs no shader.
-		hitObjectEXT front_hit_object;
-		hitObjectTraceRayEXT(front_hit_object, tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
-		const bool front_hit = hitObjectIsHitEXT(front_hit_object);
-		if (front_hit) {
-			hitObjectExecuteShaderEXT(front_hit_object, 0);
-		}
-		HitRecord fr = hit_unpack(payload);
-		fr.hit_t = front_hit ? hitObjectGetRayTMaxEXT(front_hit_object) : 0.0;
-#else
-		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
-		const bool front_hit = !is_path_terminated(payload.packed_bounces_flags);
-		const HitRecord fr = hit_unpack(payload);
-#endif
-
-		if (front_hit && (fr.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
-			float view_depth = fr.hit_t * dot(direction.xyz, -normalize(inv_view[2].xyz));
-			if (orthogonal) {
-				// From the camera plane: an orthogonal camera's rays start on its near plane (a perspective camera's at the eye).
-				view_depth += dot(origin.xyz - inv_view[3].xyz, -normalize(inv_view[2].xyz));
-			}
-			const vec3 front_dir = front_layer_reflection_dir(fr, direction.xyz, front_rng_state);
-#ifdef DLSS_RR_ENABLED
-			// Ray Reconstruction's albedo and roughness guides blend toward this surface where its reflection dominates
-			// (DLSS-RR Integration Guide, 3.4.1): its specular albedo (with the geometry normal, so the waves of a normal map
-			// do not make the guides noisy) and roughness, and its diffuse albedo.
-			const float front_NdotV = max(dot(fr.geometry_normal, -direction.xyz), 0.0001);
-			const vec3 front_specular_albedo = DLSSRR_computeSpecularAlbedo(fr.albedo, fr.metalness, specular_to_f0(fr.specular), fr.roughness, front_NdotV);
-			const float front_reflectance = clamp(dot(front_specular_albedo, vec3(1.0 / 3.0)), 0.0, 1.0);
-			const float front_roughness = fr.roughness;
-			const vec3 front_diffuse_albedo = DLSSRR_computeDiffuseAlbedo(fr.albedo, fr.metalness);
-			const vec3 front_normal = fr.geometry_normal;
-#endif
-
-			PathState rs;
-			rs.radiance = vec3(0.0);
-			rs.throughput = vec3(1.0);
-			// As deep as a camera path; not sample zero: no primary writes. Along the transparent surface's specular lobe:
-			// a miss takes the reflected light, as the raster transparent pass reflects.
-			rs.packed_bounces_flags = set_specular_lobe(pack_bounces(0u, 0u), true);
-			if (fr.roughness > SINGULAR_ROUGHNESS_MAX) {
-				rs.packed_bounces_flags |= NON_SINGULAR_PATH_FLAG;
-			}
-			rs.rng_state = front_rng_state;
-#ifdef NRD_ENABLED
-			nrd_path_init(rs, false);
-#endif
-#ifdef RT_RAY_CONES
-			// The camera's cone, reflected in the front layer surface's specular lobe.
-			path_cone_init_camera(rs, direction.xyz);
-#ifdef RT_TRANSPARENCY_PEELING
-			// The hit of a front layer ray returned its alpha where the curvature spread goes (payload_write_peel_alpha()).
-			path_cone_bounce(rs, fr.hit_t, true, fr.roughness, 0.0);
-#else
-			path_cone_bounce(rs, fr.hit_t, true, fr.roughness, fr.cone_curvature_spread);
-#endif
-#endif
-			vec3 ray_origin = rt_spawn_point(rt_hit_point(origin.xyz, direction.xyz, fr.hit_t), fr, front_dir);
-			vec3 ray_dir = front_dir;
-			// The reflected point's direct light and one indirect bounce, as Lumen's front layer reflections: a full path
-			// for every pixel of a window close to the camera doubled the cost of the trace.
-			uint front_layer_bounces = min(max_bounces, 1u);
-			float front_reflection_t = -1.0; // As dlss_rr_specular_hit_dist: -1 when the reflection reaches the sky.
-			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
-				if (bounce == front_layer_bounces) {
-					rs.packed_bounces_flags = set_unextended(rs.packed_bounces_flags);
-				}
-				// Reflections off a window diverge as much as camera bounces: regrouped by what they hit (with SER), as above.
-				float hit_t;
-				if (!trace_path_ray(rs, ray_origin, ray_dir, hit_t, false)) {
-					break;
-				}
-				if (bounce == 0u) {
-					front_reflection_t = hit_t;
-				}
-			}
-			front_layer = vec4(rs.radiance, view_depth);
-
-#ifdef DLSS_RR_ENABLED
-			// Ray Reconstruction's guides describe the opaque surface behind, and it took the reflection of a transparent
-			// surface in front (water, a window) for noise on that surface and smeared it. As the DLSS-RR Integration Guide
-			// recommends (3.4.1, 3.4.8): the albedo and roughness guides blend toward the transparent surface's by its
-			// reflectance, and where its reflection dominates, depth, normal and specular hit distance are all the
-			// transparent surface's, consistent with each other as the guide requires without specular motion vectors.
-			// The reflectance comes from the geometry normal, so the switch follows the view angle, not a normal map's waves.
-			{
-				const ivec2 guide_pixel = ivec2(pixel);
-				const vec3 diffuse_albedo = imageLoad(dlss_rr_diffuse_albedo, guide_pixel).rgb;
-				const vec3 specular_albedo = imageLoad(dlss_rr_specular_albedo, guide_pixel).rgb;
-				const vec4 normal_roughness = imageLoad(dlss_rr_normal_roughness, guide_pixel);
-				// The floor of DLSSRR_encodeDiffuseAlbedo() (brdf_inc.glsl, not included in the raygen).
-				imageStore(dlss_rr_diffuse_albedo, guide_pixel, vec4(max(mix(diffuse_albedo, front_diffuse_albedo, front_reflectance), vec3(0.001)), 1.0));
-				imageStore(dlss_rr_specular_albedo, guide_pixel, vec4(clamp(mix(specular_albedo, vec3(front_reflectance), front_reflectance), vec3(0.04), vec3(1.0)), 1.0));
-				const float roughness = mix(normal_roughness.w, front_roughness, front_reflectance);
-				if (front_reflectance >= 0.5) {
-					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(front_normal, roughness));
-					imageStore(dlss_rr_specular_hit_dist, guide_pixel, vec4(front_reflection_t));
-#ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
-					// The motion of the reflection, as the hit distance tells it: the virtual point behind the surface along
-					// the view ray, the surface and what it reflects taken as still (the path traced through it leaves no ray
-					// query to find their motion).
-					const float front_virtual_t = front_reflection_t < 0.0 ? 10000.0 : fr.hit_t + front_reflection_t;
-					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(rt_camera_relative(origin.xyz, direction.xyz, front_virtual_t), vec3(0.0)), 0.0, 0.0));
-#endif
-					rr_depth = rt_ndc_depth(rt_camera_relative(origin.xyz, direction.xyz, fr.hit_t)); // NDC, as rt_primary_depth.
-				} else {
-					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(normal_roughness.xyz, roughness));
-				}
-			}
-#endif
-		}
+	if (peel_budget > 0u && peel_first_alpha >= PEEL_DOMINANT_ALPHA) {
+		rr_depth = peel_write_dominant_guides(peel_first, peel_first_alpha, origin.xyz, direction.xyz);
 	}
-	imageStore(front_layer_image, ivec2(pixel), front_layer);
+#endif
+	imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
+#else
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
+		// The front layer pass (RT_FRONT_LAYER_PASS, a dispatch of its own after this one) writes the front layer.
+		imageStore(front_layer_opaque_t_image, ivec2(pixel), vec4(opaque_t));
+	} else {
+		imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
+	}
+#endif
 #ifdef DLSS_RR_ENABLED
 	imageStore(rt_guide_depth_image, ivec2(pixel), vec4(rr_depth));
 #endif
@@ -736,6 +793,7 @@ void main() {
 	store_path_timing(ivec2(pixel), start_clock);
 #endif
 }
+#endif // RT_FRONT_LAYER_PASS
 #endif // RT_LAYOUT_STUB
 
 #[miss]
