@@ -650,6 +650,11 @@ bool RenderingShaderContainerD3D12::_convert_spirv_to_nir(Span<ReflectShaderStag
 	dxil_runtime_conf.declared_read_only_images_as_srvs = false;
 	dxil_runtime_conf.inferred_read_only_images_as_srvs = false;
 
+	// Loads from a readonly buffer_reference block go through a raw SRV, as reads of a readonly storage buffer binding do
+	// (buffer_get_device_address() places it after the buffer's raw UAV). The render graph declares these reads as
+	// shader resource access, which matches the SRV.
+	dxil_runtime_conf.read_only_buffer_device_addresses_as_srvs = true;
+
 	// Translate SPIR-V to NIR.
 	LocalVector<KeyValue<RenderingDeviceCommons::ShaderStage, nir_shader *>> translated;
 	for (uint64_t i = 0; i < p_spirv.size(); i++) {

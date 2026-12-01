@@ -181,18 +181,18 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 		uint32_t last_failed_count = 0;
 		uint64_t last_failed_largest_free = 0;
 
-		// Single descriptors (the GPU pointers of buffers, one per buffer: thousands in a big path traced scene) come from
-		// slabs of contiguous descriptors. Scattered one by one through the heap, they left no free range of the few dozen
-		// descriptors a uniform set needs with a third of the heap free: every failed allocation searched all of it.
-		static constexpr uint32_t SINGLE_SLAB_SIZE = 256;
-		static constexpr uint64_t SINGLE_SLAB_HANDLE_BIT = 1ULL << 63; // In Allocation::virtual_alloc_handle: slab index below.
-		struct SingleSlab {
+		// Descriptor pairs (the GPU pointers of buffers, a raw UAV and a raw SRV per buffer: thousands in a big path traced
+		// scene) come from slabs of contiguous descriptors. Scattered through the heap, they left no free range of the few
+		// dozen descriptors a uniform set needs with a third of the heap free: every failed allocation searched all of it.
+		static constexpr uint32_t PAIR_SLAB_SIZE = 256; // Pairs per slab.
+		static constexpr uint64_t PAIR_SLAB_HANDLE_BIT = 1ULL << 63; // In Allocation::virtual_alloc_handle: slab index below.
+		struct PairSlab {
 			uint64_t virtual_alloc_handle = 0;
 			uint32_t offset = 0;
 			LocalVector<uint16_t> free_slots;
 		};
-		LocalVector<SingleSlab> single_slabs;
-		uint32_t single_slab_with_room = 0; // Where the next single descriptor is looked for first.
+		LocalVector<PairSlab> pair_slabs;
+		uint32_t pair_slab_with_room = 0; // Where the next pair is looked for first.
 
 		// The uniform sets of a linear pool (one frame's: RenderingDevice resets its pool once the frame is done) take
 		// their descriptors one after the other from chunks kept for that pool, as Vulkan's linear descriptor pools do.
@@ -214,7 +214,7 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 		Error initialize(ID3D12Device *p_device, D3D12_DESCRIPTOR_HEAP_TYPE p_type, uint32_t p_num_descriptors, bool p_shader_visible);
 
 		Error allocate(uint32_t p_descriptor_count, Allocation &r_allocation);
-		Error allocate_single(Allocation &r_allocation);
+		Error allocate_pair(Allocation &r_allocation); // Two contiguous descriptors.
 		Error allocate_linear(uint32_t p_pool_index, uint32_t p_descriptor_count, Allocation &r_allocation);
 		void reset_linear(uint32_t p_pool_index);
 		Error _allocate(uint32_t p_descriptor_count, Allocation &r_allocation);
@@ -337,8 +337,9 @@ private:
 
 	struct BufferInfo : public ResourceInfo {
 		D3D12_GPU_VIRTUAL_ADDRESS gpu_virtual_address = {};
-		// A raw UAV of the whole buffer in the shader-visible heap, made the first time its device address is asked for:
-		// a shader reads a GPU pointer (heap index << 32 | offset) through the heap (dxil_spirv_nir_lower_buffer_device_address).
+		// A raw UAV of the whole buffer in the shader-visible heap, then a raw SRV of it, made the first time its device
+		// address is asked for: a shader reaches a GPU pointer (UAV heap index << 32 | offset) through the heap
+		// (dxil_spirv_nir_lower_buffer_device_address), its read-only loads through the SRV at the next index.
 		DescriptorHeap::Allocation device_address_descriptor;
 		bool has_device_address_descriptor = false;
 		DataFormat texel_format = DATA_FORMAT_MAX;

@@ -475,15 +475,15 @@ Error RenderingDeviceDriverD3D12::DescriptorHeap::_allocate(uint32_t p_descripto
 	return OK;
 }
 
-Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate_single(Allocation &r_allocation) {
+Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate_pair(Allocation &r_allocation) {
 	ERR_FAIL_NULL_V(mutex, ERR_UNAVAILABLE); // Shader-visible heaps only.
 	MutexLock lock(*mutex);
 
-	uint32_t slab_index = single_slab_with_room;
-	if (slab_index >= single_slabs.size() || single_slabs[slab_index].free_slots.is_empty()) {
+	uint32_t slab_index = pair_slab_with_room;
+	if (slab_index >= pair_slabs.size() || pair_slabs[slab_index].free_slots.is_empty()) {
 		slab_index = UINT32_MAX;
-		for (uint32_t i = 0; i < single_slabs.size(); i++) {
-			if (!single_slabs[i].free_slots.is_empty()) {
+		for (uint32_t i = 0; i < pair_slabs.size(); i++) {
+			if (!pair_slabs[i].free_slots.is_empty()) {
 				slab_index = i;
 				break;
 			}
@@ -492,36 +492,36 @@ Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate_single(Allocation &r_
 	if (slab_index == UINT32_MAX) {
 		// A new slab, in place of an empty one if any (freed slabs keep their slot, so the indices in handles stay valid).
 		Allocation slab_allocation;
-		Error err = _allocate(SINGLE_SLAB_SIZE, slab_allocation);
+		Error err = _allocate(PAIR_SLAB_SIZE * 2, slab_allocation);
 		if (err != OK) {
-			return _allocate(1, r_allocation); // No room for a slab: one by one, as before.
+			return _allocate(2, r_allocation); // No room for a slab: one pair at a time.
 		}
-		for (uint32_t i = 0; i < single_slabs.size(); i++) {
-			if (single_slabs[i].virtual_alloc_handle == 0) {
+		for (uint32_t i = 0; i < pair_slabs.size(); i++) {
+			if (pair_slabs[i].virtual_alloc_handle == 0) {
 				slab_index = i;
 				break;
 			}
 		}
 		if (slab_index == UINT32_MAX) {
-			slab_index = single_slabs.size();
-			single_slabs.push_back(SingleSlab());
+			slab_index = pair_slabs.size();
+			pair_slabs.push_back(PairSlab());
 		}
-		SingleSlab &slab = single_slabs[slab_index];
+		PairSlab &slab = pair_slabs[slab_index];
 		slab.virtual_alloc_handle = slab_allocation.virtual_alloc_handle;
 		slab.offset = uint32_t((slab_allocation.cpu_handle.ptr - cpu_handle.ptr) / increment_size);
-		slab.free_slots.resize(SINGLE_SLAB_SIZE);
-		for (uint32_t i = 0; i < SINGLE_SLAB_SIZE; i++) {
-			slab.free_slots[i] = uint16_t(SINGLE_SLAB_SIZE - 1 - i);
+		slab.free_slots.resize(PAIR_SLAB_SIZE);
+		for (uint32_t i = 0; i < PAIR_SLAB_SIZE; i++) {
+			slab.free_slots[i] = uint16_t(PAIR_SLAB_SIZE - 1 - i);
 		}
 	}
 
-	SingleSlab &slab = single_slabs[slab_index];
+	PairSlab &slab = pair_slabs[slab_index];
 	const uint32_t slot = slab.free_slots[slab.free_slots.size() - 1];
 	slab.free_slots.resize(slab.free_slots.size() - 1);
-	single_slab_with_room = slab_index;
+	pair_slab_with_room = slab_index;
 
-	const uint64_t offset = slab.offset + slot;
-	r_allocation.virtual_alloc_handle = SINGLE_SLAB_HANDLE_BIT | slab_index;
+	const uint64_t offset = slab.offset + slot * 2;
+	r_allocation.virtual_alloc_handle = PAIR_SLAB_HANDLE_BIT | slab_index;
 	r_allocation.cpu_handle = get_cpu_handle(cpu_handle, offset, increment_size);
 	r_allocation.gpu_handle = get_gpu_handle(gpu_handle, offset, increment_size);
 	return OK;
@@ -592,17 +592,17 @@ void RenderingDeviceDriverD3D12::DescriptorHeap::free(const Allocation &p_alloca
 	}
 	MutexLock lock(*mutex);
 
-	if (p_allocation.virtual_alloc_handle & SINGLE_SLAB_HANDLE_BIT) {
-		const uint32_t slab_index = uint32_t(p_allocation.virtual_alloc_handle & ~SINGLE_SLAB_HANDLE_BIT);
-		ERR_FAIL_UNSIGNED_INDEX(slab_index, single_slabs.size());
-		SingleSlab &slab = single_slabs[slab_index];
+	if (p_allocation.virtual_alloc_handle & PAIR_SLAB_HANDLE_BIT) {
+		const uint32_t slab_index = uint32_t(p_allocation.virtual_alloc_handle & ~PAIR_SLAB_HANDLE_BIT);
+		ERR_FAIL_UNSIGNED_INDEX(slab_index, pair_slabs.size());
+		PairSlab &slab = pair_slabs[slab_index];
 		const uint64_t offset = (p_allocation.cpu_handle.ptr - cpu_handle.ptr) / increment_size;
-		slab.free_slots.push_back(uint16_t(offset - slab.offset));
-		if (slab.free_slots.size() == SINGLE_SLAB_SIZE) {
+		slab.free_slots.push_back(uint16_t((offset - slab.offset) / 2));
+		if (slab.free_slots.size() == PAIR_SLAB_SIZE) {
 			// Empty: back to the heap, unless it is the only slab with room (buffers come and go every frame).
 			bool other_room = false;
-			for (uint32_t i = 0; i < single_slabs.size() && !other_room; i++) {
-				other_room = i != slab_index && !single_slabs[i].free_slots.is_empty();
+			for (uint32_t i = 0; i < pair_slabs.size() && !other_room; i++) {
+				other_room = i != slab_index && !pair_slabs[i].free_slots.is_empty();
 			}
 			if (other_room) {
 				D3D12MA::VirtualAllocation virtual_alloc = {};
@@ -1334,20 +1334,32 @@ uint64_t RenderingDeviceDriverD3D12::buffer_get_dynamic_offsets(Span<BufferID> p
 uint64_t RenderingDeviceDriverD3D12::buffer_get_device_address(BufferID p_buffer) {
 	// Shaders cannot dereference a D3D12 GPU virtual address. A GPU pointer is the index of a raw UAV of the buffer in the
 	// shader-visible heap, shifted by 32 bits, plus an offset in the low bits, as Mesa's DXIL lowering of
-	// SPV_KHR_physical_storage_buffer reads it (createHandleFromHeap, SM 6.6).
+	// SPV_KHR_physical_storage_buffer reads it (createHandleFromHeap, SM 6.6). A raw SRV of the buffer follows the UAV:
+	// loads from a readonly buffer_reference block go through it (read_only_buffer_device_addresses_as_srvs), as reads of
+	// a readonly storage buffer binding do.
 	ERR_FAIL_COND_V_MSG(!shader_capabilities.heap_indexing, 0, "D3D12: buffer device addresses need resource binding tier 3 and Shader Model 6.6.");
 	BufferInfo *buf_info = (BufferInfo *)p_buffer.id;
 	if (!buf_info->has_device_address_descriptor) {
 		ERR_FAIL_COND_V_MSG(!(buf_info->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), 0, "D3D12: the device address of a buffer in CPU or upload memory cannot be read by shaders.");
-		ERR_FAIL_COND_V(resource_descriptor_heap.allocate_single(buf_info->device_address_descriptor) != OK, 0);
+		ERR_FAIL_COND_V(resource_descriptor_heap.allocate_pair(buf_info->device_address_descriptor) != OK, 0);
 
+		const UINT num_elements = (UINT)(buf_info->resource->GetDesc().Width / 4);
 		D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
 		uav_desc.Format = DXGI_FORMAT_R32_TYPELESS;
 		uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 		uav_desc.Buffer.FirstElement = 0;
-		uav_desc.Buffer.NumElements = (UINT)(buf_info->resource->GetDesc().Width / 4);
+		uav_desc.Buffer.NumElements = num_elements;
 		uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
 		device->CreateUnorderedAccessView(buf_info->resource, nullptr, &uav_desc, buf_info->device_address_descriptor.cpu_handle);
+
+		D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+		srv_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+		srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv_desc.Buffer.FirstElement = 0;
+		srv_desc.Buffer.NumElements = num_elements;
+		srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+		device->CreateShaderResourceView(buf_info->resource, &srv_desc, get_cpu_handle(buf_info->device_address_descriptor.cpu_handle, 1, resource_descriptor_heap.increment_size));
 		buf_info->has_device_address_descriptor = true;
 		device_address_descriptor_count++;
 	}
