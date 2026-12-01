@@ -163,10 +163,10 @@ public:
 		RT_DECAL_MODE_SINGULAR_ONLY = 2, // Camera hits and mirror-like reflections only (SINGULAR_ROUGHNESS_MAX).
 	};
 
-	// RT pipeline limits (must match GLSL payload/hit attribute struct sizes).
-	// 1: primary/bounce from raygen
-	// 2: shadow ray from closest_hit (NEE)
-	constexpr static uint32_t RT_MAX_RECURSION_DEPTH = 2;
+	// Only the ray generation shaders trace (every path, shadow, motion and front layer ray, and hit object invokes): no
+	// closest hit, any-hit or miss shader traces since the raygen shades (PT-SHADE-IN-RAYGEN-FIXES). The DXR spec asks for
+	// the lowest limit the pipeline needs ("Ray recursion limit"), as RTXPT, Falcor and Cycles set it.
+	constexpr static uint32_t RT_MAX_RECURSION_DEPTH = 1;
 
 	// Pathtracing parameter indices for the float[16] params buffer.
 	// Must match RT_PARAM_* defines in raytracing_inc.glsl.
