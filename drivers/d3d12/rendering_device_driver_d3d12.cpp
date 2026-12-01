@@ -7082,10 +7082,20 @@ void RenderingDeviceDriverD3D12::_raytracing_state_object_add_configs(CD3DX12_ST
 	CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT *shader_config_subobject = r_desc.CreateSubobject<CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT>();
 	shader_config_subobject->Config(p_pipeline.max_payload_size, p_pipeline.max_attribute_size);
 
-	if (raytracing_capabilities.opacity_micromap_supported) {
-		// Without it, the pipeline's rays must not meet a geometry that references an opacity micromap array.
+	if (raytracing_capabilities.opacity_micromap_supported || p_pipeline.skip_procedural_primitives) {
+		D3D12_RAYTRACING_PIPELINE_FLAGS flags = D3D12_RAYTRACING_PIPELINE_FLAG_NONE;
+		if (raytracing_capabilities.opacity_micromap_supported) {
+			// Without it, the pipeline's rays must not meet a geometry that references an opacity micromap array.
+			flags |= D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS;
+		}
+		if (p_pipeline.skip_procedural_primitives) {
+			// "Implementations may be able to optimize pipelines" (DXR spec, D3D12_RAYTRACING_PIPELINE_FLAGS); NVIDIA's RTX
+			// best practices: "Use SKIP_PROCEDURAL_PRIMITIVES ... whenever possible". Every TraceRay of the pipeline then
+			// skips procedural primitives, which no hit group of it could intersect.
+			flags |= D3D12_RAYTRACING_PIPELINE_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+		}
 		CD3DX12_RAYTRACING_PIPELINE_CONFIG1_SUBOBJECT *pipeline_config_subobject = r_desc.CreateSubobject<CD3DX12_RAYTRACING_PIPELINE_CONFIG1_SUBOBJECT>();
-		pipeline_config_subobject->Config(p_pipeline.max_recursion_depth, D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS);
+		pipeline_config_subobject->Config(p_pipeline.max_recursion_depth, flags);
 	} else {
 		CD3DX12_RAYTRACING_PIPELINE_CONFIG_SUBOBJECT *pipeline_config_subobject = r_desc.CreateSubobject<CD3DX12_RAYTRACING_PIPELINE_CONFIG_SUBOBJECT>();
 		pipeline_config_subobject->Config(p_pipeline.max_recursion_depth);
@@ -7224,6 +7234,15 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	config.max_attribute_size = max_attribute_size_in_bytes;
 	config.max_recursion_depth = p_max_trace_recursion_depth;
 	config.allows_additions = raytracing_capabilities.state_object_additions_supported;
+	// SKIP_PROCEDURAL_PRIMITIVES (D3D12_RAYTRACING_PIPELINE_CONFIG1, ray tracing tier 1.1) when no hit group intersects
+	// procedural primitives (_raytracing_state_object_add_configs()). GODOT_D3D12_RT_SKIP_PROCEDURAL=0: never (comparisons).
+	static const bool skip_procedural_disabled = OS::get_singleton()->get_environment("GODOT_D3D12_RT_SKIP_PROCEDURAL") == "0";
+	config.skip_procedural_primitives = !skip_procedural_disabled && raytracing_capabilities.ray_query_supported; // Tier 1.1.
+	for (uint32_t i = 0; i < p_hit_groups.size() && config.skip_procedural_primitives; i++) {
+		if (p_hit_groups[i].intersection_shader_index != UINT32_MAX) {
+			config.skip_procedural_primitives = false;
+		}
+	}
 
 	// The collections: they keep the compiled code alive until the pipeline that links them exists.
 	RaytracingCollectionBuild build;
@@ -7338,6 +7357,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	raytracing_pipeline_info->layout_defining_shader_info = layout_defining_shader_info;
 	raytracing_pipeline_info->shader_identifiers = std::move(shader_identifiers);
 	raytracing_pipeline_info->allows_additions = config.allows_additions;
+	raytracing_pipeline_info->skip_procedural_primitives = config.skip_procedural_primitives;
 	raytracing_pipeline_info->max_payload_size = config.max_payload_size;
 	raytracing_pipeline_info->max_attribute_size = config.max_attribute_size;
 	raytracing_pipeline_info->max_recursion_depth = config.max_recursion_depth;
@@ -7543,6 +7563,16 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 		print_verbose(vformat("D3D12: hit groups not added to a raytracing pipeline: payload %d / attribute %d bytes, the pipeline's are %d / %d.", max_payload_size_in_bytes, max_attribute_size_in_bytes, base->max_payload_size, base->max_attribute_size));
 		return RaytracingPipelineID();
 	}
+	if (base->skip_procedural_primitives) {
+		for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
+			if (p_hit_groups[i].intersection_shader_index != UINT32_MAX) {
+				// Its pipeline config skips procedural primitives, and an addition keeps the pipeline config (DXR spec,
+				// AddToStateObject): the caller makes the whole pipeline again, without the flag.
+				print_verbose("D3D12: a procedural hit group is not added to a raytracing pipeline that skips procedural primitives.");
+				return RaytracingPipelineID();
+			}
+		}
+	}
 
 	TightLocalVector<String> group_names;
 	group_names = base->group_names;
@@ -7671,6 +7701,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	raytracing_pipeline_info->layout_defining_shader_info = base->layout_defining_shader_info;
 	raytracing_pipeline_info->shader_identifiers = std::move(shader_identifiers);
 	raytracing_pipeline_info->allows_additions = true;
+	raytracing_pipeline_info->skip_procedural_primitives = base->skip_procedural_primitives;
 	raytracing_pipeline_info->max_payload_size = base->max_payload_size;
 	raytracing_pipeline_info->max_attribute_size = base->max_attribute_size;
 	raytracing_pipeline_info->max_recursion_depth = base->max_recursion_depth;

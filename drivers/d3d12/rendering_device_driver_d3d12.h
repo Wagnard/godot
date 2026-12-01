@@ -1025,6 +1025,10 @@ private:
 		// Made with D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS: hit groups can be added (AddToStateObject). An
 		// identifier points into the state object it was queried from: a grown one queries all of them again, by name.
 		bool allows_additions = false;
+		// D3D12_RAYTRACING_PIPELINE_FLAG_SKIP_PROCEDURAL_PRIMITIVES: no hit group of the pipeline has an intersection shader.
+		// Part of its pipeline config, which an addition must keep (DXR spec, AddToStateObject): a procedural hit group is
+		// not added to it, the caller makes the whole pipeline again.
+		bool skip_procedural_primitives = false;
 		uint32_t max_payload_size = 0;
 		uint32_t max_attribute_size = 0;
 		uint32_t max_recursion_depth = 0;
