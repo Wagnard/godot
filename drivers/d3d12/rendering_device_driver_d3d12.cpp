@@ -7322,7 +7322,15 @@ void RenderingDeviceDriverD3D12::_raytracing_collection_create(uint32_t p_index,
 
 	ComPtr<ID3D12Device5> device_5;
 	device->QueryInterface(device_5.GetAddressOf());
+	const uint64_t compile_begin = OS::get_singleton()->get_ticks_usec();
 	p_build->results[p_index] = device_5->CreateStateObject(collection_desc, IID_PPV_ARGS(p_build->collections[p_index].GetAddressOf()));
+	p_build->compile_usec[p_index] = OS::get_singleton()->get_ticks_usec() - compile_begin;
+
+	// Named after its closest hit's shader (the material's, set by the caller), as DRED and PIX show it.
+	const uint32_t named_index = hit_group.closest_hit_shader_index != UINT32_MAX ? hit_group.closest_hit_shader_index : hit_group.any_hit_shader_index;
+	if (SUCCEEDED(p_build->results[p_index]) && named_index != UINT32_MAX && !(*p_build->shader_names)[named_index].is_empty()) {
+		_set_object_name(p_build->collections[p_index].Get(), (*p_build->shader_names)[named_index]);
+	}
 }
 
 RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hit_groups(RaytracingPipelineID p_pipeline, VectorView<PipelineShader> p_shaders, VectorView<HitGroup> p_hit_groups) {
@@ -7336,6 +7344,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	const bool use_collections = !collections_disabled && p_hit_groups.size() > 1 && WorkerThreadPool::get_singleton() && WorkerThreadPool::get_singleton()->get_thread_count() > 1;
 	CD3DX12_STATE_OBJECT_DESC addition_desc(D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
 	LocalVector<Vector<uint8_t>> shader_bytecodes; // Alive until the state objects are made: the descs point to them.
+	LocalVector<String> shader_names;
 	LocalVector<String> library_names;
 	uint32_t max_payload_size_in_bytes = 0;
 	uint32_t max_attribute_size_in_bytes = 0;
@@ -7343,6 +7352,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	for (uint32_t i = 0; i < p_shaders.size(); i++) {
 		const PipelineShader &shader = p_shaders[i];
 		const ShaderInfo *shader_info_in = (const ShaderInfo *)shader.shader.id;
+		shader_names.push_back(shader_info_in->name);
 
 		const Vector<uint8_t> *shader_bytecode_ptr = shader_info_in->stages_bytecode.getptr(shader.shader_stage);
 		ERR_FAIL_NULL_V(shader_bytecode_ptr, RaytracingPipelineID());
@@ -7384,8 +7394,10 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 		build.generation = generation;
 		build.hit_groups = p_hit_groups;
 		build.shader_bytecodes = &shader_bytecodes;
+		build.shader_names = &shader_names;
 		build.collections.resize(p_hit_groups.size());
 		build.results.resize(p_hit_groups.size());
+		build.compile_usec.resize(p_hit_groups.size());
 		const uint64_t collections_begin = OS::get_singleton()->get_ticks_usec();
 		// In the compilation pool, which leaves a quarter of the cores to the rest of the machine (RenderingCompilationPool).
 		WorkerThreadPool *pool = RenderingCompilationPool::get();
@@ -7402,6 +7414,15 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 			group_names.push_back(_raytracing_hit_group_export_name(generation, i));
 		}
 		print_verbose(vformat("D3D12: %d raytracing collections compiled in %d ms.", p_hit_groups.size(), int((OS::get_singleton()->get_ticks_usec() - collections_begin) / 1000)));
+		if (OS::get_singleton()->is_stdout_verbose()) {
+			// The addition waits for the slowest: name each one's driver compilation time.
+			for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
+				const HitGroup &hit_group = p_hit_groups[i];
+				const uint32_t named_index = hit_group.closest_hit_shader_index != UINT32_MAX ? hit_group.closest_hit_shader_index : hit_group.any_hit_shader_index;
+				const String name = named_index != UINT32_MAX && !shader_names[named_index].is_empty() ? shader_names[named_index] : String("unnamed");
+				print_line(vformat("D3D12: raytracing collection %d (%s): driver compile %d ms.", i, name, int(build.compile_usec[i] / 1000)));
+			}
+		}
 	}
 
 	for (uint32_t i = 0; i < p_hit_groups.size() && !use_collections; i++) {
@@ -7805,8 +7826,9 @@ void RenderingDeviceDriverD3D12::set_object_name(ObjectType p_type, ID p_driver_
 			_set_object_name(buf_info->resource, p_name);
 		} break;
 		case OBJECT_TYPE_SHADER: {
-			const ShaderInfo *shader_info_in = (const ShaderInfo *)p_driver_id.id;
+			ShaderInfo *shader_info_in = (ShaderInfo *)p_driver_id.id;
 			_set_object_name(shader_info_in->root_signature.Get(), p_name);
+			shader_info_in->name = p_name;
 		} break;
 		case OBJECT_TYPE_UNIFORM_SET: {
 			// Descriptor heaps are suballocated from bigger heaps and can therefore not be given unique names.

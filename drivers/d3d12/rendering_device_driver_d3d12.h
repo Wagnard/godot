@@ -774,6 +774,9 @@ private:
 		};
 
 		HashMap<ShaderStage, ShaderConfig> stages_shader_config;
+
+		// set_object_name()'s: names the raytracing collections compiled from it (driver compile times, DRED, PIX).
+		String name;
 	};
 
 	bool _shader_apply_specialization_constants(
@@ -1054,8 +1057,10 @@ private:
 		uint32_t generation = 0;
 		VectorView<HitGroup> hit_groups;
 		const LocalVector<Vector<uint8_t>> *shader_bytecodes = nullptr; // Per added shader, specialized.
+		const LocalVector<String> *shader_names = nullptr; // Per added shader.
 		LocalVector<Microsoft::WRL::ComPtr<ID3D12StateObject>> collections; // Per hit group.
 		LocalVector<HRESULT> results;
+		LocalVector<uint64_t> compile_usec; // Per hit group: CreateStateObject, the driver's compilation.
 	};
 	void _raytracing_collection_create(uint32_t p_index, RaytracingCollectionBuild *p_build);
 	static String _raytracing_hit_group_export_name(uint32_t p_generation, uint32_t p_index);

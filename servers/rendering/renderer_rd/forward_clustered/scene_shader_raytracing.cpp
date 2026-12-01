@@ -2392,6 +2392,14 @@ SceneShaderRaytracing::PipelineBuildTask *SceneShaderRaytracing::_make_pipeline_
 		si.uses_alpha_clip = _custom_any_hit(slot.entry, task->rt_flags);
 		si.is_procedural = slot.entry.is_procedural;
 		si.name = slot.entry.name;
+		if (si.name.is_empty()) {
+			// A shader built in code (Terrain3D's, a game's): named after its first texture uniforms instead.
+			PackedStringArray textures;
+			for (int t = 0; t < MIN(slot.entry.texture_uniforms.size(), 4); t++) {
+				textures.push_back(slot.entry.texture_uniforms[t].name);
+			}
+			si.name = textures.is_empty() ? String("no path") : "no path, textures " + String(", ").join(textures);
+		}
 
 		if (slot.state != HGState::Ready) {
 			si.needs_compile = false;
@@ -2699,6 +2707,8 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 		if (!rid.is_valid()) {
 			continue;
 		}
+		// The material's shader path: drivers name what they compile from it (D3D12 collections, their compile times).
+		RD::get_singleton()->set_resource_name(rid, vformat("RT hit group %d: %s", i, si.name.is_empty() ? String("no path") : si.name));
 		p_task->new_per_hg_shaders[i] = rid;
 		p_task->new_ready_mask[i] = true;
 		created_here.push_back(rid);
