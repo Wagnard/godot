@@ -33,6 +33,7 @@
 #include "core/os/mutex.h"
 #include "core/templates/a_hash_map.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/self_list.h"
@@ -1024,11 +1025,11 @@ private:
 		// Made with D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS: hit groups can be added (AddToStateObject). An
 		// identifier points into the state object it was queried from: a grown one queries all of them again, by name.
 		bool allows_additions = false;
-		uint32_t generation = 0; // Additions in its chain, which make the exports' names unique.
 		uint32_t max_payload_size = 0;
 		uint32_t max_attribute_size = 0;
 		uint32_t max_recursion_depth = 0;
 		TightLocalVector<String> group_names; // Each group's export, in group order.
+		TightLocalVector<String> library_names; // Every DXIL library export: an addition's names must differ from them.
 
 		// The largest stack each shader type needs (GetShaderStackSize) among the pipeline's shaders. A state object made by
 		// AddToStateObject starts with its parent's pipeline stack size (DXR spec, AddToStateObject), which covers only the
@@ -1054,7 +1055,7 @@ private:
 	// (DXR spec, "Collection state object"), then added together (AddToStateObject, EXISTING_COLLECTION).
 	struct RaytracingCollectionBuild {
 		const RaytracingPipelineInfo *base = nullptr;
-		uint32_t generation = 0;
+		const LocalVector<String> *hit_group_names = nullptr; // Per hit group, unique in the grown state object.
 		VectorView<HitGroup> hit_groups;
 		const LocalVector<Vector<uint8_t>> *shader_bytecodes = nullptr; // Per added shader, specialized.
 		const LocalVector<String> *shader_names = nullptr; // Per added shader.
@@ -1063,7 +1064,9 @@ private:
 		LocalVector<uint64_t> compile_usec; // Per hit group: CreateStateObject, the driver's compilation.
 	};
 	void _raytracing_collection_create(uint32_t p_index, RaytracingCollectionBuild *p_build);
-	static String _raytracing_hit_group_export_name(uint32_t p_generation, uint32_t p_index);
+	static uint64_t _raytracing_bytecode_hash(const Vector<uint8_t> &p_bytecode);
+	static uint64_t _raytracing_hit_group_hash(const HitGroup &p_hit_group, const LocalVector<uint64_t> &p_shader_hashes);
+	static String _raytracing_export_name(const char *p_prefix, uint64_t p_hash, HashSet<String> &r_used);
 
 public:
 	virtual RaytracingPipelineID raytracing_pipeline_create(VectorView<PipelineShader> p_shaders, VectorView<uint32_t> p_raygen_shader_indices, VectorView<uint32_t> p_miss_shader_indices, VectorView<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth, ShaderID p_layout_defining_shader) override final;

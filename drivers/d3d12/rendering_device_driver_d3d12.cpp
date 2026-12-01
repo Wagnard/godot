@@ -7121,6 +7121,11 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 
 	static_assert(sizeof(char16_t) == sizeof(wchar_t)); // For export names.
 
+	// Names from content (_raytracing_export_name()).
+	HashSet<String> used_names;
+	LocalVector<uint64_t> shader_hashes;
+	TightLocalVector<String> library_names;
+
 	for (uint32_t i = 0; i < p_shaders.size(); i++) {
 		const PipelineShader &shader = p_shaders[i];
 		const ShaderInfo *shader_info_in = (const ShaderInfo *)shader.shader.id;
@@ -7136,10 +7141,12 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 
 		D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { shader_bytecode.ptr(), (SIZE_T)shader_bytecode.size() };
 		dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
+		shader_hashes.push_back(_raytracing_bytecode_hash(shader_bytecode));
 		shader_bytecodes.push_back(std::move(shader_bytecode)); // Store the shader bytecode to prevent stale pointers.
 
-		String export_name = vformat("dxil_library_subobject_%d", i);
+		const String export_name = _raytracing_export_name("lib", shader_hashes[i], used_names);
 		dxil_library_subobject->DefineExport((LPCWSTR)export_name.utf16().ptr(), L"main");
+		library_names.push_back(export_name);
 
 		const ShaderInfo::ShaderConfig *shader_config = shader_info_in->stages_shader_config.getptr(shader.shader_stage);
 		if (shader_config) {
@@ -7155,12 +7162,12 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 
 	for (uint32_t i = 0; i < p_raygen_shader_indices.size(); i++) {
 		shader_identifier_names.push_back(export_names[p_raygen_shader_indices[i]]);
-		group_names.push_back(vformat("dxil_library_subobject_%d", p_raygen_shader_indices[i]));
+		group_names.push_back(library_names[p_raygen_shader_indices[i]]);
 	}
 
 	for (uint32_t i = 0; i < p_miss_shader_indices.size(); i++) {
 		shader_identifier_names.push_back(export_names[p_miss_shader_indices[i]]);
-		group_names.push_back(vformat("dxil_library_subobject_%d", p_miss_shader_indices[i]));
+		group_names.push_back(library_names[p_miss_shader_indices[i]]);
 	}
 
 	for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
@@ -7168,7 +7175,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 
 		CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = state_object_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
 
-		String hit_group_export_name = vformat("hit_group_subobject_%d", i);
+		const String hit_group_export_name = _raytracing_export_name("hg", _raytracing_hit_group_hash(hit_group, shader_hashes), used_names);
 		hit_group_subobject->SetHitGroupExport((LPCWSTR)hit_group_export_name.utf16().ptr());
 		hit_group_subobject->SetHitGroupType(hit_group.intersection_shader_index != UINT32_MAX ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE : D3D12_HIT_GROUP_TYPE_TRIANGLES);
 
@@ -7243,6 +7250,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_create
 	raytracing_pipeline_info->max_attribute_size = config.max_attribute_size;
 	raytracing_pipeline_info->max_recursion_depth = config.max_recursion_depth;
 	raytracing_pipeline_info->group_names = std::move(group_names);
+	raytracing_pipeline_info->library_names = std::move(library_names);
 	raytracing_pipeline_info->stack_sizes = stack_sizes;
 
 	return RaytracingPipelineID(raytracing_pipeline_info);
@@ -7282,28 +7290,55 @@ bool RenderingDeviceDriverD3D12::raytracing_pipeline_can_add_hit_groups(Raytraci
 	return p_pipeline && ((const RaytracingPipelineInfo *)p_pipeline.id)->allows_additions;
 }
 
-String RenderingDeviceDriverD3D12::_raytracing_hit_group_export_name(uint32_t p_generation, uint32_t p_index) {
-	return vformat("hit_group_subobject_g%d_%d", p_generation, p_index);
+// Raytracing export names are made from what they name, never from a position. A driver's cache of compiled shaders
+// recognizes a state object or a collection by its description, export names included: on an Arc Pro B50 (driver
+// 32.0.101.9175), a collection named after its rank in an addition was compiled again whenever the load order moved it
+// (2-8 s each, Terrain3D's 15 s), and the same collection under the same name came back in milliseconds. A name must be
+// unique in the whole state object, its additions included (DXR spec): content met twice gets a counter.
+uint64_t RenderingDeviceDriverD3D12::_raytracing_bytecode_hash(const Vector<uint8_t> &p_bytecode) {
+	const uint64_t low = hash_murmur3_buffer(p_bytecode.ptr(), p_bytecode.size(), 0x9e3779b9);
+	const uint64_t high = hash_murmur3_buffer(p_bytecode.ptr(), p_bytecode.size(), 0x85ebca6b);
+	return (high << 32) | low;
+}
+
+uint64_t RenderingDeviceDriverD3D12::_raytracing_hit_group_hash(const HitGroup &p_hit_group, const LocalVector<uint64_t> &p_shader_hashes) {
+	uint64_t hash = hash64_murmur3_64(p_hit_group.intersection_shader_index != UINT32_MAX ? 1 : 0, 0x2545f4914f6cdd1d);
+	const uint32_t stages[3] = { p_hit_group.closest_hit_shader_index, p_hit_group.any_hit_shader_index, p_hit_group.intersection_shader_index };
+	for (uint32_t index : stages) {
+		hash = hash64_murmur3_64(index != UINT32_MAX ? p_shader_hashes[index] : 0, hash);
+	}
+	return hash;
+}
+
+String RenderingDeviceDriverD3D12::_raytracing_export_name(const char *p_prefix, uint64_t p_hash, HashSet<String> &r_used) {
+	const String name = String(p_prefix) + "_" + String::num_uint64(p_hash, 16).lpad(16, "0");
+	String unique = name;
+	for (uint32_t count = 1; r_used.has(unique); count++) {
+		unique = name + "_" + itos(count);
+	}
+	r_used.insert(unique);
+	return unique;
 }
 
 void RenderingDeviceDriverD3D12::_raytracing_collection_create(uint32_t p_index, RaytracingCollectionBuild *p_build) {
 	const HitGroup &hit_group = p_build->hit_groups[p_index];
 	CD3DX12_STATE_OBJECT_DESC collection_desc(D3D12_STATE_OBJECT_TYPE_COLLECTION);
 
-	// Its own library per shader, exported under names of its own: a shader several hit groups share (the base's any-hit)
-	// is in each of their collections, and an export name must be unique in the whole state object.
+	// Its own library per shader, exported under its hit group's name and stage: a shader several hit groups share (the
+	// base's any-hit) is in each of their collections, and an export name must be unique in the whole state object.
+	const String &hit_group_name = (*p_build->hit_group_names)[p_index];
 	auto add_library = [&](uint32_t p_shader_index, const char *p_stage) -> String {
 		const Vector<uint8_t> &bytecode = (*p_build->shader_bytecodes)[p_shader_index];
 		CD3DX12_DXIL_LIBRARY_SUBOBJECT *dxil_library_subobject = collection_desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
 		D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { bytecode.ptr(), (SIZE_T)bytecode.size() };
 		dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
-		const String export_name = vformat("dxil_library_subobject_g%d_h%d_%s", p_build->generation, p_index, p_stage);
+		const String export_name = hit_group_name + "_" + p_stage;
 		dxil_library_subobject->DefineExport((LPCWSTR)export_name.utf16().ptr(), L"main");
 		return export_name;
 	};
 
 	CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = collection_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
-	hit_group_subobject->SetHitGroupExport((LPCWSTR)_raytracing_hit_group_export_name(p_build->generation, p_index).utf16().ptr());
+	hit_group_subobject->SetHitGroupExport((LPCWSTR)hit_group_name.utf16().ptr());
 	hit_group_subobject->SetHitGroupType(hit_group.intersection_shader_index != UINT32_MAX ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE : D3D12_HIT_GROUP_TYPE_TRIANGLES);
 	if (hit_group.closest_hit_shader_index != UINT32_MAX) {
 		hit_group_subobject->SetClosestHitShaderImport((LPCWSTR)add_library(hit_group.closest_hit_shader_index, "closest_hit").utf16().ptr());
@@ -7337,15 +7372,22 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	const RaytracingPipelineInfo *base = (const RaytracingPipelineInfo *)p_pipeline.id;
 	ERR_FAIL_COND_V(!base || !base->allows_additions, RaytracingPipelineID());
 
-	// The addition's exports are named after its generation: a name must be unique in the whole grown state object.
-	const uint32_t generation = base->generation + 1;
+	// Every name the grown state object already exports: the addition's must differ from them.
+	HashSet<String> used_names;
+	for (const String &name : base->group_names) {
+		used_names.insert(name);
+	}
+	for (const String &name : base->library_names) {
+		used_names.insert(name);
+	}
 	// GODOT_D3D12_RT_COLLECTIONS=0: every hit group compiled by the AddToStateObject call, on one thread (comparisons).
 	static const bool collections_disabled = OS::get_singleton()->get_environment("GODOT_D3D12_RT_COLLECTIONS") == "0";
 	const bool use_collections = !collections_disabled && p_hit_groups.size() > 1 && WorkerThreadPool::get_singleton() && WorkerThreadPool::get_singleton()->get_thread_count() > 1;
 	CD3DX12_STATE_OBJECT_DESC addition_desc(D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
 	LocalVector<Vector<uint8_t>> shader_bytecodes; // Alive until the state objects are made: the descs point to them.
+	LocalVector<uint64_t> shader_hashes;
 	LocalVector<String> shader_names;
-	LocalVector<String> library_names;
+	LocalVector<String> library_names; // Per shader, without collections.
 	uint32_t max_payload_size_in_bytes = 0;
 	uint32_t max_attribute_size_in_bytes = 0;
 
@@ -7359,12 +7401,13 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 		Vector<uint8_t> shader_bytecode = *shader_bytecode_ptr;
 		bool ok = _shader_apply_specialization_constants(shader_info_in, shader.specialization_constants, shader.shader_stage, shader_bytecode);
 		ERR_FAIL_COND_V(!ok, RaytracingPipelineID());
+		shader_hashes.push_back(_raytracing_bytecode_hash(shader_bytecode));
 
 		if (!use_collections) {
 			CD3DX12_DXIL_LIBRARY_SUBOBJECT *dxil_library_subobject = addition_desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
 			D3D12_SHADER_BYTECODE d3d12_shader_bytecode = { shader_bytecode.ptr(), (SIZE_T)shader_bytecode.size() };
 			dxil_library_subobject->SetDXILLibrary(&d3d12_shader_bytecode);
-			const String export_name = vformat("dxil_library_subobject_g%d_%d", generation, i);
+			const String export_name = _raytracing_export_name("lib", shader_hashes[i], used_names);
 			dxil_library_subobject->DefineExport((LPCWSTR)export_name.utf16().ptr(), L"main");
 			library_names.push_back(export_name);
 		}
@@ -7384,6 +7427,27 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 
 	TightLocalVector<String> group_names;
 	group_names = base->group_names;
+	TightLocalVector<String> all_library_names;
+	all_library_names = base->library_names;
+	for (const String &name : library_names) {
+		all_library_names.push_back(name);
+	}
+
+	LocalVector<String> hit_group_names;
+	for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
+		hit_group_names.push_back(_raytracing_export_name("hg", _raytracing_hit_group_hash(p_hit_groups[i], shader_hashes), used_names));
+		if (use_collections) {
+			// _raytracing_collection_create()'s library names.
+			const HitGroup &hit_group = p_hit_groups[i];
+			const uint32_t stages[3] = { hit_group.closest_hit_shader_index, hit_group.any_hit_shader_index, hit_group.intersection_shader_index };
+			const char *stage_names[3] = { "closest_hit", "any_hit", "intersection" };
+			for (uint32_t s = 0; s < 3; s++) {
+				if (stages[s] != UINT32_MAX) {
+					all_library_names.push_back(hit_group_names[i] + "_" + stage_names[s]);
+				}
+			}
+		}
+	}
 
 	if (use_collections) {
 		// Each hit group compiled by the driver on a thread of its own, as a collection: the addition then only links them
@@ -7391,7 +7455,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 		// seconds when a zone brought dozens of materials.
 		RaytracingCollectionBuild build;
 		build.base = base;
-		build.generation = generation;
+		build.hit_group_names = &hit_group_names;
 		build.hit_groups = p_hit_groups;
 		build.shader_bytecodes = &shader_bytecodes;
 		build.shader_names = &shader_names;
@@ -7411,7 +7475,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 			}
 			CD3DX12_EXISTING_COLLECTION_SUBOBJECT *collection_subobject = addition_desc.CreateSubobject<CD3DX12_EXISTING_COLLECTION_SUBOBJECT>();
 			collection_subobject->SetExistingCollection(build.collections[i].Get());
-			group_names.push_back(_raytracing_hit_group_export_name(generation, i));
+			group_names.push_back(hit_group_names[i]);
 		}
 		print_verbose(vformat("D3D12: %d raytracing collections compiled in %d ms.", p_hit_groups.size(), int((OS::get_singleton()->get_ticks_usec() - collections_begin) / 1000)));
 		if (OS::get_singleton()->is_stdout_verbose()) {
@@ -7428,7 +7492,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	for (uint32_t i = 0; i < p_hit_groups.size() && !use_collections; i++) {
 		const HitGroup &hit_group = p_hit_groups[i];
 		CD3DX12_HIT_GROUP_SUBOBJECT *hit_group_subobject = addition_desc.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
-		const String hit_group_export_name = _raytracing_hit_group_export_name(generation, i);
+		const String &hit_group_export_name = hit_group_names[i];
 		hit_group_subobject->SetHitGroupExport((LPCWSTR)hit_group_export_name.utf16().ptr());
 		hit_group_subobject->SetHitGroupType(hit_group.intersection_shader_index != UINT32_MAX ? D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE : D3D12_HIT_GROUP_TYPE_TRIANGLES);
 		if (hit_group.closest_hit_shader_index != UINT32_MAX) {
@@ -7474,7 +7538,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	// over every shader of the grown pipeline, before any command list uses it. Never smaller than the inherited size.
 	RaytracingPipelineInfo::StackSizes stack_sizes = base->stack_sizes;
 	for (uint32_t i = 0; i < p_hit_groups.size(); i++) {
-		ERR_FAIL_COND_V(!_raytracing_stack_sizes_add_hit_group(state_object_properties.Get(), _raytracing_hit_group_export_name(generation, i), p_hit_groups[i], stack_sizes), RaytracingPipelineID());
+		ERR_FAIL_COND_V(!_raytracing_stack_sizes_add_hit_group(state_object_properties.Get(), hit_group_names[i], p_hit_groups[i], stack_sizes), RaytracingPipelineID());
 	}
 	const uint64_t inherited_stack_size = state_object_properties->GetPipelineStackSize();
 	const uint64_t required_stack_size = _raytracing_pipeline_stack_size(stack_sizes, base->max_recursion_depth);
@@ -7488,11 +7552,11 @@ RDD::RaytracingPipelineID RenderingDeviceDriverD3D12::raytracing_pipeline_add_hi
 	raytracing_pipeline_info->layout_defining_shader_info = base->layout_defining_shader_info;
 	raytracing_pipeline_info->shader_identifiers = std::move(shader_identifiers);
 	raytracing_pipeline_info->allows_additions = true;
-	raytracing_pipeline_info->generation = generation;
 	raytracing_pipeline_info->max_payload_size = base->max_payload_size;
 	raytracing_pipeline_info->max_attribute_size = base->max_attribute_size;
 	raytracing_pipeline_info->max_recursion_depth = base->max_recursion_depth;
 	raytracing_pipeline_info->group_names = std::move(group_names);
+	raytracing_pipeline_info->library_names = std::move(all_library_names);
 	raytracing_pipeline_info->stack_sizes = stack_sizes;
 	return RaytracingPipelineID(raytracing_pipeline_info);
 }
