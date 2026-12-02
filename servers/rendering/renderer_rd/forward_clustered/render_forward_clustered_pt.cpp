@@ -81,7 +81,17 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	}
 	if (waits_for_rt) {
 		raytracing->keep_caches_while_waiting();
-		// The game's loading screen reads it (godot3d's LoadingScreen.WarmUpTracer): the base counts as pending.
+		// The materials of the surfaces built while the base builds are queued too, as from the first traced frame: a
+		// surface drawn only then (godot3d's loading screen draws every spell effect for two frames, then frees them) would
+		// never reach the TLAS, and its hit group would be compiled at its first use in play, the surface left out
+		// meanwhile (a cold load's first meteor appeared a second late).
+		if (!rt_precache_materials_enabled && _rt_precaches_hit_groups()) {
+			rt_precache_materials_enabled = true;
+			_rt_precache_all_surface_materials();
+		}
+		_rt_precache_hit_groups();
+		// The game's loading screen reads it (godot3d's LoadingScreen.WarmUpTracer): the base counts as pending, and the
+		// hit groups queued above.
 		_rt_publish_pending_hit_groups();
 	}
 	if (!use_rt) {
