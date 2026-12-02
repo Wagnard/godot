@@ -3034,7 +3034,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
 		// With the mask, the fog may trace its lights' shadows through the same TLAS (built above).
 		RendererRD::Fog::VolumetricFogRayQueryShadows ray_query_shadows;
-		const bool fog_traced = raster_rt_shadow_mask.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment) && _raster_rt_fog_shadows(p_render_data, ray_query_shadows);
+		const bool fog_traced = raster_rt_shadow_mask.is_valid() && is_environment(p_render_data->environment) && environment_get_volumetric_fog_enabled(p_render_data->environment) && _raster_rt_fog_shadows(p_render_data, ray_query_shadows);
 		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows && !fog_traced, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, fog_traced ? &ray_query_shadows : nullptr);
 	}
 }

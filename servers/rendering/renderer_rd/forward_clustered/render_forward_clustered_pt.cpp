@@ -1232,8 +1232,10 @@ bool RenderForwardClusteredPT::_transparent_pass_traces_shadows() {
 }
 
 bool RenderForwardClusteredPT::_pathtracing_is_wanted(RID p_env, RID p_viewport) const {
-	// Viewport.use_pathtracing = false: that viewport rasterizes even when its environment path traces.
-	return p_env.is_valid() && environment_get_pathtracing_enabled(p_env) &&
+	// Viewport.use_pathtracing = false: that viewport rasterizes even when its environment path traces. The scene cull asks
+	// for every view (pathtracing_is_used(), raster_rt_shadows_is_used()), with whatever environment it found, which may
+	// not be one (any more): "Parameter env is null" otherwise.
+	return is_environment(p_env) && environment_get_pathtracing_enabled(p_env) &&
 			(p_viewport.is_null() || RSG::viewport->viewport_get_use_pathtracing(p_viewport));
 }
 
@@ -1404,7 +1406,7 @@ bool RenderForwardClusteredPT::_view_trace_rt_flags(RID p_env, const Ref<RenderS
 
 bool RenderForwardClusteredPT::environment_pathtracing_replaces_shadow_maps(RID p_env) const {
 	// Until the path tracer is set up (its first frame), the transparent pass may still read the shadow maps.
-	return environment_get_pathtracing_enabled(p_env) && raytracing && raytracing->get_shader() && raytracing->get_shader()->is_usable() && _transparent_pass_traces_shadows();
+	return is_environment(p_env) && environment_get_pathtracing_enabled(p_env) && raytracing && raytracing->get_shader() && raytracing->get_shader()->is_usable() && _transparent_pass_traces_shadows();
 }
 
 bool RenderForwardClusteredPT::_fog_traces_shadows() {
