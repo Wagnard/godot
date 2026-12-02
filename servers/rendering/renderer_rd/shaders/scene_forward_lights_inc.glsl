@@ -496,6 +496,14 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
+#if defined(RT_RASTER_SHADOWS) && !defined(USE_RT_SHADOWS)
+	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001 &&
+			bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK) && omni_lights.data[idx].rt_shadow_index != 0xFFFFFFFF) {
+		// Traced for this view's opaque surfaces (rt_shadow_mask, Forward+ only), in place of the shadow map, which is still
+		// rendered for the transparent pass and the volumetric fog.
+		shadow = mix(half(1.0), half(texelFetch(sampler2DArray(rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), int(omni_lights.data[idx].rt_shadow_index)), 0).r), half(omni_lights.data[idx].shadow_opacity));
+	} else
+#endif
 	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
 		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length)), half(omni_lights.data[idx].shadow_opacity));
@@ -810,6 +818,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
+#if defined(RT_RASTER_SHADOWS) && !defined(USE_RT_SHADOWS)
+	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001 &&
+			bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK) && spot_lights.data[idx].rt_shadow_index != 0xFFFFFFFF) {
+		// As the omni lights' (light_process_omni()).
+		shadow = mix(half(1.0), half(texelFetch(sampler2DArray(rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), int(spot_lights.data[idx].rt_shadow_index)), 0).r), half(spot_lights.data[idx].shadow_opacity));
+	} else
+#endif
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
 		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length)), half(spot_lights.data[idx].shadow_opacity));

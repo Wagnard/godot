@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/pt_rasterized_guides.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing_fog_shadows.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing_raster_shadows.h"
 
 namespace RendererSceneRenderImplementation {
 
@@ -48,7 +49,8 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 
 	RenderRaytracing *raytracing = nullptr;
 
-	bool _setup_rt();
+	// p_path_tracing false: for the ray traced shadows of a rasterized view, which do not build the path tracer's probe.
+	bool _setup_rt(bool p_path_tracing = true);
 	void _age_out_motion_vectors(const RenderDataRD *p_render_data);
 	// The variant the view asks for this frame: its environment's (SceneShaderRaytracing::compute_rt_flags()), with NRD
 	// where DLSS Ray Reconstruction cannot denoise it.
@@ -73,6 +75,11 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	// the TLAS, after its build, made at its first use.
 	RTFogShadows *fog_shadows = nullptr;
 	bool _fog_traces_shadows();
+	// The ray traced shadows of the rasterized views (raster_rt_shadows_enabled): their mask's pass, made at its first use.
+	RTRasterShadows *raster_shadows = nullptr;
+	// The view is rasterized and traces its directional lights' shadows: path tracing is not wanted for it, the device can
+	// trace, and it is a single view with the forward clustered buffers.
+	bool _raster_rt_shadows_wanted(RID p_env, RID p_viewport, const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 	// DLSS-RR's transparency layer (Integration Guide 3.4.10): the transparent surfaces drawn apart, upscaled by RR without
 	// being denoised. Unshaded ones only (nothing traced in them), blended so that the target holds premultiplied color and
 	// coverage (mix, premultiplied alpha), reading nothing from the screen.
@@ -103,9 +110,11 @@ protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) override;
 	virtual bool _pathtracing_is_wanted(RID p_env, RID p_viewport) const override;
+	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) override;
 
 public:
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
+	virtual bool raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
 	virtual bool environment_pathtracing_replaces_shadow_maps(RID p_env) const override;
 	virtual bool environment_pathtracing_fog_traces_shadows(RID p_env) const override;
 	virtual void update() override;

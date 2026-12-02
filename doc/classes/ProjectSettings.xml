@@ -3270,6 +3270,17 @@
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality.mobile" type="int" setter="" getter="" default="0">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/ray_traced_shadows/enabled" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], views that are not path traced trace the shadows of their [DirectionalLight3D]s with shadows enabled, and of their nearest [OmniLight3D]s and [SpotLight3D]s with shadows enabled (up to [member rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights]): after the depth pre-pass, one ray per pixel and per light goes towards the light through the path tracer's acceleration structures, into a screen-space shadow mask that opaque surfaces read in place of the shadow maps. Shadows stay sharp at contact and at every distance, and soften with [member Light3D.light_angular_distance] or [member Light3D.light_size] (denoised by NVIDIA NRD's SIGMA where the engine was built with it; hard otherwise).
+			Transparent surfaces and the volumetric fog keep reading the shadow maps, which are still rendered. As the shadow maps, the traced shadows honor [member Light3D.shadow_caster_mask] (whatever [member rendering/pathtracing/shadow_groups] is), and objects using [constant GeometryInstance3D.SHADOW_CASTING_SETTING_SELF_SHADOWING] cast none.
+			[b]Performance:[/b] The acceleration structures are built every frame (as under path tracing), and the rays cost about 0.3 ms at 1280×720 on a high-end GPU. Geometry animated by a vertex shader (wind) is updated in the acceleration structures, which costs more.
+			[b]Note:[/b] A custom shader whose cut-out (alpha scissor) depends on the camera, the screen position or the time cannot be baked into opacity micromaps: leave such terms out of the code ray tracing compiles with [code]#ifndef RT[/code].
+			[b]Note:[/b] This property is only read when the project starts. Only supported by the Forward+ renderer, on devices that support ray tracing pipelines and ray queries.
+		</member>
+		<member name="rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights" type="int" setter="" getter="" default="4">
+			With [member rendering/lights_and_shadows/ray_traced_shadows/enabled], the number of shadowed [OmniLight3D]s and [SpotLight3D]s whose shadows a view traces: the ones nearest to the camera. The others read their shadow maps. A view traces 8 lights at most, its shadowed [DirectionalLight3D]s first. Each traced light costs one ray per pixel, and its own denoiser.
+			[b]Note:[/b] This property is only read when the project starts.
+		</member>
 		<member name="rendering/lights_and_shadows/tighter_shadow_caster_culling" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], items that cannot cast shadows into the view frustum will not be rendered into shadow maps.
 			This can increase performance.

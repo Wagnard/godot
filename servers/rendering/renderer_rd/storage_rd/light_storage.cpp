@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
+#include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -786,6 +787,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	spot_light_count = 0;
 	area_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
+	p_render_data->raster_rt_shadow_lights.clear();
 
 	r_directional_light_soft_shadows = false;
 	directional_projector_light = RID();
@@ -848,6 +850,11 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
+				light_data.rt_shadow_index = 0xffffffff;
+				if (p_render_data->raster_rt_shadows && light_data.shadow_opacity > 0.0) {
+					light_data.rt_shadow_index = p_render_data->raster_rt_shadow_lights.size();
+					p_render_data->raster_rt_shadow_lights.push_back(p_lights[i]);
+				}
 
 				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
 				if (angular_diameter > 0.0) {
@@ -1047,6 +1054,34 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	}
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
+
+	// The omni and spot lights whose shadows a rasterized view traces (RenderDataRD::raster_rt_shadows): the nearest
+	// shadowed ones, up to rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights, as HDRP caps its
+	// screen-space shadows (the others keep their shadow maps).
+	thread_local HashSet<LightInstance *> raster_rt_positional;
+	raster_rt_positional.clear();
+	if (p_render_data->raster_rt_shadows && p_using_shadows) {
+		static const int max_positional = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS));
+		thread_local LocalVector<LightInstanceDepthSort> candidates;
+		candidates.clear();
+		for (uint32_t i = 0; i < omni_light_count + spot_light_count; i++) {
+			const LightInstanceDepthSort &s = i < omni_light_count ? omni_light_sort[i] : spot_light_sort[i - omni_light_count];
+			if (s.light->shadow && s.light->has_shadow_in(p_render_data->shadow_renderer)) {
+				candidates.push_back(s);
+			}
+		}
+		candidates.sort();
+		for (uint32_t i = 0; i < candidates.size() && int(i) < max_positional; i++) {
+			raster_rt_positional.insert(candidates[i].light_instance);
+		}
+	}
+	struct RasterRTPositional {
+		RID light_instance;
+		LightData *light_data;
+		bool operator<(const RasterRTPositional &p_other) const { return light_instance.get_id() < p_other.light_instance.get_id(); }
+	};
+	thread_local LocalVector<RasterRTPositional> raster_rt_positional_traced;
+	raster_rt_positional_traced.clear();
 
 	for (uint32_t i = 0; i < (omni_light_count + spot_light_count + area_light_count); i++) {
 		uint32_t index;
@@ -1327,6 +1362,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.shadow_opacity = 0.0;
 		}
 
+		// The ray traced shadows of a rasterized view: the shadowed omni and spot lights picked above (the nearest ones, up
+		// to max_positional_lights) get a layer of the mask after the directional lights', given after this loop.
+		light_data.rt_shadow_index = 0xffffffff;
+		if (type != RSE::LIGHT_AREA && light_data.shadow_opacity > 0.0 && raster_rt_positional.has(light_instance)) {
+			raster_rt_positional_traced.push_back({ light_instance->self, &light_data });
+		}
+
 		light_instance->cull_mask = light->cull_mask;
 
 		// hook for subclass to do further processing.
@@ -1336,6 +1378,17 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	}
 
 	//update without barriers
+	// The traced omni and spot lights' layers, in a stable order (by instance): the distance order changes as the camera
+	// moves, and a layer that changed light restarts the denoiser's history (NRDDenoiser::denoise_shadows()).
+	raster_rt_positional_traced.sort();
+	for (const RasterRTPositional &traced : raster_rt_positional_traced) {
+		if (p_render_data->raster_rt_shadow_lights.size() >= RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) {
+			break;
+		}
+		traced.light_data->rt_shadow_index = p_render_data->raster_rt_shadow_lights.size();
+		p_render_data->raster_rt_shadow_lights.push_back(traced.light_instance);
+	}
+
 	if (omni_light_count) {
 		RD::get_singleton()->buffer_update(omni_light_buffer, 0, sizeof(LightData) * omni_light_count, omni_lights);
 	}

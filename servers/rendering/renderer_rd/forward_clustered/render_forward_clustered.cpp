@@ -1412,6 +1412,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
 			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
 			ss_flags |= bool(GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/enabled")) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
+			ss_flags |= (raster_rt_shadow_mask.is_valid() && RD::get_singleton()->texture_is_valid(raster_rt_shadow_mask)) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK : 0;
 
 			if (rd.is_valid()) {
 				Ref<RenderBufferDataForwardClustered> rb_data;
@@ -3020,6 +3021,14 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	uint32_t positional_light_count = 0;
 	_setup_lights_cluster_decals(p_render_data, directional_light_count, positional_light_count);
 
+	// The traced shadows of the directional lights the light buffers gave a layer, after the depth pre-pass and the shadow
+	// passes (the TLAS is built after them: TLAS-BUILD-BARRIER-FIXES).
+	raster_rt_shadow_mask = RID();
+	if (raster_rt_shadows_enabled && p_render_data->raster_rt_shadows && !p_render_data->raster_rt_shadow_lights.is_empty() && rb_data.is_valid() && p_normal_roughness_slices && p_normal_roughness_slices[0].is_valid()) {
+		RENDER_TIMESTAMP("Ray Traced Shadows");
+		raster_rt_shadow_mask = _render_raster_rt_shadow_mask(p_render_data, p_normal_roughness_slices[0]);
+	}
+
 	if (rb_data.is_valid()) {
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
@@ -3617,6 +3626,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					using_ssil ||
 					using_sscs ||
 					ce_needs_normal_roughness ||
+					// The ray traced shadows leave the surface along its normal (the G-buffer's, as HDRP's).
+					(raster_rt_shadows_enabled && p_render_data->raster_rt_shadows) ||
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
 					scene_state.used_normal_texture) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
@@ -6377,6 +6388,17 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
+	if (raster_rt_shadows_enabled) {
+		// The traced shadow mask of the opaque surfaces: the opaque passes read it at the pixel it was traced for, the others
+		// the shadow maps (SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK, set for the opaque passes' scene data only).
+		RD::Uniform u;
+		u.binding = 47;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		// Only this view's live mask: one freed since (its view's buffers reconfigured, a new size) reads as lit.
+		const bool mask_live = raster_rt_shadow_mask.is_valid() && RD::get_singleton()->texture_is_valid(raster_rt_shadow_mask);
+		u.append_id(mask_live ? raster_rt_shadow_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE));
+		uniforms.push_back(u);
+	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
 		RD::Uniform u;
@@ -8448,6 +8470,18 @@ RenderForwardClustered::RenderForwardClustered() {
 		sdfgi_forward_reflections = GLOBAL_GET("rendering/global_illumination/sdfgi/transparent_surface_reflections");
 		if (sdfgi_forward_reflections) {
 			defines += "\n#define SDFGI_FORWARD_REFLECTIONS\n";
+		}
+		// rendering/lights_and_shadows/ray_traced_shadows/enabled; GODOT_RT_RASTER_SHADOWS=0|1 overrides it, to compare in a
+		// project that must not be written (a bench run of a game).
+		bool raster_rt_shadows = GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/enabled");
+		const String raster_rt_shadows_override = OS::get_singleton()->get_environment("GODOT_RT_RASTER_SHADOWS");
+		if (!raster_rt_shadows_override.is_empty()) {
+			raster_rt_shadows = raster_rt_shadows_override.to_int() != 0;
+		}
+		// The rays go through the path tracer's acceleration structures (RenderRaytracing): a device that can path trace.
+		raster_rt_shadows_enabled = raster_rt_shadows && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE);
+		if (raster_rt_shadows_enabled) {
+			defines += "\n#define RT_RASTER_SHADOWS\n";
 		}
 		int dithered_fade = GLOBAL_GET("rendering/visibility_range/dithered_fade");
 		// GODOT_VISIBILITY_RANGE_DITHERED_FADE=0|1|2 overrides the setting, to compare its values in a project that

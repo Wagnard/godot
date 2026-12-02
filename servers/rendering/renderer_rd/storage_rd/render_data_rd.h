@@ -106,4 +106,10 @@ public:
 	const PagedArray<RenderGeometryInstance *> *rt_instances = nullptr;
 	const PagedArray<RID> *rt_lights = nullptr;
 	const PagedArray<RID> *rt_decals = nullptr;
+
+	// Ray traced shadows of a rasterized view (RendererSceneRender::raster_rt_shadows_is_used()), set before the light
+	// buffers are filled: those fill raster_rt_shadow_lights with the light instances of the directional lights given a
+	// layer of the traced shadow mask (DirectionalLightData::rt_shadow_index), in layer order.
+	bool raster_rt_shadows = false;
+	LocalVector<RID> raster_rt_shadow_lights;
 };

@@ -33,8 +33,9 @@ from misc.utility.color import Ansi, color_print
 nrd_version = "4.18.0"
 # The revision of this engine's NRD programs this script compiles (shaders/effects/nrd_*.hlsl), written in the install's
 # GODOT_STAMP: bump it whenever they change, together with NRD_GODOT_SHADERS_REVISION in SConstruct, which warns about an
-# older install. 1: SIGMA's sun shadow front and back end. 2: the direct light signal's front and back end.
-nrd_godot_shaders_revision = 2
+# older install. 1: SIGMA's sun shadow front and back end. 2: the direct light signal's front and back end. 3: the ray
+# traced shadows of rasterized views' front and back end.
+nrd_godot_shaders_revision = 3
 
 parser = argparse.ArgumentParser(description="Build NVIDIA NRD for the path tracer's PT_DENOISER_NRD_REBLUR.")
 parser.add_argument("--deps_folder", default="", help="Where to install (default: as SCons' `nrd_path` default).")
@@ -155,6 +156,8 @@ for name in (
     "nrd_sigma_backend",
     "nrd_direct_frontend",
     "nrd_direct_backend",
+    "nrd_shadow_frontend",
+    "nrd_shadow_backend",
 ):
     source = os.path.join(root, "servers", "rendering", "renderer_rd", "shaders", "effects", f"{name}.hlsl")
     output = os.path.join(build_folder, f"{name}.spv")
@@ -199,7 +202,9 @@ with open(os.path.join(nrd_folder, "include", "nrd_godot_shaders.gen.h"), "w", e
     # SIGMA's sun shadow front and back end are there: an install made before them builds the engine without SIGMA.
     f.write("#define NRD_GODOT_SHADERS_SIGMA 1\n")
     # And the direct light signal's (rendering/pathtracing/nrd_direct_light_denoising): revision 2.
-    f.write("#define NRD_GODOT_SHADERS_DIRECT 1\n\n")
+    f.write("#define NRD_GODOT_SHADERS_DIRECT 1\n")
+    # And the ray traced shadows of rasterized views' (rendering/lights_and_shadows/ray_traced_shadows): revision 3.
+    f.write("#define NRD_GODOT_SHADERS_RASTER_SHADOWS 1\n\n")
     for name, data in shaders.items():
         f.write(f"inline constexpr unsigned char {name}_spirv[] = {{\n")
         for i in range(0, len(data), 24):

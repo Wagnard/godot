@@ -3258,7 +3258,18 @@ void SceneShaderRaytracing::_join_lane_for_shutdown() {
 	}
 }
 
-void SceneShaderRaytracing::init(const String p_defines) {
+void SceneShaderRaytracing::start_probe() {
+	if (probe_started || !raygen_shader_version.is_valid()) {
+		return;
+	}
+	probe_started = true;
+	// A probe: no view traces with it unless its flags come up, so its hit groups are not compiled for it. Built on
+	// RenderingCompilationPool as every variant's base: _finish_base_build() decides usable_state. Not a request: no view
+	// waits for it (get_pending_hit_group_count()).
+	_start_base_build(RT_FLAG_NONE);
+}
+
+void SceneShaderRaytracing::init(const String p_defines, bool p_start_probe) {
 	async_compilation_enabled = (bool)GLOBAL_GET("rendering/pathtracing/async_shader_compilation");
 
 	// Next to ShaderRD's cache, when it has one (rendering/shader_compiler/shader_cache/enabled, always in the editor).
@@ -3330,10 +3341,9 @@ void SceneShaderRaytracing::init(const String p_defines) {
 	// Now create a version to access the embedded raytracing shader
 	raygen_shader_version = raygen_shader.version_create();
 	if (raygen_shader_version.is_valid()) {
-		// A probe: no view traces with it unless its flags come up, so its hit groups are not compiled for it. Built on
-		// RenderingCompilationPool as every variant's base: _finish_base_build() decides usable_state. Not a request: no
-		// view waits for it (get_pending_hit_group_count()).
-		_start_base_build(RT_FLAG_NONE);
+		if (p_start_probe) {
+			start_probe();
+		}
 	} else {
 		usable_state = UsableState::UNUSABLE;
 		ERR_PRINT("Path tracing is unavailable on this device: its ray tracing shader version could not be created. Rendering with rasterization instead.");

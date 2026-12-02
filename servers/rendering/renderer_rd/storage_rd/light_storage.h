@@ -162,7 +162,10 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		// Its layer of the traced shadow mask of a rasterized view (RenderDataRD::raster_rt_shadows), read in place of its
+		// shadow map by the opaque passes; 0xFFFFFFFF without one.
+		uint32_t rt_shadow_index;
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -234,6 +237,10 @@ private:
 		// View space position (w = 1) to the projector's UV.
 		float projector_uv_x[4];
 		float projector_uv_y[4];
+		// Its layer of the traced shadow mask of a rasterized view (RenderDataRD::raster_rt_shadows), read in place of the
+		// shadow cascades; 0xFFFFFFFF without one.
+		uint32_t rt_shadow_index;
+		uint32_t pad[3];
 	};
 	static_assert(sizeof(DirectionalLightData) % 16 == 0, "DirectionalLightData is an array element of a std140 uniform buffer.");
 

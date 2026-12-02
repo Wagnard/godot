@@ -107,6 +107,27 @@ static constexpr bool NRD_DIRECT_BUILT = true;
 static constexpr bool NRD_DIRECT_BUILT = false;
 #endif
 
+// The ray traced shadows of rasterized views (denoise_shadows()): an instance of SIGMA_SHADOW denoisers only, light i's
+// identifier NRD_SHADOW_IDENTIFIER_BASE + i. An install made before their front and back end (install_nrd.py revision 3)
+// leaves those shadows hard (traced towards the light's center, nothing to denoise).
+static constexpr nrd::Identifier NRD_SHADOW_IDENTIFIER_BASE = 1;
+#ifdef NRD_GODOT_SHADERS_RASTER_SHADOWS
+static constexpr bool NRD_SHADOW_BUILT = true;
+#else
+static constexpr bool NRD_SHADOW_BUILT = false;
+#endif
+
+static nrd::Result _create_shadow_instance(uint32_t p_light_count, nrd::Instance *&r_instance) {
+	LocalVector<nrd::DenoiserDesc> denoiser_descs;
+	for (uint32_t i = 0; i < p_light_count; i++) {
+		denoiser_descs.push_back({ nrd::Identifier(NRD_SHADOW_IDENTIFIER_BASE + i), nrd::Denoiser::SIGMA_SHADOW });
+	}
+	nrd::InstanceCreationDesc creation_desc = {};
+	creation_desc.denoisers = denoiser_descs.ptr();
+	creation_desc.denoisersNum = denoiser_descs.size();
+	return nrd::CreateInstance(creation_desc, r_instance);
+}
+
 // The instance's denoisers: ReBLUR, SIGMA with p_sigma, the direct light signal's ReBLUR with p_direct.
 static nrd::Result _create_instance(bool p_sigma, nrd::Instance *&r_instance, bool p_direct) {
 	LocalVector<nrd::DenoiserDesc> denoiser_descs;
@@ -194,6 +215,60 @@ public:
 	}
 };
 
+// What the ray traced shadows' denoising of a view keeps from frame to frame (denoise_shadows()), as NRDContext: a SIGMA
+// per light, their guides, and per light its IN_PENUMBRA (nrd_shadow_frontend.hlsl writes it) and OUT_SHADOW_TRANSLUCENCY
+// (nrd_shadow_backend.hlsl reads it).
+class NRDShadowContext : public RenderBufferCustomDataRD {
+	GDCLASS(NRDShadowContext, RenderBufferCustomDataRD);
+
+public:
+	nrd::Instance *instance = nullptr;
+	Size2i size;
+	uint32_t light_count = 0;
+	uint64_t light_ids[NRDDenoiser::MAX_SHADOW_LIGHTS] = {};
+	uint32_t frame_index = 0;
+	float smoothed_frame_time_ms = 1000.0f / 60.0f;
+	double last_denoise_time = 0.0;
+	LocalVector<RID> permanent_pool;
+	LocalVector<RID> transient_pool;
+	LocalVector<RID> constant_buffers;
+	uint32_t constant_buffer_size = 0;
+	RID in_normal_roughness;
+	LocalVector<RID> in_penumbra;
+	LocalVector<RID> out_shadow;
+
+	virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {
+		free_data();
+	}
+
+	virtual void free_data() override {
+		RD *rd = RD::get_singleton();
+		for (LocalVector<RID> *rids : { &permanent_pool, &transient_pool, &constant_buffers, &in_penumbra, &out_shadow }) {
+			for (const RID &rid : *rids) {
+				rd->free_rid(rid);
+			}
+			rids->clear();
+		}
+		if (in_normal_roughness.is_valid()) {
+			rd->free_rid(in_normal_roughness);
+			in_normal_roughness = RID();
+		}
+		if (instance) {
+			nrd::DestroyInstance(*instance);
+			instance = nullptr;
+		}
+		size = Size2i();
+		light_count = 0;
+		frame_index = 0;
+		smoothed_frame_time_ms = 1000.0f / 60.0f;
+		last_denoise_time = 0.0;
+	}
+
+	virtual ~NRDShadowContext() override {
+		free_data();
+	}
+};
+
 struct NRDPipeline {
 	RID shader;
 	RID pipeline;
@@ -221,11 +296,14 @@ struct NRDDenoiser::State {
 	NRDPipeline sigma_backend;
 	NRDPipeline direct_frontend; // Without the direct light signal (NRD_DIRECT_BUILT), none.
 	NRDPipeline direct_backend;
+	NRDPipeline shadow_frontend; // Without the ray traced shadows of rasterized views (NRD_SHADOW_BUILT), none.
+	NRDPipeline shadow_backend;
 	RID samplers[2]; // nrd::Sampler: NEAREST_CLAMP, LINEAR_CLAMP.
 	NRDBinaryCache cache;
 };
 
 #define RB_NRD_CONTEXT SNAME("nrd_context")
+#define RB_NRD_SHADOW_CONTEXT SNAME("nrd_shadow_context")
 
 static RD::DataFormat _rd_format(nrd::Format p_format) {
 	switch (p_format) {
@@ -354,6 +432,10 @@ static const char *NRD_SIGMA_BACKEND_NAME = "NRD SIGMA back end";
 static const char *NRD_DIRECT_FRONTEND_NAME = "NRD direct light front end";
 static const char *NRD_DIRECT_BACKEND_NAME = "NRD direct light back end";
 #endif
+#ifdef NRD_GODOT_SHADERS_RASTER_SHADOWS
+static const char *NRD_SHADOW_FRONTEND_NAME = "NRD ray traced shadows front end";
+static const char *NRD_SHADOW_BACKEND_NAME = "NRD ray traced shadows back end";
+#endif
 
 static String _pass_name(const String &p_shader_identifier) {
 	return "NRD " + p_shader_identifier.get_slicec('|', 0);
@@ -474,6 +556,10 @@ bool NRDDenoiser::is_direct_light_available() {
 	return NRD_DIRECT_BUILT;
 }
 
+bool NRDDenoiser::is_shadow_available() {
+	return NRD_SHADOW_BUILT;
+}
+
 void NRDDenoiser::get_bake_programs(LocalVector<BakeProgram> &r_programs) {
 	auto add = [&r_programs](const String &p_name, const uint8_t *p_spirv, uint64_t p_size) {
 		BakeProgram program;
@@ -492,6 +578,10 @@ void NRDDenoiser::get_bake_programs(LocalVector<BakeProgram> &r_programs) {
 #ifdef NRD_GODOT_SHADERS_DIRECT
 	add(NRD_DIRECT_FRONTEND_NAME, nrd_direct_frontend_spirv, sizeof(nrd_direct_frontend_spirv));
 	add(NRD_DIRECT_BACKEND_NAME, nrd_direct_backend_spirv, sizeof(nrd_direct_backend_spirv));
+#endif
+#ifdef NRD_GODOT_SHADERS_RASTER_SHADOWS
+	add(NRD_SHADOW_FRONTEND_NAME, nrd_shadow_frontend_spirv, sizeof(nrd_shadow_frontend_spirv));
+	add(NRD_SHADOW_BACKEND_NAME, nrd_shadow_backend_spirv, sizeof(nrd_shadow_backend_spirv));
 #endif
 
 	// Every pass denoise() dispatches: an instance's pipelines, as it makes them (no GPU work). With every denoiser the
@@ -531,6 +621,10 @@ NRDDenoiser::NRDDenoiser() {
 #else
 	WARN_PRINT("NRD: this engine was built with an NRD install made before the direct light signal's programs: rendering/pathtracing/nrd_direct_light_denoising has no effect (local lights' shadows softer). Rerun misc/scripts/install_nrd.py and rebuild the engine.");
 #endif
+#ifdef NRD_GODOT_SHADERS_RASTER_SHADOWS
+	state->shadow_frontend = _create_pipeline(state->cache, nrd_shadow_frontend_spirv, sizeof(nrd_shadow_frontend_spirv), NRD_SHADOW_FRONTEND_NAME);
+	state->shadow_backend = _create_pipeline(state->cache, nrd_shadow_backend_spirv, sizeof(nrd_shadow_backend_spirv), NRD_SHADOW_BACKEND_NAME);
+#endif
 }
 
 NRDDenoiser::~NRDDenoiser() {
@@ -538,7 +632,7 @@ NRDDenoiser::~NRDDenoiser() {
 	for (const KeyValue<String, NRDPipeline> &E : state->pipelines) {
 		rd->free_rid(E.value.shader); // Frees its pipeline too.
 	}
-	for (const RID &shader : { state->frontend.shader, state->backend.shader, state->sigma_frontend.shader, state->sigma_backend.shader, state->direct_frontend.shader, state->direct_backend.shader }) {
+	for (const RID &shader : { state->frontend.shader, state->backend.shader, state->sigma_frontend.shader, state->sigma_backend.shader, state->direct_frontend.shader, state->direct_backend.shader, state->shadow_frontend.shader, state->shadow_backend.shader }) {
 		if (shader.is_valid()) {
 			rd->free_rid(shader);
 		}
@@ -981,6 +1075,252 @@ bool NRDDenoiser::denoise(RenderSceneBuffersRD *p_render_buffers, const Paramete
 	return sigma;
 }
 
+// NRD's dispatches of p_identifiers, each in a compute list of its own (RenderingDevice's graph orders them and their
+// barriers by what each reads and writes), their resources given by p_resolve(dispatch, resource). As denoise() records its
+// own.
+template <typename Resolve>
+static bool _record_nrd_dispatches(HashMap<String, NRDPipeline> &r_pipelines, const NRDBinaryCache &p_cache, const RID *p_samplers, nrd::Instance &p_instance, const LocalVector<nrd::Identifier> &p_identifiers, LocalVector<RID> &r_constant_buffers, uint32_t p_constant_buffer_size, Resolve p_resolve) {
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	const nrd::InstanceDesc &instance_desc = *nrd::GetInstanceDesc(p_instance);
+	const nrd::LibraryDesc &library_desc = *nrd::GetLibraryDesc();
+
+	const nrd::DispatchDesc *dispatches = nullptr;
+	uint32_t dispatch_count = 0;
+	ERR_FAIL_COND_V(nrd::GetComputeDispatches(p_instance, p_identifiers.ptr(), p_identifiers.size(), dispatches, dispatch_count) != nrd::Result::SUCCESS, false);
+
+	uint32_t constant_buffer_index = 0;
+	RID constant_buffer;
+	for (uint32_t i = 0; i < dispatch_count; i++) {
+		const nrd::DispatchDesc &dispatch = dispatches[i];
+		const nrd::PipelineDesc &pipeline_desc = instance_desc.pipelines[dispatch.pipelineIndex];
+
+		const String identifier = String::utf8(pipeline_desc.shaderIdentifier);
+		NRDPipeline *pipeline = r_pipelines.getptr(identifier);
+		if (!pipeline) {
+			pipeline = &r_pipelines.insert(identifier, _create_pipeline(p_cache, (const uint8_t *)pipeline_desc.computeShaderSPIRV.bytecode, pipeline_desc.computeShaderSPIRV.size, _pass_name(identifier)))->value;
+		}
+		ERR_FAIL_COND_V(pipeline->pipeline.is_null(), false);
+
+		LocalVector<RD::Uniform> resources;
+		uint32_t resource_index = 0;
+		for (uint32_t r = 0; r < pipeline_desc.resourceRangesNum; r++) {
+			const nrd::ResourceRangeDesc &range = pipeline_desc.resourceRanges[r];
+			const bool storage = range.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE;
+			const uint32_t binding_offset = storage ? library_desc.spirvBindingOffsets.storageTextureAndBufferOffset : library_desc.spirvBindingOffsets.textureOffset;
+			for (uint32_t k = 0; k < range.descriptorsNum; k++) {
+				const nrd::ResourceDesc &resource = dispatch.resources[resource_index++];
+				const RID texture = p_resolve(dispatch, resource);
+				ERR_FAIL_COND_V_MSG(texture.is_null(), false, vformat("NRD: no texture for %s.", nrd::GetResourceTypeString(resource.type)));
+				resources.push_back(RD::Uniform(storage ? RD::UNIFORM_TYPE_IMAGE : RD::UNIFORM_TYPE_TEXTURE, binding_offset + instance_desc.resourcesBaseRegisterIndex + k, texture));
+			}
+		}
+
+		LocalVector<RD::Uniform> constants;
+		for (uint32_t s = 0; s < instance_desc.samplersNum; s++) {
+			constants.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, library_desc.spirvBindingOffsets.samplerOffset + instance_desc.samplersBaseRegisterIndex + s, p_samplers[int(instance_desc.samplers[s])]));
+		}
+		if (pipeline_desc.hasConstantData) {
+			if (constant_buffer.is_null() || !dispatch.constantBufferDataMatchesPreviousDispatch) {
+				if (constant_buffer_index == r_constant_buffers.size()) {
+					r_constant_buffers.push_back(rd->uniform_buffer_create(p_constant_buffer_size));
+				}
+				constant_buffer = r_constant_buffers[constant_buffer_index++];
+				rd->buffer_update(constant_buffer, 0, dispatch.constantBufferDataSize, dispatch.constantBufferData);
+			}
+			constants.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, library_desc.spirvBindingOffsets.constantBufferOffset + instance_desc.constantBufferRegisterIndex, constant_buffer));
+		}
+
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, pipeline->pipeline);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache_vec(pipeline->shader, instance_desc.resourcesSpaceIndex, resources), instance_desc.resourcesSpaceIndex);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache_vec(pipeline->shader, instance_desc.constantBufferAndSamplersSpaceIndex, constants), instance_desc.constantBufferAndSamplersSpaceIndex);
+		rd->compute_list_dispatch(compute_list, dispatch.gridWidth, dispatch.gridHeight, 1);
+		rd->compute_list_end();
+	}
+	return true;
+}
+
+bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const ShadowParameters &p_params) {
+	ERR_FAIL_NULL_V(p_render_buffers, false);
+	if (!NRD_SHADOW_BUILT || state->shadow_frontend.pipeline.is_null() || state->shadow_backend.pipeline.is_null()) {
+		return false;
+	}
+	ERR_FAIL_COND_V(p_params.light_count == 0 || p_params.light_count > MAX_SHADOW_LIGHTS, false);
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+
+	Ref<NRDShadowContext> context;
+	if (p_render_buffers->has_custom_data(RB_NRD_SHADOW_CONTEXT)) {
+		context = p_render_buffers->get_custom_data(RB_NRD_SHADOW_CONTEXT);
+	} else {
+		context.instantiate();
+		p_render_buffers->set_custom_data(RB_NRD_SHADOW_CONTEXT, context);
+	}
+
+	// A SIGMA per light. Another light count makes the instance again; another light in a layer restarts the accumulation
+	// (its history is another light's).
+	bool lights_changed = false;
+	if (!context->instance || context->size != p_params.size || context->light_count != p_params.light_count) {
+		context->free_data();
+		ERR_FAIL_COND_V_MSG(_create_shadow_instance(p_params.light_count, context->instance) != nrd::Result::SUCCESS, false, "NRD: could not create the ray traced shadows' instance.");
+		context->size = p_params.size;
+		context->light_count = p_params.light_count;
+
+		const nrd::InstanceDesc &instance_desc = *nrd::GetInstanceDesc(*context->instance);
+		for (uint32_t i = 0; i < instance_desc.permanentPoolSize; i++) {
+			const nrd::TextureDesc &desc = instance_desc.permanentPool[i];
+			const Size2i size = (p_params.size + Size2i(desc.downsampleFactor - 1, desc.downsampleFactor - 1)) / int(desc.downsampleFactor);
+			context->permanent_pool.push_back(_create_texture(_rd_format(desc.format), size, vformat("NRD shadows permanent %d", i)));
+		}
+		for (uint32_t i = 0; i < instance_desc.transientPoolSize; i++) {
+			const nrd::TextureDesc &desc = instance_desc.transientPool[i];
+			const Size2i size = (p_params.size + Size2i(desc.downsampleFactor - 1, desc.downsampleFactor - 1)) / int(desc.downsampleFactor);
+			context->transient_pool.push_back(_create_texture(_rd_format(desc.format), size, vformat("NRD shadows transient %d", i)));
+		}
+		context->constant_buffer_size = (instance_desc.constantBufferMaxDataSize + 15) & ~15u;
+		const RD::DataFormat normal_format = nrd::GetLibraryDesc()->normalEncoding == nrd::NormalEncoding::R10_G10_B10_A2_UNORM ? RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		context->in_normal_roughness = _create_texture(normal_format, p_params.size, "NRD shadows IN_NORMAL_ROUGHNESS");
+		for (uint32_t i = 0; i < p_params.light_count; i++) {
+			// NRDDescs.h: IN_PENUMBRA "R16f+", OUT_SHADOW_TRANSLUCENCY "R8+" (R16F here).
+			context->in_penumbra.push_back(_create_texture(RD::DATA_FORMAT_R16_SFLOAT, p_params.size, vformat("NRD shadows IN_PENUMBRA %d", i)));
+			context->out_shadow.push_back(_create_texture(RD::DATA_FORMAT_R16_SFLOAT, p_params.size, vformat("NRD shadows OUT_SHADOW_TRANSLUCENCY %d", i)));
+		}
+	}
+	for (uint32_t i = 0; i < p_params.light_count; i++) {
+		lights_changed = lights_changed || context->light_ids[i] != p_params.light_ids[i];
+		context->light_ids[i] = p_params.light_ids[i];
+	}
+
+	// The common settings, as denoise() gives them: the world moved to the camera's position, the raster velocity buffer
+	// (previous minus current UV), the time between this view's denoisings on the renderer's clock.
+	nrd::CommonSettings common;
+	_store_matrix(common.viewToClipMatrix, p_params.projection);
+	_store_matrix(common.viewToClipMatrixPrev, p_params.prev_projection);
+	Transform3D camera = p_params.cam_transform;
+	camera.origin = Vector3();
+	Transform3D prev_camera = p_params.prev_cam_transform;
+	prev_camera.origin = p_params.prev_cam_transform.origin - p_params.cam_transform.origin;
+	_store_matrix(common.worldToViewMatrix, Projection(camera.affine_inverse()));
+	_store_matrix(common.worldToViewMatrixPrev, Projection(prev_camera.affine_inverse()));
+	common.motionVectorScale[0] = 1.0f;
+	common.motionVectorScale[1] = 1.0f;
+	common.motionVectorScale[2] = 0.0f;
+	common.cameraJitter[0] = p_params.jitter.x;
+	common.cameraJitter[1] = p_params.jitter.y;
+	common.cameraJitterPrev[0] = p_params.prev_jitter.x;
+	common.cameraJitterPrev[1] = p_params.prev_jitter.y;
+	common.resourceSize[0] = common.resourceSizePrev[0] = common.rectSize[0] = common.rectSizePrev[0] = uint16_t(p_params.size.width);
+	common.resourceSize[1] = common.resourceSizePrev[1] = common.rectSize[1] = common.rectSizePrev[1] = uint16_t(p_params.size.height);
+	common.frameIndex = context->frame_index;
+	common.accumulationMode = context->frame_index == 0 ? nrd::AccumulationMode::CLEAR_AND_RESTART : ((p_params.reset || lights_changed) ? nrd::AccumulationMode::RESTART : nrd::AccumulationMode::CONTINUE);
+
+	const double now = RSG::rasterizer->get_unscaled_total_time();
+	double elapsed = now - context->last_denoise_time;
+	if (context->frame_index == 0 || elapsed <= 0.0) {
+		elapsed = RSG::rasterizer->get_unscaled_frame_delta_time();
+	}
+	context->last_denoise_time = now;
+	const float frame_time_ms = CLAMP(float(elapsed * 1000.0), 1.0f, 250.0f);
+	common.timeDeltaBetweenFrames = frame_time_ms;
+	ERR_FAIL_COND_V(nrd::SetCommonSettings(*context->instance, common) != nrd::Result::SUCCESS, false);
+
+	// SIGMA's stabilization follows the frame rate (SIGMA_DEFAULT_ACCUMULATION_TIME), as denoise() sets it for the sun.
+	if (context->frame_index > 0) {
+		const float n = (1000.0f / context->smoothed_frame_time_ms) * 0.2f;
+		context->smoothed_frame_time_ms += (frame_time_ms - context->smoothed_frame_time_ms) / (1.0f + n);
+	}
+	const float smoothed_fps = MIN(1000.0f / context->smoothed_frame_time_ms, 121.0f);
+	LocalVector<nrd::Identifier> identifiers;
+	for (uint32_t i = 0; i < p_params.light_count; i++) {
+		nrd::SigmaSettings sigma_settings;
+		if (p_params.directional[i]) {
+			const Vector3 to_light = p_params.directions[i].normalized();
+			sigma_settings.lightDirection[0] = to_light.x;
+			sigma_settings.lightDirection[1] = to_light.y;
+			sigma_settings.lightDirection[2] = to_light.z;
+		}
+		sigma_settings.maxStabilizedFrameNum = MIN(nrd::GetMaxAccumulatedFrameNum(nrd::SIGMA_DEFAULT_ACCUMULATION_TIME, smoothed_fps), nrd::SIGMA_MAX_HISTORY_FRAME_NUM);
+		const nrd::Identifier identifier = nrd::Identifier(NRD_SHADOW_IDENTIFIER_BASE + i);
+		ERR_FAIL_COND_V(nrd::SetDenoiserSettings(*context->instance, identifier, &sigma_settings) != nrd::Result::SUCCESS, false);
+		identifiers.push_back(identifier);
+	}
+
+	const uint32_t groups_x = (p_params.size.width + 7) / 8;
+	const uint32_t groups_y = (p_params.size.height + 7) / 8;
+	struct {
+		uint32_t size[2];
+		uint32_t layer;
+		uint32_t write_guides;
+	} push_constant = {};
+	push_constant.size[0] = p_params.size.width;
+	push_constant.size[1] = p_params.size.height;
+
+	// Front end: each light's penumbra, and the shared guides with the first.
+	for (uint32_t i = 0; i < p_params.light_count; i++) {
+		push_constant.layer = i;
+		push_constant.write_guides = i == 0 ? 1 : 0;
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, state->shadow_frontend.pipeline);
+		rd->compute_list_bind_uniform_set(compute_list,
+				uniform_set_cache->get_cache(state->shadow_frontend.shader, 0,
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_params.penumbra),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_params.normal_roughness),
+						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, context->in_penumbra[i]),
+						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, context->in_normal_roughness)),
+				0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
+		rd->compute_list_dispatch(compute_list, groups_x, groups_y, 1);
+		rd->compute_list_end();
+	}
+
+	const bool recorded = _record_nrd_dispatches(state->pipelines, state->cache, state->samplers, *context->instance, identifiers, context->constant_buffers, context->constant_buffer_size,
+			[&](const nrd::DispatchDesc &p_dispatch, const nrd::ResourceDesc &p_resource) -> RID {
+				const uint32_t light = uint32_t(p_dispatch.identifier) - NRD_SHADOW_IDENTIFIER_BASE;
+				switch (p_resource.type) {
+					case nrd::ResourceType::IN_MV:
+						return p_params.motion_vectors;
+					case nrd::ResourceType::IN_NORMAL_ROUGHNESS:
+						return context->in_normal_roughness;
+					case nrd::ResourceType::IN_VIEWZ:
+						return p_params.view_z;
+					case nrd::ResourceType::IN_PENUMBRA:
+						return light < context->in_penumbra.size() ? context->in_penumbra[light] : RID();
+					case nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY:
+						return light < context->out_shadow.size() ? context->out_shadow[light] : RID();
+					case nrd::ResourceType::TRANSIENT_POOL:
+						return context->transient_pool[p_resource.indexInPool];
+					case nrd::ResourceType::PERMANENT_POOL:
+						return context->permanent_pool[p_resource.indexInPool];
+					default:
+						ERR_PRINT(vformat("NRD: unexpected resource %s.", nrd::GetResourceTypeString(p_resource.type)));
+						return RID();
+				}
+			});
+	if (!recorded) {
+		return false;
+	}
+
+	// Back end: each light's denoised shadow into its layer of the mask.
+	for (uint32_t i = 0; i < p_params.light_count; i++) {
+		push_constant.layer = i;
+		push_constant.write_guides = 0;
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, state->shadow_backend.pipeline);
+		rd->compute_list_bind_uniform_set(compute_list,
+				uniform_set_cache->get_cache(state->shadow_backend.shader, 0,
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, context->out_shadow[i]),
+						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_params.mask)),
+				0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
+		rd->compute_list_dispatch(compute_list, groups_x, groups_y, 1);
+		rd->compute_list_end();
+	}
+
+	context->frame_index++;
+	return true;
+}
+
 } // namespace RendererRD
 
 #else // !NRD_DENOISER_ENABLED
@@ -1004,6 +1344,14 @@ bool NRDDenoiser::is_direct_light_available() {
 void NRDDenoiser::get_bake_programs(LocalVector<BakeProgram> &r_programs) {}
 
 bool NRDDenoiser::denoise(RenderSceneBuffersRD *p_render_buffers, const Parameters &p_params) {
+	return false;
+}
+
+bool NRDDenoiser::is_shadow_available() {
+	return false;
+}
+
+bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const ShadowParameters &p_params) {
 	return false;
 }
 

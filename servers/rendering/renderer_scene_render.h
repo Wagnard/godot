@@ -280,6 +280,9 @@ public:
 	// asks for it, and the path tracer has a pipeline it can trace with, or the view, never drawn yet, draws its
 	// background only until then. Otherwise it is rasterized.
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const { return false; }
+	// The view of p_render_buffers is rasterized and traces its directional lights' shadows through an acceleration
+	// structure (ray traced shadows): the scene cull collects the instances of that structure, as for a path traced view.
+	virtual bool raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const { return false; }
 
 	// Adjustment
 	void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction);

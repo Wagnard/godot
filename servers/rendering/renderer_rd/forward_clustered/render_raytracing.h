@@ -901,6 +901,8 @@ struct RTViewportState {
 	RID scene_uniform_set;
 	// The view's parameters of the volumetric fog's ray queries (RTFogShadows, rendering/pathtracing/volumetric_fog_shadows).
 	RID fog_shadows_params_buffer;
+	// The view's parameters of its ray traced shadows mask when it is rasterized (RTRasterShadows).
+	RID raster_shadows_params_buffer;
 	// rendering/pathtracing/shadow_groups: the last TLAS's shadow groups, which give each light its shadow rays' mask.
 	RTShadowGroups shadow_groups;
 	String shadow_groups_description; // The last one printed (--verbose).
@@ -1118,6 +1120,16 @@ class RenderRaytracing {
 	LocalVector<uint32_t> merged_displaced_records; // This build's records of merged MultiMeshes displaced by vertex().
 	void _annotate_dynamic_geometry(const LocalVector<RID> &p_built, const LocalVector<RID> &p_refit);
 	LocalVector<RD::Uniform> _displace_frame_uniforms(RID p_job_buffer);
+	// The scene data the displacement and opacity micromap passes run vertex() with (its camera, time, viewport): the
+	// view's. Unset, scene_state.uniform_buffers[0], which a path traced view sets up first; a rasterized view's index 0
+	// may be another pass' (SDFGI's region passes take the first ones when the camera moves), so its ray traced
+	// shadows pass the view's own (set_displace_scene_data()).
+	RID displace_scene_data;
+
+public:
+	void set_displace_scene_data(RID p_uniform_buffer) { displace_scene_data = p_uniform_buffer; }
+
+private:
 	void _displace_merged_multimeshes();
 
 	// The volumetric fog applied over the traced color.
@@ -1445,7 +1457,10 @@ public:
 	// The variant p_render_buffers' view built its last TLAS for; false when it has no path tracing state.
 	bool get_viewport_traced_rt_flags(RenderSceneBuffersRD *p_render_buffers, uint32_t &r_rt_flags) const;
 
-	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags);
+	// p_shadows_only: for the ray queries of a rasterized view's ray traced shadows (RTRasterShadows), which use no hit
+	// group: every material counts as ready (none is requested, none waited for), procedural geometry is left out (a ray
+	// query cannot run its intersection code), and the view does not count as traced with p_rt_flags.
+	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_shadows_only = false);
 	// Queues the hit groups of these materials' shaders (duplicates and freed materials allowed), whether or not their
 	// instances are in a TLAS yet: compiled by the next pipeline build.
 	void precache_hit_groups(const LocalVector<RID> &p_materials);

@@ -3588,6 +3588,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// RT: build wider AABB cull volume for TLAS and light gathering.
 	// The same test as the path tracer's own (RenderForwardClusteredPT::_render_scene()): reflection probes are rasterized.
 	cull.rt_enabled = p_reflection_probe.is_null() && scene_render->pathtracing_is_used(p_environment, p_viewport, p_render_buffers);
+	// A rasterized view tracing its lights' shadows: the same instances (the shadow casters out of view included). Its
+	// shadow maps are still rendered: the transparent pass and the volumetric fog read them.
+	const bool raster_rt_shadows = !cull.rt_enabled && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->raster_rt_shadows_is_used(p_environment, p_viewport, p_render_buffers);
+	cull.rt_enabled = cull.rt_enabled || raster_rt_shadows;
 	if (cull.rt_enabled) {
 		float z_far = p_camera_data->main_projection.get_z_far();
 		Vector3 cam_origin = p_camera_data->main_transform.origin;
@@ -3601,7 +3605,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	// A path traced view traces its shadows, its transparent pass's too: only the volumetric fog reads shadow maps then,
 	// those of the lights it scatters (volumetric fog energy), within its length.
-	const bool rt_shadow_maps_for_fog_only = cull.rt_enabled && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->environment_pathtracing_replaces_shadow_maps(p_environment);
+	const bool rt_shadow_maps_for_fog_only = cull.rt_enabled && !raster_rt_shadows && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->environment_pathtracing_replaces_shadow_maps(p_environment);
 	// The fog reads none either when it traces its lights' shadows (rendering/pathtracing/volumetric_fog_shadows).
 	const bool rt_volumetric_fog = rt_shadow_maps_for_fog_only && scene_render->environment_get_volumetric_fog_enabled(p_environment) && !scene_render->environment_pathtracing_fog_traces_shadows(p_environment);
 	// The fog's froxels reach this view depth, and this distance from the camera at the frustum's corners.

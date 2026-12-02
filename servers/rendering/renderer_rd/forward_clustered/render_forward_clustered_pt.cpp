@@ -94,6 +94,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// hit groups queued above.
 		_rt_publish_pending_hit_groups();
 	}
+	raster_rt_shadow_mask = RID();
+	// A rasterized view tracing its directional lights' shadows (raster_rt_shadows_is_used(), which the scene cull asked
+	// too: the TLAS instances are collected) keeps the acceleration structures and its ray tracing state.
+	const bool raster_rt_shadows = !use_rt && !wants_rt && !is_reflection_probe && rb_data.is_valid() && p_render_data->rt_instances &&
+			_raster_rt_shadows_wanted(p_render_data->environment, p_render_data->viewport, rb) && _setup_rt(false);
+	p_render_data->raster_rt_shadows = raster_rt_shadows;
 	if (!use_rt) {
 		_age_out_motion_vectors(p_render_data);
 
@@ -107,7 +113,8 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			rb_data->set_single_sample(false);
 			if (waits_for_rt) {
 				// Kept for the frames it traces again: its state (the variant it traced with) and its denoiser's textures.
-			} else if (raytracing && keep_caches) {
+			} else if (raytracing && (keep_caches || raster_rt_shadows)) {
+				// The ray traced shadows build the view's TLAS in its state.
 				if (raytracing->dlss_rr_has_buffers(rb.ptr())) {
 					raytracing->dlss_rr_free_buffers(rb.ptr());
 				}
@@ -1229,6 +1236,52 @@ bool RenderForwardClusteredPT::_pathtracing_is_wanted(RID p_env, RID p_viewport)
 			(p_viewport.is_null() || RSG::viewport->viewport_get_use_pathtracing(p_viewport));
 }
 
+bool RenderForwardClusteredPT::_raster_rt_shadows_wanted(RID p_env, RID p_viewport, const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	if (!raster_rt_shadows_enabled || p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED) || p_render_buffers->get_view_count() != 1) {
+		return false;
+	}
+	// The TLAS is the path tracer's (RenderRaytracing, SceneShaderRaytracing's material slots and displacement programs).
+	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) || !RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		return false;
+	}
+	// A view that wants path tracing traces its shadows with it, or waits for it rasterized as without this.
+	return !_pathtracing_is_wanted(p_env, p_viewport);
+}
+
+bool RenderForwardClusteredPT::raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const {
+	return _raster_rt_shadows_wanted(p_env, p_viewport, p_render_buffers);
+}
+
+RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) {
+	if (!raytracing || !p_render_data->rt_instances) {
+		return RID();
+	}
+	if (!raster_shadows) {
+		raster_shadows = memnew(RTRasterShadows);
+		raster_shadows->initialize();
+	}
+	if (!raster_shadows->is_supported()) {
+		return RID();
+	}
+	// SIGMA denoises soft shadows where NRD is installed with their programs (the path tracer's denoiser, made at its
+	// first use).
+	if (!nrd_denoiser && RendererRD::NRDDenoiser::is_shadow_available()) {
+		nrd_denoiser = memnew(RendererRD::NRDDenoiser);
+	}
+	RENDER_TIMESTAMP("Build Acceleration Structures");
+	// The displacement passes run vertex() with this view's scene data (its camera, time). The raster render's first
+	// scene data are not necessarily the view's: when the camera moves, SDFGI's region passes (_update_sdfgi(), at the
+	// start of the render) take the first ones, and the grass and leaves whose vertex() reads the camera were displaced
+	// for SDFGI's orthographic camera on those frames (their shadows came and went by whole blocks, 2026-12-02).
+	const Size2i screen_size = p_render_data->render_buffers->get_internal_size();
+	const uint32_t scene_data_index = _setup_environment(p_render_data, false, screen_size, screen_size, Color(), false);
+	raytracing->set_displace_scene_data(scene_state.uniform_buffers[scene_data_index]);
+	RTViewportState *state = raytracing->build_tlas(p_render_data, SceneShaderRaytracing::RT_FLAG_NONE, true);
+	raytracing->set_displace_scene_data(RID());
+	RENDER_TIMESTAMP("Trace Shadows");
+	return raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser);
+}
+
 bool RenderForwardClusteredPT::pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const {
 	if (!_pathtracing_is_wanted(p_env, p_viewport)) {
 		return false;
@@ -1325,7 +1378,7 @@ bool RenderForwardClusteredPT::environment_pathtracing_fog_traces_shadows(RID p_
 	return environment_pathtracing_replaces_shadow_maps(p_env) && fog_shadows && fog_shadows->is_supported() && RTFogShadows::is_enabled();
 }
 
-bool RenderForwardClusteredPT::_setup_rt() {
+bool RenderForwardClusteredPT::_setup_rt(bool p_path_tracing) {
 	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE)) {
 		WARN_PRINT_ONCE("Raytracing not supported on this device.");
 		return false;
@@ -1346,7 +1399,11 @@ bool RenderForwardClusteredPT::_setup_rt() {
 		// shader baker's binaries to be found on a player's.
 		// Its probe's base builds on RenderingCompilationPool: usable until it fails (SceneShaderRaytracing::is_usable(),
 		// which reports it), the views rasterized meanwhile as while their own variant builds.
-		raytracing->shader->init(rt_defines);
+		// Only once a view path traces: the ray traced shadows of rasterized views need the acceleration structures, not
+		// the pipelines.
+		raytracing->shader->init(rt_defines, p_path_tracing);
+	} else if (p_path_tracing) {
+		raytracing->shader->start_probe();
 	}
 
 	return raytracing->get_shader()->is_usable();
@@ -1641,6 +1698,9 @@ RenderForwardClusteredPT::~RenderForwardClusteredPT() {
 	}
 	if (fog_shadows) {
 		memdelete(fog_shadows);
+	}
+	if (raster_shadows) {
+		memdelete(raster_shadows);
 	}
 	if (pt_probes) {
 		memdelete(pt_probes);

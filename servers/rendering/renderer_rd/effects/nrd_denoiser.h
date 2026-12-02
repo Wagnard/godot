@@ -86,7 +86,40 @@ public:
 		RID direct;
 	};
 
+	// The ray traced shadows of a rasterized view (RTRasterShadows): one SIGMA per light (NRD's README: "SIGMA ... can be
+	// used to denoise ... shadows" per light), sharing the view's guides. Its own instance and history, apart from the path
+	// tracer's denoisers.
+	static constexpr uint32_t MAX_SHADOW_LIGHTS = 8;
+	struct ShadowParameters {
+		RID penumbra; // RG16F 2D array, a layer per light: the distance to the occluder, tan() of the light's angular radius.
+		RID normal_roughness; // RGBA16F: world space normal, linear roughness.
+		RID view_z; // R32F view depth, past the denoising range where nothing was drawn.
+		RID motion_vectors; // RG16F, previous minus current UV (the raster velocity buffer).
+		RID mask; // R8 2D array, a layer per light: receives the denoised shadows (1 lit).
+		Size2i size;
+
+		// As Parameters.
+		Projection projection;
+		Projection prev_projection;
+		Transform3D cam_transform;
+		Transform3D prev_cam_transform;
+		Vector2 jitter;
+		Vector2 prev_jitter;
+		bool reset = false;
+
+		uint32_t light_count = 0; // At most MAX_SHADOW_LIGHTS.
+		// Per light, in layer order: what identifies it from frame to frame (its light instance), whether it is
+		// directional, and then the direction towards it (world space; SIGMA's lightDirection is "needed only for
+		// directional light sources").
+		uint64_t light_ids[MAX_SHADOW_LIGHTS] = {};
+		bool directional[MAX_SHADOW_LIGHTS] = {};
+		Vector3 directions[MAX_SHADOW_LIGHTS];
+	};
+
 	static bool is_available();
+	// Whether the ray traced shadows of rasterized views can be denoised: NRD installed with their front and back end
+	// (install_nrd.py revision 3).
+	static bool is_shadow_available();
 	// Whether SIGMA can denoise the sun's shadow: NRD installed with its front and back end (install_nrd.py).
 	static bool is_sigma_available();
 	// Whether the direct light signal can be denoised: NRD installed with its front and back end (install_nrd.py revision 2).
@@ -109,6 +142,9 @@ public:
 	// Denoises p_params.diffuse and specular, and the sun's shadow into p_params.sun, keeping its history in p_render_buffers.
 	// Returns whether the sun's shadow was denoised (its texture's alpha is then the shadow, else still the distance).
 	bool denoise(RenderSceneBuffersRD *p_render_buffers, const Parameters &p_params);
+	// Denoises p_params.penumbra's layers into p_params.mask's, keeping their history in p_render_buffers. False when it
+	// could not (the mask is then left as it was).
+	bool denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const ShadowParameters &p_params);
 
 	NRDDenoiser();
 	~NRDDenoiser();

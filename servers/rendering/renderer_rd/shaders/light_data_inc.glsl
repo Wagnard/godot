@@ -20,7 +20,10 @@ struct LightData { //this structure needs to be as packed as possible
 
 	float specular_amount;
 	float shadow_opacity;
-	float pad[2];
+	// Its layer of the traced shadow mask of a rasterized view (rt_shadow_mask), read in place of its shadow map by the
+	// opaque passes; 0xFFFFFFFF without one.
+	uint rt_shadow_index;
+	float pad;
 
 	vec4 atlas_rect; // rect in the shadow atlas
 	mat4 shadow_matrix;
@@ -93,4 +96,10 @@ struct DirectionalLightData {
 	// View space position (w = 1) to the projector's UV: (dot(projector_uv_x, p), dot(projector_uv_y, p)).
 	vec4 projector_uv_x;
 	vec4 projector_uv_y;
+	// Its layer of the traced shadow mask of a rasterized view (rt_shadow_mask), read in place of the shadow cascades;
+	// 0xFFFFFFFF without one.
+	uint rt_shadow_index;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 };

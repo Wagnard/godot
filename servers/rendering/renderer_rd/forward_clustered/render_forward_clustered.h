@@ -553,6 +553,9 @@ protected:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS = (1 << 4),
 		// The path tracer's transparent pass reads front_layer_reflection in place of SSR.
 		SCREEN_SPACE_EFFECTS_FLAGS_FRONT_LAYER_REFLECTION = (1 << 5),
+		// The opaque passes read the traced shadow mask (rt_shadow_mask) in place of the traced lights' shadow maps; the
+		// others (the transparent pass) keep the shadow maps, as in HDRP and URP.
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK = (1 << 6),
 	};
 
 	struct SceneState {
@@ -761,6 +764,17 @@ protected:
 	RID rt_shadow_tlas;
 	RID rt_shadow_geometry_buffer;
 	RID rt_shadow_material_buffer;
+
+	// Ray traced shadows of rasterized views (rendering/lights_and_shadows/ray_traced_shadows/enabled, read at startup;
+	// GODOT_RT_RASTER_SHADOWS=0|1 overrides it), on a device that can path trace: the scene shader
+	// declares rt_shadow_mask (RT_RASTER_SHADOWS) and reads it in place of the cascades of the directional lights given a
+	// layer (DirectionalLightData::rt_shadow_index). The mask is traced after the depth pre-pass by
+	// _render_raster_rt_shadow_mask(), which the path tracing renderer implements.
+	bool raster_rt_shadows_enabled = false;
+	// This frame's mask, bound to the opaque pass (white for the others, the transparent pass among them).
+	RID raster_rt_shadow_mask;
+	// p_normal_roughness: the depth pre-pass' normal and roughness (normal_roughness_buffer).
+	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) { return RID(); }
 
 	bool preserve_front_facing_when_mirrored = false; // rendering/shading/overrides/preserve_front_facing_when_mirrored, read on startup.
 

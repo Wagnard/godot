@@ -862,6 +862,7 @@ public:
 	RID debug_shadow_splits_material;
 	RID default_shader_rd;
 	RID raygen_shader_version;
+	bool probe_started = false;
 	RID default_shader_sdfgi_rd;
 
 	RID default_vec4_xform_buffer;
@@ -884,7 +885,11 @@ public:
 
 	~SceneShaderRaytracing();
 
-	void init(const String p_defines);
+	// p_start_probe: build the probe's base now (path tracing wanted); otherwise only once start_probe() is called (the
+	// acceleration structures of the ray traced shadows of rasterized views need none of the pipelines).
+	void init(const String p_defines, bool p_start_probe = true);
+	// Builds the probe's base (RT_FLAG_NONE), which decides is_usable(), once.
+	void start_probe();
 	// False when the base ray tracing pipeline could not be built (shader translation or pipeline creation failed):
 	// the path tracer then stays off and the views are rasterized. True while init()'s probe still builds.
 	bool is_usable() const { return usable_state != UsableState::UNUSABLE; }

@@ -276,6 +276,9 @@ void RenderRaytracing::_free_viewport_state_internal(RTViewportState *p_state) {
 	if (p_state->fog_shadows_params_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(p_state->fog_shadows_params_buffer);
 	}
+	if (p_state->raster_shadows_params_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_state->raster_shadows_params_buffer);
+	}
 	if (p_state->decal_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(p_state->decal_buffer);
 	}
@@ -2481,7 +2484,7 @@ LocalVector<RD::Uniform> RenderRaytracing::_displace_frame_uniforms(RID p_job_bu
 		RD::Uniform u;
 		u.binding = 2;
 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-		u.append_id(owner->scene_state.uniform_buffers[0]);
+		u.append_id(displace_scene_data.is_valid() ? displace_scene_data : owner->scene_state.uniform_buffers[0]);
 		frame_uniforms.push_back(u);
 	}
 	{
@@ -3579,6 +3582,10 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			}
 
 			RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton();
+			// The textures the cut-out reads (rt_alpha_dependencies()): with exactly one 2D texture and no hint_alpha one,
+			// that texture is the alpha the ray query alpha test samples (below).
+			uint32_t alpha_texture_count = 0;
+			uint32_t alpha_texture_idx = 0;
 			for (int ti = 0; ti < cse->texture_uniforms.size(); ti++) {
 				const SceneShaderRaytracing::TextureUniformInfo &tui = cse->texture_uniforms[ti];
 				BindlessBlock *table = tui.is_array ? bindless_array_block : bindless_block;
@@ -3639,6 +3646,8 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					// The texture itself, not its slot: texture streaming replaces a texture's RD texture at each mip change,
 					// and the cut-out is baked again from the new level.
 					alpha_key_add(bound_rd.get_id());
+					alpha_texture_count++;
+					alpha_texture_idx = tui.is_array ? UINT32_MAX : bindless_idx;
 				}
 
 				if (tui.buffer_offset + 4 <= cse->uniform_total_size) {
@@ -3653,6 +3662,13 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				uint32_t alpha_idx = 0;
 				memcpy(&alpha_idx, ubo_data.ptr() + cse->alpha_texture_buffer_offset, 4);
 				mat.albedo_texture_idx = alpha_idx;
+			} else if (cse->uses_alpha_clip && alpha_texture_count == 1 && alpha_texture_idx != UINT32_MAX) {
+				// Otherwise, a cut-out that reads one 2D texture (godot3d's leaves: ALPHA = texture(albedo_texture, UV).a): that
+				// texture, as hint_alpha would name it. Where the surface has no opacity micromap (one still baking, a LOD
+				// switched to, a cut-out that cannot be baked), the ray queries' alpha test then follows its alpha instead of
+				// the default white texture's, which shadowed with whole leaf cards. Its UV and threshold are the default
+				// material's (UV, 0.5): what the cut-out does to them is the micromap's job.
+				mat.albedo_texture_idx = alpha_texture_idx;
 			}
 
 			// Try the suballoc pool first. Common materials (UBO <= slot size)
@@ -4915,7 +4931,7 @@ static RT_TlasExpandParticles _particles_expand_data(const RenderingBillboard::S
 	return data;
 }
 
-RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags) {
+RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_shadows_only) {
 	// Before any early return: no surface counts as peeled by a build that put nothing in the TLAS.
 	tlas_build_serial++;
 	if (!p_render_data || !p_render_data->rt_instances) {
@@ -4940,9 +4956,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	// Marks the bundle used (its base is built: the caller traces only with a ready variant); live_ready_mask drives TLAS
 	// inclusion below.
 	SceneShaderRaytracing *rt_shader_singleton = SceneShaderRaytracing::get_singleton();
-	rt_shader_singleton->ensure_pipeline_bundle(p_rt_flags);
-	state->traced_rt_flags = p_rt_flags;
-	state->has_traced = true;
+	if (!p_shadows_only) {
+		rt_shader_singleton->ensure_pipeline_bundle(p_rt_flags);
+		state->traced_rt_flags = p_rt_flags;
+		state->has_traced = true;
+	}
 
 	render_info_counters = RenderInfoCounters();
 	merged_displaced_records.clear();
@@ -5031,7 +5049,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 #endif
 	};
 	// rendering/pathtracing/shadow_groups (RT_SHADOW_GROUPS): the instances that cast shadows on SELF_SHADOWING ones only.
-	const bool shadow_groups = p_rt_flags & SceneShaderRaytracing::RT_FLAG_SHADOW_GROUPS;
+	// The ray traced shadows of a rasterized view (p_shadows_only) always take them: they stand in for shadow maps, which
+	// honor Light3D.shadow_caster_mask.
+	const bool shadow_groups = (p_rt_flags & SceneShaderRaytracing::RT_FLAG_SHADOW_GROUPS) || p_shadows_only;
 	auto shadow_group_flags = [shadow_groups](const RenderGeometryInstanceBase *p_instance) -> uint32_t {
 		if (!p_instance->rt_self_shadowing || !p_instance->rt_shadow_caster) {
 			return 0;
@@ -5117,6 +5137,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				continue;
 			}
 
+			if (p_shadows_only) {
+				// A ray query cannot run its intersection code: it casts no ray traced shadow.
+				continue;
+			}
 			uint32_t hg_index = rt_shader->register_procedural_shader(shader_id, proc_material_rid);
 			if (hg_index == 0) {
 				continue;
@@ -5257,7 +5281,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 
 				bool mm_material_ready = true;
-				if (mat_data->rt_sbt_offset > 0 &&
+				if (mat_data->rt_sbt_offset > 0 && !p_shadows_only &&
 						!rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 					if (rt_shader_singleton->is_hg_failed_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 						mat_data = _failed_hit_group_material(mat_data, mm_surf->shader);
@@ -5515,7 +5539,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 
 				bool material_ready = true;
-				if (mat_data->rt_sbt_offset > 0 && !rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
+				if (mat_data->rt_sbt_offset > 0 && !p_shadows_only && !rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 					if (rt_shader_singleton->is_hg_failed_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 						mat_data = _failed_hit_group_material(mat_data, part_surf->shader);
 					} else {
@@ -5677,7 +5701,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			// Not the stand-in of a hit group still compiling: its cut-out may be baked.
 			bool material_ready = true;
 
-			if (mat_data->rt_sbt_offset > 0 &&
+			if (mat_data->rt_sbt_offset > 0 && !p_shadows_only &&
 					!rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 				if (rt_shader_singleton->is_hg_failed_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 					// Failed to compile for this variant: as a shader no hit group can run (above), never waited for.
@@ -6201,15 +6225,23 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	if (shadow_groups || !caster_mask_warned) {
 		LocalVector<uint32_t> caster_masks;
 		RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
-		for (const PagedArray<RID> *lights : { p_render_data->lights, p_render_data->rt_lights }) {
-			for (uint32_t li = 0; lights && li < (uint32_t)lights->size(); li++) {
-				const RID base = light_storage->light_instance_get_base_light((*lights)[li]);
-				if (!light_storage->light_has_path_traced_shadow(base)) {
-					continue;
-				}
-				const uint32_t caster_mask = light_storage->light_get_shadow_caster_mask(base) & RT_LAYER_MASK_ALL;
-				if (!caster_masks.has(caster_mask)) {
-					caster_masks.push_back(caster_mask);
+		auto add_caster_mask = [&](RID p_light_instance) {
+			const uint32_t caster_mask = light_storage->light_get_shadow_caster_mask(light_storage->light_instance_get_base_light(p_light_instance)) & RT_LAYER_MASK_ALL;
+			if (!caster_masks.has(caster_mask)) {
+				caster_masks.push_back(caster_mask);
+			}
+		};
+		if (p_shadows_only) {
+			// The lights whose shadows the rasterized view traces (LightStorage::update_light_buffers()).
+			for (const RID &light_instance : p_render_data->raster_rt_shadow_lights) {
+				add_caster_mask(light_instance);
+			}
+		} else {
+			for (const PagedArray<RID> *lights : { p_render_data->lights, p_render_data->rt_lights }) {
+				for (uint32_t li = 0; lights && li < (uint32_t)lights->size(); li++) {
+					if (light_storage->light_has_path_traced_shadow(light_storage->light_instance_get_base_light((*lights)[li]))) {
+						add_caster_mask((*lights)[li]);
+					}
 				}
 			}
 		}

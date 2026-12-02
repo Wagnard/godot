@@ -269,6 +269,7 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS (1 << 4)
 #define SCREEN_SPACE_EFFECTS_FLAGS_FRONT_LAYER_REFLECTION (1 << 5)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK (1 << 6)
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
@@ -633,6 +634,12 @@ layout(set = 1, binding = 35) uniform texture2D ssr_buffer;
 layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
+
+#ifdef RT_RASTER_SHADOWS
+// The traced shadows of a rasterized view's directional lights, one layer per light (DirectionalLightData::rt_shadow_index),
+// at the internal resolution: 1 lit, 0 shadowed.
+layout(set = 1, binding = 47) uniform texture2DArray rt_shadow_mask;
+#endif
 
 // The projector of the directional light whose projector_enabled is set (white when none).
 layout(set = 1, binding = 42) uniform texture2D directional_light_projector;
