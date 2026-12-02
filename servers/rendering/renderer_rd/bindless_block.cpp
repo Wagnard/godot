@@ -47,8 +47,10 @@ void BindlessBlock::begin_frame() {
 		return;
 	}
 
-	bool set_valid = uniform_set.is_valid() && rd->uniform_set_is_valid(uniform_set);
-	if (set_valid) {
+	// Nothing to do while the set is valid, or was never made: a block only read through its secondary sets (the ray
+	// traced shadows of rasterized views, the displacement passes) has no set of its own, and counting that as an
+	// invalidation changed the version every frame, which made every secondary set again every frame.
+	if (uniform_set.is_null() || rd->uniform_set_is_valid(uniform_set)) {
 		return;
 	}
 

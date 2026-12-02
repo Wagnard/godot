@@ -1402,6 +1402,28 @@ private:
 	// Frees the entries no frame used for a while (all of them with p_all).
 	void _omm_evict(bool p_all);
 	RTMaterialData *process_material(RID p_material_rid, uint16_t p_material_invalidation_counter);
+	// What process_material() reads from a BaseMaterial3D's generated code (switches compiled into it, not parameters),
+	// found once per code (its MD5, MaterialStorage::Shader::code_rt_hash): searching the code took the render thread
+	// String::find() time every frame for the materials rebuilt every frame (a parameter set every frame).
+	enum BaseCodeFeature : uint32_t {
+		BASE_CODE_UNSHADED = 1 << 0,
+		BASE_CODE_AO_TEXTURE = 1 << 1,
+		BASE_CODE_AO_ORM = 1 << 2,
+		BASE_CODE_ANISOTROPIC_FILTER = 1 << 3,
+		BASE_CODE_VERTEX_COLOR_ALBEDO = 1 << 4,
+		BASE_CODE_VERTEX_COLOR_SRGB = 1 << 5,
+		BASE_CODE_SPECULAR_DISABLED = 1 << 6,
+		BASE_CODE_BACKLIGHT = 1 << 7,
+		BASE_CODE_UV1_TRIPLANAR = 1 << 8,
+		BASE_CODE_UV1_WORLD_TRIPLANAR = 1 << 9,
+	};
+	struct BaseCodeFeatures {
+		uint64_t hash_b = 0;
+		uint32_t flags = 0;
+		uint32_t roughness_channel = 0; // RT_TEXTURE_CHANNEL_*.
+	};
+	HashMap<uint64_t, BaseCodeFeatures> base_code_features;
+	const BaseCodeFeatures &_get_base_code_features(RID p_material);
 	// rendering/pathtracing/opacity_micromaps, on a device that has them.
 	static bool _omm_enabled();
 	// The material a surface is traced with while its custom shader's hit group compiles, or null to leave it out.

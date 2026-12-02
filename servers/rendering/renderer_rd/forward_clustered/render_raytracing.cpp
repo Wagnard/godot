@@ -2406,7 +2406,6 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 	RD::get_singleton()->draw_command_begin_label("RT Displace Surfaces");
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	RID bound_pipeline;
-	LocalVector<RID> job_sets;
 	for (uint32_t i = 0; i < jobs.size(); i++) {
 		const Job &job = jobs[i];
 		if (job.pipeline != bound_pipeline) {
@@ -2426,9 +2425,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		RD::Uniform guard_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, displace_guard_buffer);
 		RD::Uniform deformed(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, job.deformed_vb.is_valid() ? job.deformed_vb : lod_view_dummy_buffer);
 		RD::Uniform deformed_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, job.deformed_prev_vb.is_valid() ? job.deformed_prev_vb : lod_view_dummy_buffer);
-		const RID job_set = rd->uniform_set_create(Vector<RD::Uniform>{ output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous }, job.shader, 3, /*p_linear_pool=*/true);
+		// The same buffers every frame for a surface: cached (UniformSetCacheRD drops a set when one of its resources is
+		// freed). Created and freed each frame, the sets cost the render thread ~2 ms at godot3d's Mir (D3D12).
+		const RID job_set = UniformSetCacheRD::get_singleton()->get_cache(job.shader, 3, output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous);
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
-		job_sets.push_back(job_set);
 		if (job.blas_positions.is_valid()) {
 			guard_handles[i] = job.handle;
 		}
@@ -2438,9 +2438,6 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		_rt_dispatch_linear(rd, compute_list, job.vertex_count);
 	}
 	rd->compute_list_end();
-	for (const RID &job_set : job_sets) {
-		rd->free_rid(job_set);
-	}
 	if (!guard_handles.is_empty()) {
 		// Read when the GPU is done with the frame, without waiting for it.
 		displace_guard_serial++;
@@ -3067,7 +3064,6 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 	rd->draw_command_begin_label("RT Displace MultiMeshes");
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	RID bound_pipeline;
-	LocalVector<RID> job_sets;
 	for (uint32_t i = 0; i < jobs.size(); i++) {
 		const Job &job = jobs[i];
 		const MMDisplaceRequest &request = *job.request;
@@ -3090,18 +3086,15 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		RD::Uniform guard_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, displace_dummy_buffer);
 		RD::Uniform deformed(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, lod_view_dummy_buffer);
 		RD::Uniform deformed_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, lod_view_dummy_buffer);
-		const RID job_set = rd->uniform_set_create(Vector<RD::Uniform>{ output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous }, job.shader, 3, /*p_linear_pool=*/true);
+		// Cached, as _displace_surfaces()'s: the same buffers every frame for a merged MultiMesh.
+		const RID job_set = UniformSetCacheRD::get_singleton()->get_cache(job.shader, 3, output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous);
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
-		job_sets.push_back(job_set);
 
 		const uint32_t push_constant[4] = { i, 0, 0, 0 };
 		rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
 		_rt_dispatch_linear(rd, compute_list, request.mm_count * request.vertex_count);
 	}
 	rd->compute_list_end();
-	for (const RID &job_set : job_sets) {
-		rd->free_rid(job_set);
-	}
 	rd->draw_command_end_label();
 }
 
@@ -3279,6 +3272,62 @@ static_assert(int(RT_MAT_SPECULAR_SCHLICK_GGX) == int(SceneShaderForwardClustere
 				int(RT_MAT_SPECULAR_TOON) == int(SceneShaderForwardClustered::ShaderData::SPECULAR_TOON) &&
 				int(RT_MAT_SPECULAR_DISABLED) == int(SceneShaderForwardClustered::ShaderData::SPECULAR_DISABLED),
 		"RT specular modes must match ShaderData::SpecularMode.");
+
+const RenderRaytracing::BaseCodeFeatures &RenderRaytracing::_get_base_code_features(RID p_material) {
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	const uint64_t hash_a = material_storage->material_get_shader_code_rt_hash(p_material);
+	const uint64_t hash_b = material_storage->material_get_shader_code_rt_hash_b(p_material);
+	HashMap<uint64_t, BaseCodeFeatures>::Iterator it = base_code_features.find(hash_a);
+	if (it != base_code_features.end() && it->value.hash_b == hash_b) {
+		return it->value;
+	}
+
+	// The texts BaseMaterial3D::_update_shader() writes for each switch.
+	const String code = material_storage->material_get_shader_code_rt(p_material);
+	BaseCodeFeatures features;
+	features.hash_b = hash_b;
+	if (code.contains(", unshaded")) {
+		features.flags |= BASE_CODE_UNSHADED;
+	}
+	if (code.contains("AO = dot(texture(texture_ambient_occlusion, base_uv)") || code.contains("AO = dot(triplanar_texture(texture_ambient_occlusion, uv1_power_normal")) {
+		features.flags |= BASE_CODE_AO_TEXTURE;
+	} else if (code.contains("AO = orm_tex.r;")) {
+		features.flags |= BASE_CODE_AO_ORM;
+	}
+	if (code.contains(", filter_linear_mipmap_anisotropic")) {
+		features.flags |= BASE_CODE_ANISOTROPIC_FILTER;
+	}
+	if (code.contains("// Vertex Color Use as Albedo: Enabled")) {
+		features.flags |= BASE_CODE_VERTEX_COLOR_ALBEDO;
+		if (code.contains("// Vertex Color is sRGB: Enabled")) {
+			features.flags |= BASE_CODE_VERTEX_COLOR_SRGB;
+		}
+	}
+	if (code.contains(", specular_disabled")) {
+		features.flags |= BASE_CODE_SPECULAR_DISABLED;
+	}
+	if (code.contains("BACKLIGHT = (backlight.rgb")) {
+		features.flags |= BASE_CODE_BACKLIGHT;
+	}
+	if (code.contains("varying vec3 uv1_triplanar_pos;")) {
+		features.flags |= BASE_CODE_UV1_TRIPLANAR;
+		if (code.contains("uv1_triplanar_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz")) {
+			features.flags |= BASE_CODE_UV1_WORLD_TRIPLANAR;
+		}
+	}
+	// The roughness texture's channel is a constant of the generated code, not a parameter.
+	features.roughness_channel = RT_TEXTURE_CHANNEL_RED;
+	if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 1.0, 0.0, 0.0);")) {
+		features.roughness_channel = RT_TEXTURE_CHANNEL_GREEN;
+	} else if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 1.0, 0.0);")) {
+		features.roughness_channel = RT_TEXTURE_CHANNEL_BLUE;
+	} else if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 0.0, 1.0);")) {
+		features.roughness_channel = RT_TEXTURE_CHANNEL_ALPHA;
+	} else if (code.contains("vec4 roughness_texture_channel = vec4(0.333333, 0.333333, 0.333333, 0.0);")) {
+		features.roughness_channel = RT_TEXTURE_CHANNEL_GRAYSCALE;
+	}
+	return base_code_features.insert(hash_a, features)->value;
+}
 
 RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter) {
 	// Static default material for invalid/null materials
@@ -3473,17 +3522,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			mat.metallic_texture_idx = bindless_add(bindless_block, metallic_rd);
 		}
 		// The roughness channel is a constant of the generated code, the metallic one a parameter (a channel mask).
-		uint32_t roughness_channel = RT_TEXTURE_CHANNEL_RED;
-		const String code = material_storage->material_get_shader_code_rt(p_material_rid);
-		if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 1.0, 0.0, 0.0);")) {
-			roughness_channel = RT_TEXTURE_CHANNEL_GREEN;
-		} else if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 1.0, 0.0);")) {
-			roughness_channel = RT_TEXTURE_CHANNEL_BLUE;
-		} else if (code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 0.0, 1.0);")) {
-			roughness_channel = RT_TEXTURE_CHANNEL_ALPHA;
-		} else if (code.contains("vec4 roughness_texture_channel = vec4(0.333333, 0.333333, 0.333333, 0.0);")) {
-			roughness_channel = RT_TEXTURE_CHANNEL_GRAYSCALE;
-		}
+		const uint32_t roughness_channel = _get_base_code_features(p_material_rid).roughness_channel;
 		uint32_t metallic_channel = RT_TEXTURE_CHANNEL_RED;
 		const Variant metallic_channel_var = material_storage->material_get_param(p_material_rid, "metallic_texture_channel");
 		Vector4 metallic_mask(1, 0, 0, 0);
@@ -3768,12 +3807,12 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	// BaseMaterial3D's triplanar mapping and the like are shader features, not parameters: read them from its generated
 	// code. Its billboard modes are render modes, which build_tlas() reads from the shader (RenderingBillboard).
 	if (!mat_data->is_custom_shader) {
-		const String code = material_storage->material_get_shader_code_rt(p_material_rid);
-		if (code.contains(", unshaded")) {
+		const uint32_t code_features = _get_base_code_features(p_material_rid).flags;
+		if (code_features & BASE_CODE_UNSHADED) {
 			mat.flags |= RT_MAT_FLAG_UNSHADED;
 		}
 		// Ambient occlusion: its own texture on UV1 (triplanar too), or the ORM texture's red channel. Not on UV2.
-		if (code.contains("AO = dot(texture(texture_ambient_occlusion, base_uv)") || code.contains("AO = dot(triplanar_texture(texture_ambient_occlusion, uv1_power_normal")) {
+		if (code_features & BASE_CODE_AO_TEXTURE) {
 			const RID ao_rd = get_material_texture("texture_ambient_occlusion");
 			if (ao_rd.is_valid()) {
 				mat.ao_texture_idx = bindless_add(bindless_block, ao_rd);
@@ -3788,7 +3827,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				}
 				mat.ao_channel = channel_mask.y > 0.5f ? 1 : (channel_mask.z > 0.5f ? 2 : (channel_mask.w > 0.5f ? 3 : 0));
 			}
-		} else if (code.contains("AO = orm_tex.r;")) {
+		} else if (code_features & BASE_CODE_AO_ORM) {
 			mat.flags |= RT_MAT_FLAG_AO_ORM;
 		}
 		if (mat.flags & (RT_MAT_FLAG_AO_TEXTURE | RT_MAT_FLAG_AO_ORM)) {
@@ -3798,19 +3837,19 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			}
 		}
 		// texture_filter is a sampler hint in the generated code, not a parameter.
-		if (code.contains(", filter_linear_mipmap_anisotropic")) {
+		if (code_features & BASE_CODE_ANISOTROPIC_FILTER) {
 			mat.flags |= RT_MAT_FLAG_ANISOTROPIC_FILTER;
 		}
-		if (code.contains("// Vertex Color Use as Albedo: Enabled")) {
+		if (code_features & BASE_CODE_VERTEX_COLOR_ALBEDO) {
 			mat.flags |= RT_MAT_FLAG_VERTEX_COLOR_ALBEDO;
-			if (code.contains("// Vertex Color is sRGB: Enabled")) {
+			if (code_features & BASE_CODE_VERTEX_COLOR_SRGB) {
 				mat.flags |= RT_MAT_FLAG_VERTEX_COLOR_SRGB;
 			}
 		}
-		if (code.contains(", specular_disabled")) {
+		if (code_features & BASE_CODE_SPECULAR_DISABLED) {
 			mat.flags |= RT_MAT_FLAG_SPECULAR_DISABLED;
 		}
-		if (code.contains("BACKLIGHT = (backlight.rgb")) {
+		if (code_features & BASE_CODE_BACKLIGHT) {
 			mat.flags |= RT_MAT_FLAG_BACKLIGHT;
 			Variant backlight_var = material_storage->material_get_param(p_material_rid, "backlight");
 			if (backlight_var.get_type() == Variant::COLOR) {
@@ -3847,9 +3886,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			// Not ported: emission_on_uv2 (the emission texture stays on UV1). Its hit group 0 code changed how NVIDIA's
 			// Vulkan driver compiled the SER pipeline into the defect of PT-VK-SER-PAYLOAD-WA.md (a flat gray image).
 		}
-		if (code.contains("varying vec3 uv1_triplanar_pos;")) {
+		if (code_features & BASE_CODE_UV1_TRIPLANAR) {
 			mat.flags |= RT_MAT_FLAG_UV1_TRIPLANAR;
-			if (code.contains("uv1_triplanar_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz")) {
+			if (code_features & BASE_CODE_UV1_WORLD_TRIPLANAR) {
 				mat.flags |= RT_MAT_FLAG_UV1_WORLD_TRIPLANAR;
 			}
 			Variant sharpness_var = material_storage->material_get_param(p_material_rid, "uv1_blend_sharpness");
