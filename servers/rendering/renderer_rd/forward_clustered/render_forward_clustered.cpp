@@ -8471,15 +8471,14 @@ RenderForwardClustered::RenderForwardClustered() {
 		if (sdfgi_forward_reflections) {
 			defines += "\n#define SDFGI_FORWARD_REFLECTIONS\n";
 		}
-		// rendering/lights_and_shadows/ray_traced_shadows/enabled; GODOT_RT_RASTER_SHADOWS=0|1 overrides it, to compare in a
-		// project that must not be written (a bench run of a game).
-		bool raster_rt_shadows = GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/enabled");
+		// The ray traced shadows of rasterized views (Viewport.ray_traced_shadows), switched per view at run time: the scene
+		// shaders read their mask behind a per-frame flag (SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK) wherever the
+		// device can trace them. The rays go through the path tracer's acceleration structures (RenderRaytracing): a device
+		// that can path trace. GODOT_RT_RASTER_SHADOWS=1 turns them on for every view, 0 leaves them out of the shaders: to
+		// compare in a project that must not be written (a bench run of a game).
 		const String raster_rt_shadows_override = OS::get_singleton()->get_environment("GODOT_RT_RASTER_SHADOWS");
-		if (!raster_rt_shadows_override.is_empty()) {
-			raster_rt_shadows = raster_rt_shadows_override.to_int() != 0;
-		}
-		// The rays go through the path tracer's acceleration structures (RenderRaytracing): a device that can path trace.
-		raster_rt_shadows_enabled = raster_rt_shadows && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE);
+		raster_rt_shadows_forced = raster_rt_shadows_override == "1";
+		raster_rt_shadows_enabled = raster_rt_shadows_override != "0" && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE);
 		if (raster_rt_shadows_enabled) {
 			defines += "\n#define RT_RASTER_SHADOWS\n";
 		}

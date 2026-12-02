@@ -1244,6 +1244,10 @@ bool RenderForwardClusteredPT::_raster_rt_shadows_wanted(RID p_env, RID p_viewpo
 	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) || !RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
 		return false;
 	}
+	// Viewport.ray_traced_shadows, switched at run time (off for a minimap or an in-world screen).
+	if (!raster_rt_shadows_forced && (p_viewport.is_null() || !RSG::viewport->viewport_get_ray_traced_shadows(p_viewport))) {
+		return false;
+	}
 	// A view that wants path tracing traces its shadows with it, or waits for it rasterized as without this.
 	return !_pathtracing_is_wanted(p_env, p_viewport);
 }

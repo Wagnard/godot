@@ -1605,6 +1605,18 @@ bool RendererViewport::viewport_get_use_pathtracing(RID p_viewport) const {
 	return viewport->use_pathtracing;
 }
 
+void RendererViewport::viewport_set_ray_traced_shadows(RID p_viewport, bool p_enabled) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->ray_traced_shadows = p_enabled;
+}
+
+bool RendererViewport::viewport_get_ray_traced_shadows(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, false);
+	return viewport->ray_traced_shadows;
+}
+
 void RendererViewport::viewport_reset_temporal_history(RID p_viewport) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);

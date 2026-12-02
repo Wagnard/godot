@@ -765,12 +765,14 @@ protected:
 	RID rt_shadow_geometry_buffer;
 	RID rt_shadow_material_buffer;
 
-	// Ray traced shadows of rasterized views (rendering/lights_and_shadows/ray_traced_shadows/enabled, read at startup;
-	// GODOT_RT_RASTER_SHADOWS=0|1 overrides it), on a device that can path trace: the scene shader
-	// declares rt_shadow_mask (RT_RASTER_SHADOWS) and reads it in place of the cascades of the directional lights given a
-	// layer (DirectionalLightData::rt_shadow_index). The mask is traced after the depth pre-pass by
+	// Ray traced shadows of rasterized views (Viewport.ray_traced_shadows, switched at run time), supported on a device
+	// that can path trace (GODOT_RT_RASTER_SHADOWS=0 leaves them out): the scene shader declares rt_shadow_mask
+	// (RT_RASTER_SHADOWS) and reads it in place of the shadow maps of the lights given a layer
+	// (DirectionalLightData / LightData::rt_shadow_index). The mask is traced after the depth pre-pass by
 	// _render_raster_rt_shadow_mask(), which the path tracing renderer implements.
 	bool raster_rt_shadows_enabled = false;
+	// GODOT_RT_RASTER_SHADOWS=1: every view traces them, whatever its Viewport.ray_traced_shadows (benches).
+	bool raster_rt_shadows_forced = false;
 	// This frame's mask, bound to the opaque pass (white for the others, the transparent pass among them).
 	RID raster_rt_shadow_mask;
 	// p_normal_roughness: the depth pre-pass' normal and roughness (normal_roughness_buffer).

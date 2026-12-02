@@ -2324,6 +2324,9 @@ SceneTree::SceneTree() {
 	const bool use_taa = GLOBAL_DEF_BASIC("rendering/anti_aliasing/quality/use_taa", false);
 	root->set_use_taa(use_taa);
 
+	const bool ray_traced_shadows = GLOBAL_DEF("rendering/lights_and_shadows/ray_traced_shadows/enabled", false);
+	root->set_ray_traced_shadows(ray_traced_shadows);
+
 	const bool use_debanding = GLOBAL_GET("rendering/anti_aliasing/quality/use_debanding");
 	root->set_use_debanding(use_debanding);
 

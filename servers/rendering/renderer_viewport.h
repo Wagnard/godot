@@ -75,6 +75,7 @@ public:
 		RSE::ViewportScreenSpaceAA screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED;
 		bool use_taa = false;
 		bool use_pathtracing = true;
+		bool ray_traced_shadows = false;
 		bool use_debanding = false;
 		bool force_motion_vectors = false;
 
@@ -292,6 +293,8 @@ public:
 	void viewport_reset_temporal_history(RID p_viewport);
 	void viewport_set_use_pathtracing(RID p_viewport, bool p_use_pathtracing);
 	bool viewport_get_use_pathtracing(RID p_viewport) const;
+	void viewport_set_ray_traced_shadows(RID p_viewport, bool p_enabled);
+	bool viewport_get_ray_traced_shadows(RID p_viewport) const;
 	void viewport_set_use_debanding(RID p_viewport, bool p_use_debanding);
 	void viewport_set_force_motion_vectors(RID p_viewport, bool p_force_motion_vectors);
 	void viewport_set_use_occlusion_culling(RID p_viewport, bool p_use_occlusion_culling);

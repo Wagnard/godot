@@ -840,6 +840,7 @@ public:
 	FUNC2(viewport_set_use_taa, RID, bool)
 	FUNC1(viewport_reset_temporal_history, RID)
 	FUNC2(viewport_set_use_pathtracing, RID, bool)
+	FUNC2(viewport_set_ray_traced_shadows, RID, bool)
 	FUNC2(viewport_set_use_debanding, RID, bool)
 	FUNC2(viewport_set_force_motion_vectors, RID, bool)
 	FUNC2(viewport_set_debug_name, RID, const String &)

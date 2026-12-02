@@ -1061,7 +1061,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	thread_local HashSet<LightInstance *> raster_rt_positional;
 	raster_rt_positional.clear();
 	if (p_render_data->raster_rt_shadows && p_using_shadows) {
-		static const int max_positional = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS));
+		// Read every frame: a game may change it at run time.
+		const int max_positional = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS));
 		thread_local LocalVector<LightInstanceDepthSort> candidates;
 		candidates.clear();
 		for (uint32_t i = 0; i < omni_light_count + spot_light_count; i++) {
