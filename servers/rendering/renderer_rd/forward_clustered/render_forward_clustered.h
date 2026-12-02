@@ -777,6 +777,17 @@ protected:
 	RID raster_rt_shadow_mask;
 	// p_normal_roughness: the depth pre-pass' normal and roughness (normal_roughness_buffer).
 	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) { return RID(); }
+	// The transparent pass of a view whose mask was traced this frame traces its shadows through the same TLAS (the
+	// USE_RT_SHADOWS variants, as the path tracer's transparent pass): sets rt_shadow_tlas and its buffers for
+	// _setup_render_pass_uniform_set() and returns the alpha test's texture set (RT_SHADOW_TEXTURES_UNIFORM_SET), or an
+	// invalid RID to read the shadow maps.
+	virtual RID _raster_rt_transparent_shadows_setup(const LocalVector<RID> *&r_buffer_dependencies) {
+		r_buffer_dependencies = nullptr;
+		return RID();
+	}
+	// Its volumetric fog traces its lights' shadows through the same TLAS when rendering/pathtracing/volumetric_fog_shadows
+	// asks for it (raster_rt_fog_traces_shadows()): fills r_shadows, or returns false to read the shadow maps.
+	virtual bool _raster_rt_fog_shadows(const RenderDataRD *p_render_data, RendererRD::Fog::VolumetricFogRayQueryShadows &r_shadows) { return false; }
 
 	bool preserve_front_facing_when_mirrored = false; // rendering/shading/overrides/preserve_front_facing_when_mirrored, read on startup.
 

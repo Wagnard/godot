@@ -3588,8 +3588,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// RT: build wider AABB cull volume for TLAS and light gathering.
 	// The same test as the path tracer's own (RenderForwardClusteredPT::_render_scene()): reflection probes are rasterized.
 	cull.rt_enabled = p_reflection_probe.is_null() && scene_render->pathtracing_is_used(p_environment, p_viewport, p_render_buffers);
-	// A rasterized view tracing its lights' shadows: the same instances (the shadow casters out of view included). Its
-	// shadow maps are still rendered: the transparent pass and the volumetric fog read them.
+	// A rasterized view tracing its lights' shadows: the same instances (the shadow casters out of view included).
 	const bool raster_rt_shadows = !cull.rt_enabled && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->raster_rt_shadows_is_used(p_environment, p_viewport, p_render_buffers);
 	cull.rt_enabled = cull.rt_enabled || raster_rt_shadows;
 	if (cull.rt_enabled) {
@@ -3604,10 +3603,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	cull.rt_particles = cull.rt_enabled && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/trace_gpu_particles");
 
 	// A path traced view traces its shadows, its transparent pass's too: only the volumetric fog reads shadow maps then,
-	// those of the lights it scatters (volumetric fog energy), within its length.
-	const bool rt_shadow_maps_for_fog_only = cull.rt_enabled && !raster_rt_shadows && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->environment_pathtracing_replaces_shadow_maps(p_environment);
+	// those of the lights it scatters (volumetric fog energy), within its length. A rasterized view tracing its shadows
+	// reads none of the lights it traces either (its opaque passes read the mask, its transparent pass traces them as the
+	// path tracer's): of those, only the fog's are drawn. The lights it does not trace keep theirs.
+	const bool rt_shadow_maps_for_fog_only = (cull.rt_enabled && !raster_rt_shadows && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->environment_pathtracing_replaces_shadow_maps(p_environment)) ||
+			(raster_rt_shadows && p_using_shadows);
 	// The fog reads none either when it traces its lights' shadows (rendering/pathtracing/volumetric_fog_shadows).
-	const bool rt_volumetric_fog = rt_shadow_maps_for_fog_only && scene_render->environment_get_volumetric_fog_enabled(p_environment) && !scene_render->environment_pathtracing_fog_traces_shadows(p_environment);
+	const bool fog_traces_shadows = raster_rt_shadows ? scene_render->raster_rt_fog_traces_shadows() : scene_render->environment_pathtracing_fog_traces_shadows(p_environment);
+	const bool rt_volumetric_fog = rt_shadow_maps_for_fog_only && scene_render->environment_get_volumetric_fog_enabled(p_environment) && !fog_traces_shadows;
 	// The fog's froxels reach this view depth, and this distance from the camera at the frustum's corners.
 	const real_t rt_fog_depth = rt_volumetric_fog ? scene_render->environment_get_volumetric_fog_length(p_environment) : 0.0;
 	real_t rt_fog_distance = rt_fog_depth;
@@ -3615,9 +3618,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		const Vector2 corner = p_camera_data->main_projection.get_viewport_half_extents() / p_camera_data->main_projection.get_z_near();
 		rt_fog_distance *= Math::sqrt(1.0 + corner.length_squared());
 	}
-	auto needs_shadow_map = [&](RID p_light) {
-		return !rt_shadow_maps_for_fog_only || (rt_volumetric_fog && RSG::light_storage->light_get_param(p_light, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) > 0.001);
+	// p_traced: the view traces the light's shadows (always when path traced; for a rasterized view, its shadowed
+	// directional lights and the omni and spot lights chosen below).
+	auto needs_shadow_map = [&](RID p_light, bool p_traced) {
+		return !rt_shadow_maps_for_fog_only || !p_traced || (rt_volumetric_fog && RSG::light_storage->light_get_param(p_light, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) > 0.001);
 	};
+	// The mask's layers the directional lights take (LightStorage::update_light_buffers(): every shadowed one, first).
+	uint32_t raster_rt_directional_layers = 0;
 
 	Vector<RID> directional_lights;
 	// directional lights
@@ -3640,7 +3647,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			//check shadow..
 
 			if (light) {
-				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) && needs_shadow_map(E->base)) {
+				if (raster_rt_shadows && p_using_shadows && RSG::light_storage->light_has_shadow(E->base) && RSG::light_storage->light_get_param(E->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0) {
+					raster_rt_directional_layers++;
+				}
+				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) && needs_shadow_map(E->base, true)) {
 					lights_with_shadow.push_back(E);
 				}
 				//add to list
@@ -3754,6 +3764,42 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				RSG::mesh_storage->mesh_instance_check_for_update(scene_cull_result.mesh_instances[i]);
 			}
 			RSG::mesh_storage->update_mesh_instances();
+		}
+	}
+
+	// The omni and spot lights whose shadows a rasterized view traces: the nearest shadowed ones, up to
+	// rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights and the mask's layers left by the directional
+	// lights, as HDRP caps its screen-space shadows. Marked on their instances for the light buffers
+	// (LightStorage::update_light_buffers() gives them their layers), which must agree with the shadow maps left undrawn
+	// here. The marks of the previous such view are cleared first.
+	thread_local HashSet<RID> raster_rt_traced;
+	raster_rt_traced.clear();
+	if (raster_rt_shadows && p_using_shadows) {
+		for (const RID &light_instance : raster_rt_traced_lights) {
+			RSG::light_storage->light_instance_set_raster_rt_traced(light_instance, false);
+		}
+		raster_rt_traced_lights.clear();
+		// Read every frame: a game may change it at run time.
+		const int max_positional = MIN(CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS)), int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) - int(raster_rt_directional_layers));
+		struct Candidate {
+			real_t distance;
+			RID light_instance;
+			bool operator<(const Candidate &p_other) const { return distance < p_other.distance; }
+		};
+		thread_local LocalVector<Candidate> candidates;
+		candidates.clear();
+		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size() && max_positional > 0; i++) {
+			Instance *ins = scene_cull_result.lights[i];
+			const RSE::LightType type = RSG::light_storage->light_get_type(ins->base);
+			if ((type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT) && RSG::light_storage->light_has_shadow(ins->base) && RSG::light_storage->light_get_param(ins->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0) {
+				candidates.push_back({ camera_position.distance_to(ins->transform.origin), static_cast<InstanceLightData *>(ins->base_data)->instance });
+			}
+		}
+		candidates.sort();
+		for (uint32_t i = 0; i < candidates.size() && int(i) < max_positional; i++) {
+			RSG::light_storage->light_instance_set_raster_rt_traced(candidates[i].light_instance, true);
+			raster_rt_traced_lights.push_back(candidates[i].light_instance);
+			raster_rt_traced.insert(candidates[i].light_instance);
 		}
 	}
 
@@ -3894,8 +3940,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			// so that we can turn off tighter caster culling.
 			light->detect_light_intersects_multiple_cameras(Engine::get_singleton()->get_frames_drawn());
 
-			bool fog_reads_map = needs_shadow_map(ins->base);
-			if (fog_reads_map && rt_shadow_maps_for_fog_only) {
+			// A light a rasterized view does not trace keeps its map for every pass; a traced one only for the fog, within reach.
+			const bool traced = !raster_rt_shadows || raster_rt_traced.has(light->instance);
+			bool fog_reads_map = needs_shadow_map(ins->base, traced);
+			if (fog_reads_map && rt_shadow_maps_for_fog_only && traced) {
 				real_t reach = RSG::light_storage->light_get_param(ins->base, RSE::LIGHT_PARAM_RANGE);
 				if (RSG::light_storage->light_get_type(ins->base) == RSE::LIGHT_AREA) {
 					reach += RSG::light_storage->light_area_get_size(ins->base).length();

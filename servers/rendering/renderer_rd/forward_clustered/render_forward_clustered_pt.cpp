@@ -95,6 +95,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		_rt_publish_pending_hit_groups();
 	}
 	raster_rt_shadow_mask = RID();
+	raster_rt_state = nullptr;
 	// A rasterized view tracing its directional lights' shadows (raster_rt_shadows_is_used(), which the scene cull asked
 	// too: the TLAS instances are collected) keeps the acceleration structures and its ray tracing state.
 	const bool raster_rt_shadows = !use_rt && !wants_rt && !is_reflection_probe && rb_data.is_valid() && p_render_data->rt_instances &&
@@ -1256,6 +1257,22 @@ bool RenderForwardClusteredPT::raster_rt_shadows_is_used(RID p_env, RID p_viewpo
 	return _raster_rt_shadows_wanted(p_env, p_viewport, p_render_buffers);
 }
 
+bool RenderForwardClusteredPT::raster_rt_fog_traces_shadows() const {
+	// From the frame after its shader is made (_raster_rt_fog_shadows()) on, as environment_pathtracing_fog_traces_shadows().
+	return fog_shadows && fog_shadows->is_supported() && RTFogShadows::is_enabled();
+}
+
+bool RenderForwardClusteredPT::_raster_rt_fog_shadows(const RenderDataRD *p_render_data, RendererRD::Fog::VolumetricFogRayQueryShadows &r_shadows) {
+	// The volumetric fog of a view whose mask was traced this frame traces its lights' shadows through the same TLAS, as a
+	// path traced view's (rendering/pathtracing/volumetric_fog_shadows): the density pass is recorded after the TLAS build.
+	if (!raytracing || !raster_rt_state || !_fog_traces_shadows()) {
+		return false;
+	}
+	// The fog's per-frame sampling of the lights' disks (the path tracer advances it in its trace).
+	raster_rt_state->frame_counter++;
+	return fog_shadows->prepare(raytracing, raster_rt_state, p_render_data, r_shadows);
+}
+
 RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) {
 	if (!raytracing || !p_render_data->rt_instances) {
 		return RID();
@@ -1283,7 +1300,31 @@ RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_rend
 	RTViewportState *state = raytracing->build_tlas(p_render_data, SceneShaderRaytracing::RT_FLAG_NONE, true);
 	raytracing->set_displace_scene_data(RID());
 	RENDER_TIMESTAMP("Trace Shadows");
-	return raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser);
+	const RID mask = raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser);
+	// Its transparent pass traces the shadows of the same TLAS (_raster_rt_transparent_shadows_setup()).
+	raster_rt_state = mask.is_valid() ? state : nullptr;
+	return mask;
+}
+
+RID RenderForwardClusteredPT::_raster_rt_transparent_shadows_setup(const LocalVector<RID> *&r_buffer_dependencies) {
+	r_buffer_dependencies = nullptr;
+	RTViewportState *state = raster_rt_state;
+	if (!raytracing || !state || state->tlas.is_null() || state->geometry_buffer.is_null() || state->material_buffer.is_null() || !scene_shader.is_rt_shadows_shader_group_enabled()) {
+		return RID();
+	}
+	// As the path tracer's transparent pass (_render_scene()): the bindless textures of the alpha test, the TLAS and its
+	// buffers in the render pass set (_setup_render_pass_uniform_set()), the buffers the alpha test reads by address.
+	const RID texture_set = raytracing->get_fragment_texture_set(scene_shader.default_shader_rt_shadows_rd, RT_SHADOW_TEXTURES_UNIFORM_SET);
+	if (texture_set.is_null()) {
+		return RID();
+	}
+	rt_shadow_tlas = state->tlas;
+	rt_shadow_geometry_buffer = state->geometry_buffer;
+	rt_shadow_material_buffer = state->material_buffer;
+	raster_rt_shadow_buffers.clear();
+	raytracing->get_buffers_read_by_address(raster_rt_shadow_buffers);
+	r_buffer_dependencies = &raster_rt_shadow_buffers;
+	return texture_set;
 }
 
 bool RenderForwardClusteredPT::pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const {

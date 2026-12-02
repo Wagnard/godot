@@ -33,7 +33,6 @@
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
-#include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -1055,27 +1054,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
 
-	// The omni and spot lights whose shadows a rasterized view traces (RenderDataRD::raster_rt_shadows): the nearest
-	// shadowed ones, up to rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights, as HDRP caps its
-	// screen-space shadows (the others keep their shadow maps).
-	thread_local HashSet<LightInstance *> raster_rt_positional;
-	raster_rt_positional.clear();
-	if (p_render_data->raster_rt_shadows && p_using_shadows) {
-		// Read every frame: a game may change it at run time.
-		const int max_positional = CLAMP(int(GLOBAL_GET("rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS));
-		thread_local LocalVector<LightInstanceDepthSort> candidates;
-		candidates.clear();
-		for (uint32_t i = 0; i < omni_light_count + spot_light_count; i++) {
-			const LightInstanceDepthSort &s = i < omni_light_count ? omni_light_sort[i] : spot_light_sort[i - omni_light_count];
-			if (s.light->shadow && s.light->has_shadow_in(p_render_data->shadow_renderer)) {
-				candidates.push_back(s);
-			}
-		}
-		candidates.sort();
-		for (uint32_t i = 0; i < candidates.size() && int(i) < max_positional; i++) {
-			raster_rt_positional.insert(candidates[i].light_instance);
-		}
-	}
+	// The omni and spot lights whose shadows a rasterized view traces (RenderDataRD::raster_rt_shadows) are those the scene
+	// cull chose (LightInstance::raster_rt_traced, RendererSceneCull::_render_scene(): the nearest shadowed ones, up to
+	// rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights, as HDRP caps its screen-space shadows), which
+	// drew no shadow map for them unless the volumetric fog reads it: the choice must be the same on both sides.
 	struct RasterRTPositional {
 		RID light_instance;
 		LightData *light_data;
@@ -1363,10 +1345,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.shadow_opacity = 0.0;
 		}
 
-		// The ray traced shadows of a rasterized view: the shadowed omni and spot lights picked above (the nearest ones, up
-		// to max_positional_lights) get a layer of the mask after the directional lights', given after this loop.
+		// The ray traced shadows of a rasterized view: the shadowed omni and spot lights the scene cull chose get a layer of
+		// the mask after the directional lights', given after this loop.
 		light_data.rt_shadow_index = 0xffffffff;
-		if (type != RSE::LIGHT_AREA && light_data.shadow_opacity > 0.0 && raster_rt_positional.has(light_instance)) {
+		if (p_render_data->raster_rt_shadows && type != RSE::LIGHT_AREA && light_data.shadow_opacity > 0.0 && light_instance->raster_rt_traced) {
 			raster_rt_positional_traced.push_back({ light_instance->self, &light_data });
 		}
 

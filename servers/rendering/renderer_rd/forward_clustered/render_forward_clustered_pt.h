@@ -77,6 +77,10 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	bool _fog_traces_shadows();
 	// The ray traced shadows of the rasterized views (raster_rt_shadows_enabled): their mask's pass, made at its first use.
 	RTRasterShadows *raster_shadows = nullptr;
+	// This frame's state of the view whose mask was traced (null otherwise), and the buffers its transparent pass' alpha
+	// test reads by address.
+	RTViewportState *raster_rt_state = nullptr;
+	LocalVector<RID> raster_rt_shadow_buffers;
 	// The view is rasterized and traces its directional lights' shadows: path tracing is not wanted for it, the device can
 	// trace, and it is a single view with the forward clustered buffers.
 	bool _raster_rt_shadows_wanted(RID p_env, RID p_viewport, const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
@@ -111,10 +115,13 @@ protected:
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) override;
 	virtual bool _pathtracing_is_wanted(RID p_env, RID p_viewport) const override;
 	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) override;
+	virtual RID _raster_rt_transparent_shadows_setup(const LocalVector<RID> *&r_buffer_dependencies) override;
+	virtual bool _raster_rt_fog_shadows(const RenderDataRD *p_render_data, RendererRD::Fog::VolumetricFogRayQueryShadows &r_shadows) override;
 
 public:
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
 	virtual bool raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
+	virtual bool raster_rt_fog_traces_shadows() const override;
 	virtual bool environment_pathtracing_replaces_shadow_maps(RID p_env) const override;
 	virtual bool environment_pathtracing_fog_traces_shadows(RID p_env) const override;
 	virtual void update() override;

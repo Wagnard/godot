@@ -1053,6 +1053,9 @@ public:
 
 	RendererSceneRender::RenderShadowData render_shadow_data[MAX_UPDATE_SHADOWS];
 	uint32_t max_shadows_used = 0;
+	// The light instances the last rasterized view tracing its shadows marked as traced
+	// (RendererLightStorage::light_instance_set_raster_rt_traced()), unmarked by the next one.
+	LocalVector<RID> raster_rt_traced_lights;
 
 	RendererSceneRender::RenderSDFGIData render_sdfgi_data[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
 	RendererSceneRender::RenderSDFGIUpdateData sdfgi_update_data;

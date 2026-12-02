@@ -3032,7 +3032,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (rb_data.is_valid()) {
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes);
+		// With the mask, the fog may trace its lights' shadows through the same TLAS (built above).
+		RendererRD::Fog::VolumetricFogRayQueryShadows ray_query_shadows;
+		const bool fog_traced = raster_rt_shadow_mask.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment) && _raster_rt_fog_shadows(p_render_data, ray_query_shadows);
+		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows && !fog_traced, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, fog_traced ? &ray_query_shadows : nullptr);
 	}
 }
 
@@ -3709,6 +3712,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		global_pipeline_data_required.use_separate_specular = true;
 	}
 
+	if (raster_rt_shadows_enabled && p_render_data->raster_rt_shadows && !is_multiview) {
+		// Its transparent pass traces its shadows (_raster_rt_transparent_shadows_setup()): the RT shadow variants of the
+		// transparent materials (ShaderData::request_rt_shadows_groups()) and their pipelines.
+		scene_shader.enable_rt_shadows_shader_group();
+		global_pipeline_data_required.use_rt_shadows = true;
+	}
+
 	// Update the compiled pipelines if any of the requirements have changed.
 	_update_dirty_geometry_pipelines();
 
@@ -4142,12 +4152,22 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
+	// A view whose shadow mask was traced this frame traces its transparent surfaces' shadows too, through the same TLAS,
+	// as the path tracer's transparent pass does: their shadow maps are then read by nothing in it.
+	const LocalVector<RID> *rt_shadow_buffer_dependencies = nullptr;
+	const RID rt_shadow_texture_set = (raster_rt_shadow_mask.is_valid() && !is_multiview) ? _raster_rt_transparent_shadows_setup(rt_shadow_buffer_dependencies) : RID();
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
+	rt_shadow_tlas = RID();
+	rt_shadow_geometry_buffer = RID();
+	rt_shadow_material_buffer = RID();
 
 	{
 		uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
 		// Motion vectors should not be overwritten by transparent objects.
 		transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
+		if (rt_shadow_texture_set.is_valid()) {
+			transparent_color_pass_flags |= COLOR_PASS_FLAG_RT_SHADOWS;
+		}
 
 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
@@ -4155,6 +4175,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// materials with render_mode reactive_mask_disabled stay out of it.
 		render_list_params.no_reactive_alpha = using_motion_pass && scale_type != SCALE_3D_DLSS;
 		render_list_params.exclude_after_upscaler = after_temporal_resolve_surfaces;
+		render_list_params.rt_shadow_texture_uniform_set = rt_shadow_texture_set;
+		render_list_params.buffer_dependencies = rt_shadow_buffer_dependencies;
 		if (after_temporal_resolve_surfaces) {
 			after_temporal_resolve.params = render_list_params;
 		}
@@ -6887,6 +6909,11 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH;
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW;
 	}
+	if (raster_rt_shadows_enabled && (flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) && !(flags & GeometryInstanceSurfaceDataCache::FLAG_USES_OIT)) {
+		// The transparent pass of a view tracing its shadows (Viewport.ray_traced_shadows) traces them too, as the path
+		// tracer's: its material's RT shadow variants, compiled once a view does (enable_rt_shadows_shader_group()).
+		p_material->shader_data->request_rt_shadows_groups();
+	}
 
 	// RT-side pass classification; mirrors `flags` unless the shader has
 	// `#if defined(RT)` divergence.
@@ -7630,9 +7657,11 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 					}
 				}
 
-				if (alpha && !multiview && p_surface.pt_transparent && p_global.use_rt_shadows && scene_shader.is_rt_shadows_shader_group_enabled()) {
-					// The path tracer's transparent pass, for the surfaces it draws: the others' material does not compile
-					// these variants (ShaderData::request_rt_shadows_groups()).
+				// The raster transparent pass of a view tracing its shadows (Viewport.ray_traced_shadows) draws them all.
+				const bool raster_rt_transparent = raster_rt_shadows_enabled && p_surface.shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT;
+				if (alpha && !multiview && (p_surface.pt_transparent || raster_rt_transparent) && p_global.use_rt_shadows && scene_shader.is_rt_shadows_shader_group_enabled()) {
+					// The path tracer's transparent pass, for the surfaces it draws, and the raster one of a view tracing its
+					// shadows: the others' material does not compile these variants (ShaderData::request_rt_shadows_groups()).
 					SceneShaderForwardClustered::ShaderData::PipelineKey rt_shadows_key = pipeline_key;
 					rt_shadows_key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS;
 					_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, rt_shadows_key, r_pipeline_pairs);
@@ -8337,7 +8366,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.pt_rasterized = shader->pathtracing_rasterized && !rt_alpha;
 		surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
 		surface.pt_transparent = rt_alpha || surface.pt_rasterized;
-		if (surface.pt_transparent) {
+		if (surface.pt_transparent || (raster_rt_shadows_enabled && surface.uses_transparent && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT)) {
 			shader->request_rt_shadows_groups(); // As _geometry_instance_add_surface_with_material() will.
 		}
 		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);

@@ -119,6 +119,8 @@ private:
 		RID self;
 		RID light;
 		Transform3D transform;
+		// light_instance_set_raster_rt_traced(): the next rasterized view tracing its shadows traces this light's.
+		bool raster_rt_traced = false;
 
 		Vector3 light_vector;
 		Vector3 spot_vector;
@@ -717,6 +719,12 @@ public:
 	virtual void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) override;
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override;
 	virtual void light_instance_mark_visible(RID p_light_instance) override;
+	virtual void light_instance_set_raster_rt_traced(RID p_light_instance, bool p_traced) override {
+		LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+		if (light_instance) {
+			light_instance->raster_rt_traced = p_traced;
+		}
+	}
 
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override {
 		const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
