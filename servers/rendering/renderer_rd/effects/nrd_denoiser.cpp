@@ -1158,10 +1158,12 @@ bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const 
 		p_render_buffers->set_custom_data(RB_NRD_SHADOW_CONTEXT, context);
 	}
 
-	// A SIGMA per light. Another light count makes the instance again; another light in a layer restarts the accumulation
-	// (its history is another light's).
+	// A SIGMA per light, made for the most lights seen (only the first light_count are run): the count changes as lights
+	// come into view and leave it while the camera turns, and making the instance and its textures again each time cost
+	// the render thread milliseconds per change (godot3d's Mir, a fast mouse turn). Another light in a layer restarts
+	// the accumulation (its history is another light's).
 	bool lights_changed = false;
-	if (!context->instance || context->size != p_params.size || context->light_count != p_params.light_count) {
+	if (!context->instance || context->size != p_params.size || context->light_count < p_params.light_count) {
 		context->free_data();
 		ERR_FAIL_COND_V_MSG(_create_shadow_instance(p_params.light_count, context->instance) != nrd::Result::SUCCESS, false, "NRD: could not create the ray traced shadows' instance.");
 		context->size = p_params.size;

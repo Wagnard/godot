@@ -122,12 +122,13 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	static const bool soft_allowed = OS::get_singleton()->get_environment("GODOT_RT_RASTER_SHADOWS_SOFT") != "0";
 	const bool denoise = soft_allowed && p_denoiser && RendererRD::NRDDenoiser::is_shadow_available();
 
-	// The mask, one layer per light, at the internal resolution, and SIGMA's inputs: made again when the size or the light
-	// count changes.
+	// The mask, one layer per light, at the internal resolution, and SIGMA's inputs: made again when the size changes or
+	// more lights than its layers come. Fewer lights use its first layers: the count changes as lights come into view and
+	// leave it while the camera turns, and making the textures again each time cost the render thread (godot3d's Mir).
 	const Size2i size = rb->get_internal_size();
 	if (rb->has_texture(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK)) {
 		const RD::TextureFormat format = rb->get_texture_format(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK);
-		if (format.array_layers != light_count || int(format.width) != size.width || int(format.height) != size.height) {
+		if (format.array_layers < light_count || int(format.width) != size.width || int(format.height) != size.height) {
 			rb->clear_context(RB_SCOPE_RASTER_RT_SHADOWS);
 		}
 	}
