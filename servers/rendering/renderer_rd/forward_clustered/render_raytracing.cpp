@@ -2011,7 +2011,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		uint32_t tbn_words = 0;
 		uint32_t size = 0;
 		uint32_t instance_uniforms_hash = 0;
-		uint16_t material_counter = 0;
+		uint64_t vertex_inputs = 0;
 		bool capture = false;
 		bool skinned = false;
 		bool first = false;
@@ -2111,7 +2111,9 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			const bool moved = !frozen && entry->displaced_transform != inst->transform;
 			// A refit kept vertices vertex() turned on or off: built again now, even if nothing else moves.
 			bool evaluate = reshaped || moved || entry->displaced_guard_rebuild || refit_switched;
-			const bool inputs_moved = !frozen && (entry->displaced_material_counter != material_counter || entry->displaced_instance_uniforms_hash != instance_uniforms_hash || cse->uses_vertex_time || (cse->vertex_reads_camera && camera_moved));
+			// What vertex() reads from the material (RTMaterialData::vertex_inputs_key), not the material's counter: a parameter
+			// only fragment() reads, set at every physics step, refit them on every other frame (a saw-tooth frame time).
+			const bool inputs_moved = !frozen && (entry->displaced_vertex_inputs != mat_data->vertex_inputs_key || entry->displaced_instance_uniforms_hash != instance_uniforms_hash || cse->uses_vertex_time || (cse->vertex_reads_camera && camera_moved));
 			if (!evaluate && (entry->displaced_deferred || inputs_moved || entry->displaced_deformation != deformation)) {
 				// What vertex() keeps moving (TIME, the camera, a parameter set every frame: Terrain3D's geomorphing, an
 				// instance uniform, a global shader parameter) is evaluated, and its BLAS refit, every frame near the camera and every N frames beyond,
@@ -2195,7 +2197,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			evaluation.tbn_words = tbn_words;
 			evaluation.size = size;
 			evaluation.instance_uniforms_hash = instance_uniforms_hash;
-			evaluation.material_counter = material_counter;
+			evaluation.vertex_inputs = mat_data->vertex_inputs_key;
 			evaluation.capture = capture;
 			evaluation.skinned = skinned;
 			evaluation.first = first;
@@ -2252,7 +2254,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		displaced_vertices += vertex_count;
 		render_info_counters.captured_bytes += evaluation.size;
 		entry->displaced_slot = mat_data->rt_sbt_offset;
-		entry->displaced_material_counter = evaluation.material_counter;
+		entry->displaced_vertex_inputs = evaluation.vertex_inputs;
 		entry->displaced_instance_uniforms_hash = evaluation.instance_uniforms_hash;
 		entry->displaced_transform = inst->transform;
 		entry->displaced_deformation = evaluation.deformation;
@@ -3378,6 +3380,15 @@ void RTMaterialData::update_omm_alpha_key() {
 	omm_alpha_key = key;
 }
 
+void RTMaterialData::update_vertex_inputs_key() {
+	// The displacement runs vertex()'s code (a slot per shader source).
+	uint64_t key = hash64_murmur3_64(rt_sbt_offset, vertex_input_values_key);
+	for (const RID &texture : vertex_input_textures) {
+		key = hash64_murmur3_64(texture.get_id(), key);
+	}
+	vertex_inputs_key = key;
+}
+
 RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter) {
 	// Static default material for invalid/null materials
 	static RTMaterialData s_default_mat;
@@ -3414,20 +3425,26 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	bool needs_refresh = !entry->ptr ||
 			entry->cached_rid_version != mat_version ||
 			entry->cached_counter != p_material_invalidation_counter;
+	// Checked already this frame (a material is shared by many surfaces: ~5000 calls a frame for a few hundred materials
+	// in godot3d's village). Nothing the checks below look at changes during a frame's builds.
+	if (!needs_refresh && entry->checked_frame == current_frame) {
+		return entry->ptr;
+	}
 	// A texture of the material was destroyed. Texture streaming replaces a texture's RD texture at each mip change
 	// (TextureStorage::texture_replace_compatible()): RD::texture_replace_rid() patched the bindless sets, so the slot is
 	// forwarded to the replacement and the material kept (Unreal's streamed textures keep their bindless handle the same
 	// way). Any other destruction (a resource reload): BindlessBlock::_scrub_dead_textures() frees the slot and gives it to
 	// the next texture added, so the material would sample another one (a normal map as albedo): rebuilt now, before this
 	// frame's table; the material's invalidation counter is not enough, it advances only when the material's raster
-	// uniform set dies. Either way the material's counter is advanced, so that the caches keyed by it (displaced geometry,
-	// whose vertex() may sample the texture) evaluate it again; the entry is cached with the new value. The opacity
-	// micromaps are keyed by the RD textures their cut-out reads (omm_alpha_key): a replaced one bakes them again from the
-	// new resident level.
+	// uniform set dies. Either way the material's counter is advanced, so that the caches keyed by it evaluate it again; the
+	// entry is cached with the new value. The opacity micromaps and the displaced geometry are keyed by the RD textures
+	// their cut-out and vertex() read (omm_alpha_key, vertex_inputs_key): a replaced one bakes or evaluates them again from
+	// the new resident level.
 	if (!needs_refresh) {
 		RendererRD::TextureStorage *texture_storage_rd = RendererRD::TextureStorage::get_singleton();
 		bool textures_replaced = false;
 		bool alpha_replaced = false;
+		bool vertex_replaced = false;
 		for (RTMaterialData::BindlessTexture &bindless : entry->ptr->bindless_textures) {
 			if (RD::get_singleton()->texture_is_valid(bindless.texture)) {
 				continue;
@@ -3447,6 +3464,12 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					alpha_replaced = true;
 				}
 			}
+			for (RID &vertex_texture : entry->ptr->vertex_input_textures) {
+				if (vertex_texture == bindless.texture) {
+					vertex_texture = replacement;
+					vertex_replaced = true;
+				}
+			}
 			bindless.texture = replacement;
 			textures_replaced = true;
 		}
@@ -3459,6 +3482,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				entry->cached_counter = p_material_invalidation_counter;
 				if (alpha_replaced) {
 					entry->ptr->update_omm_alpha_key();
+				}
+				if (vertex_replaced) {
+					entry->ptr->update_vertex_inputs_key();
 				}
 			}
 		}
@@ -3477,6 +3503,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			}
 		}
 		if (!needs_refresh) {
+			entry->checked_frame = current_frame;
 			return entry->ptr;
 		}
 	}
@@ -3509,6 +3536,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	auto alpha_texture_add = [mat_data](RID p_texture) {
 		mat_data->omm_alpha_textures.push_back(p_texture);
 	};
+	// What vertex() reads (RTMaterialData::vertex_inputs_key), the same way.
+	uint64_t vertex_values_key = 0;
+	mat_data->vertex_input_textures.clear();
 
 	// Initialize defaults
 	mat.albedo_color[0] = 1.0f;
@@ -3702,6 +3732,15 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 							alpha_key_add(word);
 						}
 					}
+					if (cse->vertex_material_uniforms.has(kv.key)) {
+						// Its value as the displacement reads it from this buffer.
+						const uint32_t size = SceneShaderRaytracing::material_buffer_uniform_size(u);
+						for (uint32_t b = 0; b + 4 <= size; b += 4) {
+							uint32_t word;
+							memcpy(&word, dst + b, 4);
+							vertex_values_key = hash64_murmur3_64(word, vertex_values_key);
+						}
+					}
 				}
 			}
 
@@ -3765,6 +3804,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 						bindless_idx = bindless_add(table, default_tex);
 						bound_rd = default_tex;
 					}
+				}
+				if (cse->vertex_material_uniforms.has(tui.name)) {
+					mat_data->vertex_input_textures.push_back(bound_rd);
 				}
 				if (cse->alpha_uniforms.has(tui.name)) {
 					// The texture itself, not its slot: texture streaming replaces a texture's RD texture at each mip change,
@@ -4009,6 +4051,8 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	}
 	mat_data->omm_alpha_values_key = alpha_key;
 	mat_data->update_omm_alpha_key();
+	mat_data->vertex_input_values_key = vertex_values_key;
+	mat_data->update_vertex_inputs_key();
 
 	// Update cache entry
 	entry->cached_counter = p_material_invalidation_counter;
@@ -4204,9 +4248,14 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 	rd->compute_list_bind_compute_pipeline(compute_list, expand_pipeline);
 	rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
 	rd->compute_list_set_push_constant(compute_list, &params, sizeof(params));
-	// Read through their addresses: the graph orders this pass after their updates.
+	// Read through their addresses: the graph orders this pass after their updates. A MultiMesh's jobs (one per surface)
+	// come one after another and share its buffer: declared once per run (its shadow copies, appended later, once more).
+	RID last_mm_buffer;
 	for (const TlasExpandJob &job : tlas_expand_jobs) {
-		rd->compute_list_add_buffer_dependency(compute_list, job.mm_gpu_buffer, false);
+		if (job.mm_gpu_buffer != last_mm_buffer) {
+			rd->compute_list_add_buffer_dependency(compute_list, job.mm_gpu_buffer, false);
+			last_mm_buffer = job.mm_gpu_buffer;
+		}
 	}
 	rd->compute_list_dispatch_threads(compute_list, tlas_expand_instance_count, 1, 1);
 	rd->compute_list_end();
@@ -4679,9 +4728,9 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		entry.displaced = false; // Its previous positions are not written yet.
 	}
 	// Evaluated after every merge, every frame when vertex() reads the time or the camera, and when the material's
-	// parameters, the instance uniforms (godot3d's Rot Blossom grows its MultiMeshes with one) or the global shader
+	// parameters vertex() reads (RTMaterialData::vertex_inputs_key), the instance uniforms (godot3d's Rot Blossom grows its MultiMeshes with one) or the global shader
 	// parameters vertex() reads change.
-	const uint32_t displace_inputs = p_displace ? hash_murmur3_one_32(p_material_counter, _rt_vertex_uniforms_hash(entry.vertex_uniforms, int32_t(p_instance_uniforms_ofs), p_material_counter, SceneShaderRaytracing::get_singleton()->get_custom_shader_entry(p_mat_data->rt_sbt_offset))) : 0;
+	const uint32_t displace_inputs = p_displace ? hash_murmur3_one_64(p_mat_data->vertex_inputs_key, _rt_vertex_uniforms_hash(entry.vertex_uniforms, int32_t(p_instance_uniforms_ofs), p_material_counter, SceneShaderRaytracing::get_singleton()->get_custom_shader_entry(p_mat_data->rt_sbt_offset))) : 0;
 	// Once a frame, by its first user; a later view evaluates it if the earlier ones left it as it was (out of their view:
 	// out_of_view_update_distance's turns), or if vertex() reads the camera (its own). Its displacement writes the merged
 	// vertices the earlier traces read (get_buffers_read_by_address()), which orders the refit after them.
@@ -5215,7 +5264,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		bool reevaluate; // That vertex() reads the time or the camera.
 		bool camera_dependent; // That vertex() reads the camera.
 		bool rebuild_only; // RT_BLAS_UPDATE_REBUILD (_rt_blas_update()).
-		uint16_t material_counter; // Its parameters' version: a change evaluates vertex() again.
+		uint16_t material_counter; // The material's version, for _rt_vertex_uniforms_hash()'s cache.
 		Transform3D instance_transform;
 		Transform3D prev_instance_transform;
 		bool transform_moved;
@@ -5229,7 +5278,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		bool particles = false;
 		RT_TlasExpandParticles particle_data = {};
 	};
-	LocalVector<PendingMMSurface> pending_mm_surfaces;
+	// Kept from one build to the next: grown again every frame, its ~2,000 entries of godot3d's village were reallocated
+	// and copied several times a build.
+	thread_local LocalVector<PendingMMSurface> pending_mm_surfaces;
+	pending_mm_surfaces.clear();
 
 	const PagedArray<RenderGeometryInstance *> &rt_instances = *p_render_data->rt_instances;
 	for (uint32_t i = 0; i < (uint32_t)rt_instances.size(); i++) {

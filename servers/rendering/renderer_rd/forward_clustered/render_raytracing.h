@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "core/string/string_name.h"
+#include "core/templates/a_hash_map.h"
 #include "core/templates/bit_field.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
@@ -682,6 +683,15 @@ struct RTMaterialData {
 	uint64_t omm_alpha_values_key = 0;
 	LocalVector<RID> omm_alpha_textures;
 	void update_omm_alpha_key();
+	// What a custom shader's vertex() may read from the material (CustomShaderEntry::vertex_material_uniforms): the displaced
+	// geometry is evaluated again when it changes, not at every change of the material's invalidation counter: a parameter
+	// only fragment() reads (godot3d's water sets its light direction at every physics step) refit every BLAS of the
+	// material on those frames. Values hashed in vertex_input_values_key, the RD textures in vertex_input_textures, as for
+	// omm_alpha_key.
+	uint64_t vertex_inputs_key = 0;
+	uint64_t vertex_input_values_key = 0;
+	LocalVector<RID> vertex_input_textures;
+	void update_vertex_inputs_key();
 };
 
 struct RTCacheEntry {
@@ -743,7 +753,7 @@ struct RTDeformedCacheEntry {
 	bool displaced_guard_rebuild = false; // A refit kept vertices vertex() turned on or off (raytracing_displace.glsl).
 	uint32_t displaced_slot = 0;
 	uint32_t displaced_prev_offset = 0; // Bytes to the previous frame's positions in displaced_vb.
-	uint16_t displaced_material_counter = 0;
+	uint64_t displaced_vertex_inputs = 0; // RTMaterialData::vertex_inputs_key vertex() was evaluated with.
 	uint32_t displaced_instance_uniforms_hash = 0; // The instance uniforms and global shader parameters vertex() was evaluated with.
 	RTVertexUniformsHash vertex_uniforms; // Their current hash.
 	bool displaced_deferred = false; // A change waits for the surface's next update frame (far from the camera).
@@ -853,6 +863,9 @@ struct RTLodViewKey {
 struct RTMaterialCacheEntry {
 	RTMaterialData *ptr = nullptr;
 	uint32_t last_used_frame = 0;
+	// The frame whose first process_material() call checked the entry's textures and hit group slot: the frame's later
+	// calls (one per surface using the material) return it at once.
+	uint32_t checked_frame = UINT32_MAX;
 	uint16_t cached_counter = 0;
 	uint32_t cached_rid_version = 0;
 };
@@ -1260,8 +1273,9 @@ private:
 	uint64_t buffers_read_by_address_build = 0;
 	uint32_t buffers_read_by_address_sizes[5] = {}; // The sizes of the lists it was gathered from.
 
-	// The device address of every buffer queried (_buffer_address()), emptied every BUFFER_ADDRESS_CACHE_FRAMES.
-	HashMap<RID, uint64_t> buffer_address_cache;
+	// The device address of every buffer queried (_buffer_address()), emptied every BUFFER_ADDRESS_CACHE_FRAMES. An
+	// AHashMap (elements stored contiguously): ~6,000 lookups a frame, where HashMap's node per element missed the cache.
+	AHashMap<RID, uint64_t> buffer_address_cache;
 	uint32_t buffer_address_cache_frame = 0;
 	uint64_t _buffer_address(RID p_buffer);
 	// Points r_geom at those of p_mm_rid (its current instances), when it has colors or custom data, or is merged

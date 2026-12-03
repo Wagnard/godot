@@ -1067,23 +1067,44 @@ Error RenderingDevice::tlas_build_from_buffer(RID p_tlas, RID p_instance_buffer,
 		return err;
 	}
 
-	_tlas_remove_blas_dependencies(tlas, p_tlas);
-
+	// The links with the BLASes are updated by difference with the previous build: most stay from one frame to the next,
+	// and unlinking then relinking all of them (a HashSet on each side) cost the render thread ~0.2 ms a frame for a few
+	// thousand BLASes. Each BLAS listed is marked with this build's serial (duplicates skipped); the linked BLASes left
+	// unmarked are unlinked.
+	const uint64_t build_serial = ++acceleration_structure_build_serial;
 	thread_local LocalVector<RDD::AccelerationStructureID> blases;
 	thread_local LocalVector<RDG::ResourceTracker *> draw_trackers;
+	thread_local LocalVector<RID> unlisted_blases;
 	blases.clear();
 	draw_trackers.clear();
+	unlisted_blases.clear();
 
 	for (const RID &blas_rid : p_blases) {
 		AccelerationStructure *blas = acceleration_structure_owner.get_or_null(blas_rid);
-		if (tlas->acceleration_structure_dependencies.has(blas_rid)) {
+		if (blas->dependency_mark == build_serial) {
 			continue;
 		}
-		tlas->acceleration_structure_dependencies.insert(blas_rid);
-		blas->acceleration_structure_dependencies.insert(p_tlas);
+		blas->dependency_mark = build_serial;
+		if (!tlas->acceleration_structure_dependencies.has(blas_rid)) {
+			tlas->acceleration_structure_dependencies.insert(blas_rid);
+			blas->acceleration_structure_dependencies.insert(p_tlas);
+		}
 		blases.push_back(blas->driver_id);
 		if (blas->draw_tracker != nullptr) {
 			draw_trackers.push_back(blas->draw_tracker);
+		}
+	}
+	for (const RID &blas_rid : tlas->acceleration_structure_dependencies) {
+		const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(blas_rid);
+		if (blas == nullptr || blas->dependency_mark != build_serial) {
+			unlisted_blases.push_back(blas_rid);
+		}
+	}
+	for (const RID &blas_rid : unlisted_blases) {
+		tlas->acceleration_structure_dependencies.erase(blas_rid);
+		AccelerationStructure *blas = acceleration_structure_owner.get_or_null(blas_rid);
+		if (blas != nullptr) {
+			blas->acceleration_structure_dependencies.erase(p_tlas);
 		}
 	}
 
@@ -1098,7 +1119,7 @@ Error RenderingDevice::tlas_build_from_buffer(RID p_tlas, RID p_instance_buffer,
 	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
 
 	tlas->invalidated = false;
-	tlas->build_serial = ++acceleration_structure_build_serial;
+	tlas->build_serial = build_serial;
 #ifdef DEV_ENABLED
 	tlas->batch_blases.clear();
 #endif

@@ -1473,6 +1473,8 @@ private:
 		HashSet<RID> acceleration_structure_dependencies;
 		bool invalidated = true;
 		uint64_t build_serial = 0;
+		// BLAS: the serial of the last tlas_build_from_buffer() that listed it (its links updated by difference).
+		uint64_t dependency_mark = 0;
 		uint64_t size = 0;
 
 		// Scratch buffer of the tracked builds of a TLAS, owned by it. A tracked BLAS build takes a range of the frame's

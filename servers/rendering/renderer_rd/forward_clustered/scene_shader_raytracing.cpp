@@ -1136,6 +1136,27 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 			r_entry.vertex_global_uniforms.push_back(kv.key);
 		}
 	}
+	// As conservative: the material's own uniforms read there, values (material.<identifier>) and textures (<identifier>,
+	// a define naming its bindless slot; global textures included, bound by the material). Only a change of these moves
+	// the displaced geometry; a parameter only fragment() reads does not evaluate vertex() again.
+	// The textures' declarations are still in the globals here: left out of the search.
+	String vertex_globals = r_entry.fragment_globals;
+	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &kv : uniform_sink) {
+		if (ShaderLanguage::is_sampler_type(kv.value.type)) {
+			_strip_texture_globals(vertex_globals, kv.key);
+		}
+	}
+	r_entry.vertex_material_uniforms.clear();
+	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &kv : uniform_sink) {
+		const bool global_texture = kv.value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL && ShaderLanguage::is_sampler_type(kv.value.type);
+		if (kv.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL && !global_texture) {
+			continue;
+		}
+		const String identifier = ShaderLanguage::is_sampler_type(kv.value.type) ? _uniform_identifier(kv.key) : "material." + _uniform_identifier(kv.key);
+		if (r_entry.vertex_code.contains(identifier) || vertex_globals.contains(identifier)) {
+			r_entry.vertex_material_uniforms.insert(kv.key);
+		}
+	}
 	r_entry.uniform_members = gen_code.uniforms;
 	r_entry.uniform_total_size = gen_code.uniform_total_size;
 	r_entry.uniform_offsets = gen_code.uniform_offsets;
