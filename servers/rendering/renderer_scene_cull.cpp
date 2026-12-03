@@ -1975,12 +1975,32 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		p_instance->scenario->instance_visibility[p_instance->visibility_index].position = p_instance->transformed_aabb.get_center();
 	}
 
+	// Pairs stay valid while the instance stays inside the box it was paired with: a pairing margin, as Godot 3's BVH had
+	// (rendering/quality/spatial_partitioning/bvh_collision_margin). A light or an object that only jitters, such as a
+	// flickering torch, is then not paired again with everything in its range every frame. A box that grew out of it or
+	// shrank by more than a move inside it could do, or new dependencies (a light's bake mode: what it pairs with), pair
+	// again.
+	if (p_instance->pairing_valid && !p_instance->update_dependencies && pairing_margin > 0.0) {
+		const Vector3 low = p_instance->transformed_aabb.position - p_instance->pairing_aabb.position;
+		const Vector3 high = p_instance->pairing_aabb.get_end() - p_instance->transformed_aabb.get_end();
+		const real_t max_gap = pairing_margin * 2.0;
+		if (low.x >= 0.0 && low.y >= 0.0 && low.z >= 0.0 && high.x >= 0.0 && high.y >= 0.0 && high.z >= 0.0 &&
+				low.x <= max_gap && low.y <= max_gap && low.z <= max_gap && high.x <= max_gap && high.y <= max_gap && high.z <= max_gap) {
+			p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+			return;
+		}
+	}
+
 	//move instance and repair
 	pair_pass++;
+
+	p_instance->pairing_aabb = p_instance->transformed_aabb.grow(pairing_margin);
+	p_instance->pairing_valid = true;
 
 	PairInstances pair;
 
 	pair.instance = p_instance;
+	pair.query_aabb = p_instance->pairing_aabb.grow(pairing_margin * 2.0);
 	pair.pair_allocator = &pair_allocator;
 	pair.pair_pass = pair_pass;
 	pair.pair_mask = 0;
@@ -2033,6 +2053,8 @@ void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
 	}
+
+	p_instance->pairing_valid = false;
 
 	while (p_instance->pairs.first()) {
 		InstancePair *pair = p_instance->pairs.first()->self();
@@ -4880,6 +4902,7 @@ RendererSceneCull::RendererSceneCull() {
 	}
 
 	indexer_update_iterations = GLOBAL_GET("rendering/limits/spatial_indexer/update_iterations_per_frame");
+	pairing_margin = MAX((real_t)0.0, (real_t)GLOBAL_GET("rendering/limits/spatial_indexer/pairing_margin"));
 	thread_cull_threshold = GLOBAL_GET("rendering/limits/spatial_indexer/threaded_cull_minimum_instances");
 	thread_cull_threshold = MAX(thread_cull_threshold, (uint32_t)WorkerThreadPool::get_singleton()->get_thread_count()); //make sure there is at least one thread per CPU
 	RendererSceneOcclusionCull::HZBuffer::occlusion_jitter_enabled = GLOBAL_GET("rendering/occlusion_culling/jitter_projection");

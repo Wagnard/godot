@@ -376,6 +376,8 @@ public:
 	};
 
 	int indexer_update_iterations = 0;
+	// rendering/limits/spatial_indexer/pairing_margin: how far an instance can move before it is paired again.
+	real_t pairing_margin = 0.0;
 
 	mutable RID_Owner<Scenario, true> scenario_owner;
 
@@ -509,6 +511,10 @@ public:
 
 		SelfList<InstancePair>::List pairs;
 		uint64_t pair_check;
+		// The box the instance was last paired with: transformed_aabb grown by the pairing margin. While a move keeps the
+		// instance inside it, its pairs stay valid and it is not paired again (_update_instance()).
+		AABB pairing_aabb;
+		bool pairing_valid = false;
 
 		DependencyTracker dependency_tracker;
 
@@ -845,11 +851,15 @@ public:
 		DynamicBVH *bvh2 = nullptr; //some may need to cull in two
 		uint32_t pair_mask;
 		uint64_t pair_pass;
+		// The pairing boxes of both instances are tested (instance->pairing_aabb against the other's), so a pair found here
+		// stays valid while each of them moves inside its own box. Another instance's box can reach twice the margin past
+		// its bounds in the BVH, so the BVH is queried with instance->pairing_aabb grown by that much.
+		AABB query_aabb;
 
 		_FORCE_INLINE_ bool operator()(void *p_data) {
 			Instance *p_instance = (Instance *)p_data;
 
-			if (instance != p_instance && instance->transformed_aabb.intersects(p_instance->transformed_aabb) && (pair_mask & (1 << p_instance->base_type))) {
+			if (instance != p_instance && instance->pairing_aabb.intersects(p_instance->pairing_aabb) && (pair_mask & (1 << p_instance->base_type))) {
 				//test is more coarse in indexer
 				p_instance->pair_check = pair_pass;
 				InstancePair *pair = pair_allocator->alloc();
@@ -862,10 +872,10 @@ public:
 
 		void pair() {
 			if (bvh) {
-				bvh->aabb_query(instance->transformed_aabb, *this);
+				bvh->aabb_query(query_aabb, *this);
 			}
 			if (bvh2) {
-				bvh2->aabb_query(instance->transformed_aabb, *this);
+				bvh2->aabb_query(query_aabb, *this);
 			}
 			while (instance->pairs.first()) {
 				InstancePair *pair = instance->pairs.first()->self();

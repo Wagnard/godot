@@ -3310,6 +3310,9 @@
 			Max number of positional lights renderable in a frame. If more lights than this number are used, they will be ignored. Setting this low will slightly reduce memory usage and may decrease shader compile times, particularly on web. For most uses, the default value is suitable, but consider lowering as much as possible on web export.
 			[b]Note:[/b] This setting is only effective when using the Compatibility rendering method, not Forward+ and Mobile.
 		</member>
+		<member name="rendering/limits/spatial_indexer/pairing_margin" type="float" setter="" getter="" default="0.1">
+			Margin by which the bounds of 3D instances are grown when they are paired with the lights, reflection probes, decals, [VoxelGI] and lightmaps they touch. An instance that moves less than this margin, such as a light that jitters to flicker, is not paired again, which saves CPU time on the rendering thread. In exchange, instances up to twice this distance from a light (or another of these) can be paired with it: it can then count against the per-object limits of the Mobile and Compatibility renderers, and redraw shadows when it moves. [code]0.0[/code] pairs again on every move.
+		</member>
 		<member name="rendering/limits/spatial_indexer/threaded_cull_minimum_instances" type="int" setter="" getter="" default="1000">
 			The minimum number of instances that must be present in a scene to enable culling computations on multiple threads. If a scene has fewer instances than this number, culling is done on a single thread.
 		</member>
