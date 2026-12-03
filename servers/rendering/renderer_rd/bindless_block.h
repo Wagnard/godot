@@ -40,6 +40,12 @@ public:
 
 	uint32_t add_texture(RID p_texture);
 
+	// p_old_texture's slot now holds p_new_texture, which RD::texture_replace_rid() put in its place (texture streaming): the
+	// sets made from the table were patched by it, so nothing is created again and the version stays. Returns the slot,
+	// or UINT32_MAX when p_old_texture is not in the table.
+	uint32_t forward_texture(RID p_old_texture, RID p_new_texture);
+	RID get_texture(uint32_t p_index) const { return p_index < textures.size() ? textures[p_index] : RID(); }
+
 	// p_default_texture fills unused slots and sets the type of the table: a texture of another type is replaced by it,
 	// as one wrong descriptor would invalidate the whole set.
 	void initialize(RenderingDevice *p_rd, RID p_default_texture);

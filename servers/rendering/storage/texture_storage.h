@@ -71,6 +71,10 @@ public:
 	virtual void texture_external_initialize(RID p_texture, int p_width, int p_height, uint64_t p_external_buffer) = 0;
 	virtual void texture_proxy_initialize(RID p_texture, RID p_base) = 0; //all slices, then all the mipmaps, must be coherent
 	virtual void texture_drawable_initialize(RID p_texture, int p_width, int p_height, RSE::TextureDrawableFormat p_format, const Color &p_color, bool p_with_mipmaps) = 0;
+	// A streamed texture's new mip level (texture streaming): p_mipmaps levels of p_width x p_height, of which only the
+	// first, p_top_mipmap, is given (or none when the level drops); texture_replace_compatible() then copies the others on
+	// the GPU from the texture it replaces. Only renderers whose rendering device supports it implement it.
+	virtual void texture_2d_streamed_initialize(RID p_texture, Image::Format p_format, int p_width, int p_height, int p_mipmaps, const Ref<Image> &p_top_mipmap) = 0;
 
 	virtual RID texture_create_from_native_handle(RSE::TextureType p_type, Image::Format p_format, uint64_t p_native_handle, int p_width, int p_height, int p_depth, int p_layers = 1, RSE::TextureLayeredType p_layered_type = RSE::TEXTURE_LAYERED_2D_ARRAY) = 0;
 

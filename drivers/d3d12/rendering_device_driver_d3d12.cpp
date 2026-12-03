@@ -8147,6 +8147,15 @@ uint64_t RenderingDeviceDriverD3D12::get_total_memory_reserved() {
 	return local_budget.Stats.BlockBytes + non_local_budget.Stats.BlockBytes;
 }
 
+void RenderingDeviceDriverD3D12::get_video_memory_budget(uint64_t &r_budget, uint64_t &r_usage) {
+	// D3D12MA::Budget::BudgetBytes / UsageBytes come from IDXGIAdapter3::QueryVideoMemoryInfo(): the local segment group
+	// is the video memory on a discrete GPU, all the memory D3D12 may use on an integrated one (D3D12MA::Allocator::GetBudget()).
+	D3D12MA::Budget local_budget;
+	allocator->GetBudget(&local_budget, nullptr);
+	r_budget = local_budget.BudgetBytes;
+	r_usage = local_budget.UsageBytes;
+}
+
 uint64_t RenderingDeviceDriverD3D12::get_lazily_memory_used() {
 	return 0;
 }

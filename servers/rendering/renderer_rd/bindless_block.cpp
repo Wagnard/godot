@@ -30,6 +30,8 @@
 
 #include "bindless_block.h"
 
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+
 void BindlessBlock::initialize(RenderingDevice *p_rd, RID p_default_texture) {
 	ERR_FAIL_NULL(p_rd);
 	ERR_FAIL_COND(!p_default_texture.is_valid());
@@ -65,10 +67,17 @@ void BindlessBlock::begin_frame() {
 // any was. begin_frame() only scrubs when the uniform set was invalidated, which misses a texture added after the set was
 // created and destroyed before the next one (textures replaced while a map loads): uniform_set_create() then failed on
 // it ("is not a valid texture"), and the tracer went a frame without its textures.
+// A texture replaced through RD::texture_replace_rid() (texture streaming, TextureStorage::texture_rd_get_replacement())
+// keeps its slot under its replacement instead.
 bool BindlessBlock::_scrub_dead_textures() {
 	bool scrubbed = false;
+	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	for (uint32_t i = 1; i < textures.size(); i++) {
 		if (textures[i] == default_texture || rd->texture_is_valid(textures[i])) {
+			continue;
+		}
+		const RID replacement = texture_storage ? texture_storage->texture_rd_get_replacement(textures[i]) : RID();
+		if (replacement.is_valid() && forward_texture(textures[i], replacement) == i) {
 			continue;
 		}
 		texture_to_index.erase(textures[i]);
@@ -118,6 +127,29 @@ uint32_t BindlessBlock::add_texture(RID p_texture) {
 	}
 
 	texture_to_index[p_texture] = index;
+	return index;
+}
+
+uint32_t BindlessBlock::forward_texture(RID p_old_texture, RID p_new_texture) {
+	ERR_FAIL_COND_V(!is_initialized(), UINT32_MAX);
+
+	HashMap<RID, uint32_t>::Iterator it = texture_to_index.find(p_old_texture);
+	if (!it) {
+		return UINT32_MAX;
+	}
+	// texture_replace_compatible() keeps the type; anything else would have to be re-created, as add_texture() would.
+	if (!rd->texture_is_valid(p_new_texture) || rd->texture_get_format(p_new_texture).texture_type != texture_type) {
+		return UINT32_MAX;
+	}
+
+	const uint32_t index = it->value;
+	texture_to_index.remove(it);
+	textures[index] = p_new_texture;
+	// The replacement may already have a slot of its own (added after the replacement, before this forward): add_texture()
+	// keeps returning that one, and this one keeps the same texture for whoever still uses its index, until it dies.
+	if (!texture_to_index.has(p_new_texture)) {
+		texture_to_index[p_new_texture] = index;
+	}
 	return index;
 }
 

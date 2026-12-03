@@ -640,6 +640,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	}
 #endif
 	_register_requested_device_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, false);
+	// The video memory budget (get_video_memory_budget()): query only, no device state.
+	_register_requested_device_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, false);
 
 	{
 		// Debug marker extensions.
@@ -1909,6 +1911,11 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 	}
 	if (buffer_device_address_support) {
 		allocator_info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	}
+	// The system's budget and this process's usage of it (get_video_memory_budget()). VMA needs the device extension
+	// enabled and Vulkan 1.1 or VK_KHR_get_physical_device_properties2 (VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT).
+	if (enabled_device_extension_names.has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) && allocator_info.vulkanApiVersion >= VK_API_VERSION_1_1) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
 	// See GH-125146 for context.
 	if (physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_AMD && physical_device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
@@ -8643,7 +8650,10 @@ inline String RenderingDeviceDriverVulkan::get_vulkan_result(VkResult err) {
 /********************/
 
 void RenderingDeviceDriverVulkan::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
-	// Per-frame segments are not required in Vulkan.
+	// Per-frame segments are not required in Vulkan. With VK_EXT_memory_budget, VMA fetches the budget in
+	// vmaSetCurrentFrameIndex() (as D3D12MA does in SetCurrentFrameIndex(), see the D3D12 driver), otherwise only every 30
+	// allocations.
+	vmaSetCurrentFrameIndex(allocator, p_frames_drawn);
 }
 
 void RenderingDeviceDriverVulkan::end_segment() {
@@ -8796,6 +8806,26 @@ uint64_t RenderingDeviceDriverVulkan::get_total_memory_reserved() {
 	}
 
 	return total_memory_reserved;
+}
+
+void RenderingDeviceDriverVulkan::get_video_memory_budget(uint64_t &r_budget, uint64_t &r_usage) {
+	// VmaBudget::budget / usage: from VK_EXT_memory_budget when enabled (VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT),
+	// otherwise VMA's estimate (80 % of the heap size, its own blocks). Summed over the device-local heaps: the video
+	// memory on a discrete GPU, the shared memory on an integrated one.
+	const VkPhysicalDeviceMemoryProperties *memory_properties = nullptr;
+	vmaGetMemoryProperties(allocator, &memory_properties);
+
+	VmaBudget *budgets = ALLOCA_ARRAY(VmaBudget, memory_properties->memoryHeapCount);
+	vmaGetHeapBudgets(allocator, budgets);
+
+	r_budget = 0;
+	r_usage = 0;
+	for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
+		if (memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+			r_budget += budgets[i].budget;
+			r_usage += budgets[i].usage;
+		}
+	}
 }
 
 uint64_t RenderingDeviceDriverVulkan::get_lazily_memory_used() {

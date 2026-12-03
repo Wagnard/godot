@@ -115,6 +115,11 @@ public:
 	virtual RID texture_external_create(int p_width, int p_height, uint64_t p_external_buffer = 0) = 0;
 	virtual RID texture_proxy_create(RID p_base) = 0;
 	virtual RID texture_drawable_create(int p_width, int p_height, RSE::TextureDrawableFormat p_format, const Color &p_color = Color(1, 1, 1, 1), bool p_with_mipmaps = false) = 0;
+	// Texture streaming, renderers with a RenderingDevice only: a texture for a streamed texture's new mip level, to be
+	// passed to texture_replace_compatible(). It has p_mipmaps levels of p_width x p_height; only the first, p_top_mipmap,
+	// is uploaded (an image without mipmaps, or null when the level drops), the others are copied on the GPU from the
+	// texture it replaces. Called from a thread other than the rendering server's, it returns once its upload is done.
+	virtual RID texture_2d_streamed_create(Image::Format p_format, int p_width, int p_height, int p_mipmaps, const Ref<Image> &p_top_mipmap) = 0;
 
 	virtual RID texture_create_from_native_handle(RSE::TextureType p_type, Image::Format p_format, uint64_t p_native_handle, int p_width, int p_height, int p_depth, int p_layers = 1, RSE::TextureLayeredType p_layered_type = RSE::TEXTURE_LAYERED_2D_ARRAY) = 0;
 

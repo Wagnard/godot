@@ -3017,6 +3017,12 @@
 		<constant name="MEMORY_RESERVED" value="5" enum="MemoryType">
 			Video memory the driver's allocator holds from the device: its memory blocks and dedicated allocations. Space freed inside a block that still holds other resources stays counted, so this is at least [constant MEMORY_TOTAL]; the difference is memory that freed resources left reserved. Drivers without such an allocator report [constant MEMORY_TOTAL].
 		</constant>
+		<constant name="MEMORY_VIDEO_BUDGET" value="6" enum="MemoryType">
+			Video memory the operating system currently lets this process use, in bytes: [code]QueryVideoMemoryInfo()[/code]'s budget on Direct3D 12, [code]VK_EXT_memory_budget[/code]'s on Vulkan (an estimate from the heap sizes on a device without that extension). It depends on the other applications using the GPU and can change at any time. Staying under it avoids the system moving resources out of video memory. On an integrated GPU, it is the shared memory available to the GPU. [code]0[/code] if the driver cannot tell.
+		</constant>
+		<constant name="MEMORY_VIDEO_USAGE" value="7" enum="MemoryType">
+			Video memory this process currently uses as counted against [constant MEMORY_VIDEO_BUDGET], in bytes: every allocation of the process, including those made outside the [RenderingDevice] (swap chain, driver internals, other libraries). [code]0[/code] if the driver cannot tell.
+		</constant>
 		<constant name="INVALID_ID" value="-1">
 			Returned by functions that return an ID if a value is invalid.
 		</constant>

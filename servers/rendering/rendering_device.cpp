@@ -2386,6 +2386,24 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 /*****************/
 
 RID RenderingDevice::texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data) {
+	return _texture_create_internal(p_format, p_view, p_data, -1);
+}
+
+RID RenderingDevice::texture_create_streamed(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data, uint32_t p_data_mipmaps) {
+	ERR_FAIL_COND_V(p_data_mipmaps > p_format.mipmaps, RID());
+	ERR_FAIL_COND_V_MSG((p_data_mipmaps == 0) != p_data.is_empty(), RID(), "Data must be given for the texture's first levels, and only then.");
+	ERR_FAIL_COND_V_MSG(!(p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) || !(p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT), RID(),
+			"A streamed texture is sampled, and its levels without data are copied to it (TEXTURE_USAGE_CAN_COPY_TO_BIT).");
+	ERR_FAIL_COND_V_MSG(p_format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT | TEXTURE_USAGE_VRS_ATTACHMENT_BIT), RID(),
+			"A streamed texture must stay immutable: no attachment or storage usage.");
+	return _texture_create_internal(p_format, p_view, p_data, p_data_mipmaps);
+}
+
+RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data, int32_t p_data_mipmaps) {
+	// p_data_mipmaps -1: p_data holds every level, or nothing. 0 or more (texture_create_streamed()): an immutable texture
+	// of which p_data holds the first p_data_mipmaps levels.
+	const bool streamed = p_data_mipmaps >= 0;
+
 	// Some adjustments will happen.
 	TextureFormat format = p_format;
 
@@ -2459,7 +2477,11 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 			"Too many mipmaps requested for texture format and dimensions (" + itos(format.mipmaps) + "), maximum allowed: (" + itos(required_mipmaps) + ").");
 
 	Vector<Vector<uint8_t>> data = p_data;
-	bool immediate_flush = false;
+	// A streamed texture made off the render thread is uploaded and waited for by its own thread: it replaces a texture
+	// already on screen, so nothing waits for it, and a frame that used it while its upload was still in flight would wait
+	// for the copy queue (the frame time spikes of texture streaming).
+	bool immediate_flush = streamed && !p_data.is_empty() && render_thread_id != Thread::get_caller_id();
+	const uint32_t data_mipmaps = streamed ? uint32_t(p_data_mipmaps) : format.mipmaps;
 
 	// If this is a VRS texture, we make sure that it is created with valid initial data. This prevents a crash on Qualcomm Snapdragon XR2 Gen 1
 	// (used in Quest 2, Quest Pro, Pico 4, HTC Vive XR Elite and others) where the driver will read the texture before we've had time to finish updating it.
@@ -2480,7 +2502,7 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 				"Default supplied data for image format is of invalid length (" + itos(data.size()) + "), should be (" + itos(format.array_layers) + ").");
 
 		for (uint32_t i = 0; i < format.array_layers; i++) {
-			uint32_t required_size = get_image_format_required_size(format.format, format.width, format.height, format.depth, format.mipmaps);
+			uint32_t required_size = get_image_format_required_size(format.format, format.width, format.height, format.depth, data_mipmaps);
 			ERR_FAIL_COND_V_MSG((uint32_t)data[i].size() != required_size, RID(),
 					"Data for slice index " + itos(i) + " (mapped to layer " + itos(i) + ") differs in size (supplied: " + itos(data[i].size()) + ") than what is required by the format (" + itos(required_size) + ").");
 		}
@@ -2560,7 +2582,8 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 	texture.usage_flags = format.usage_bits & ~forced_usage_bits;
 	texture.samples = format.samples;
 	texture.allowed_shared_formats = format.shareable_formats;
-	texture.has_initial_data = !data.is_empty();
+	// A streamed texture's levels without data are written by texture_copy_shared_mipmaps() before any use.
+	texture.has_initial_data = !data.is_empty() || streamed;
 
 	if (driver->api_trait_get(RDD::API_TRAIT_TEXTURE_OUTPUTS_REQUIRE_CLEARS)) {
 		// Check if a clear for this texture must be performed the first time it's used if the driver requires explicit clears after initialization.
@@ -2582,7 +2605,7 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 
 	// Textures are only assumed to be immutable if they have initial data and none of the other bits that indicate write usage are enabled.
 	bool texture_mutable_by_default = texture.usage_flags & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT);
-	if (data.is_empty() || texture_mutable_by_default) {
+	if ((data.is_empty() && !streamed) || texture_mutable_by_default) {
 		_texture_make_mutable(&texture, RID());
 	}
 
@@ -2597,7 +2620,7 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 		const bool use_general_in_copy_queues = driver->api_trait_get(RDD::API_TRAIT_USE_GENERAL_IN_COPY_QUEUES);
 		const RDD::TextureLayout dst_layout = use_general_in_copy_queues ? RDD::TEXTURE_LAYOUT_GENERAL : RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL;
 		for (uint32_t i = 0; i < format.array_layers; i++) {
-			_texture_initialize(id, i, data[i], dst_layout, immediate_flush);
+			_texture_initialize(id, i, data[i], data_mipmaps, dst_layout, immediate_flush);
 		}
 
 		if (texture.draw_tracker != nullptr) {
@@ -2946,7 +2969,7 @@ uint32_t RenderingDevice::_texture_alignment(Texture *p_texture) const {
 	return least_common_multiple(alignment, driver->api_trait_get(RDD::API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT));
 }
 
-Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush) {
+Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, bool p_immediate_flush) {
 	Texture *texture = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL_V(texture, ERR_INVALID_PARAMETER);
 
@@ -2958,9 +2981,10 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 
 	uint32_t layer_count = _texture_layer_count(texture);
 	ERR_FAIL_COND_V(p_layer >= layer_count, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_data_mipmaps == 0 || p_data_mipmaps > texture->mipmaps, ERR_INVALID_PARAMETER);
 
 	uint32_t width, height;
-	uint32_t tight_mip_size = get_image_format_required_size(texture->format, texture->width, texture->height, texture->depth, texture->mipmaps, &width, &height);
+	uint32_t tight_mip_size = get_image_format_required_size(texture->format, texture->width, texture->height, texture->depth, p_data_mipmaps, &width, &height);
 	uint32_t required_size = tight_mip_size;
 	uint32_t required_align = _texture_alignment(texture);
 
@@ -3003,7 +3027,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 				tb.prev_layout = RDD::TEXTURE_LAYOUT_UNDEFINED;
 				tb.next_layout = p_dst_layout;
 				tb.subresources.aspect = texture->barrier_aspect_flags;
-				tb.subresources.mipmap_count = texture->mipmaps;
+				tb.subresources.mipmap_count = p_data_mipmaps;
 				tb.subresources.base_layer = p_layer;
 				tb.subresources.layer_count = 1;
 				driver->command_pipeline_barrier(transfer_worker->command_buffer, RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, RDD::PIPELINE_STAGE_COPY_BIT, {}, {}, tb, {});
@@ -3013,7 +3037,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 		uint32_t mipmap_offset = 0;
 		uint32_t logic_width = texture->width;
 		uint32_t logic_height = texture->height;
-		for (uint32_t mm_i = 0; mm_i < texture->mipmaps; mm_i++) {
+		for (uint32_t mm_i = 0; mm_i < p_data_mipmaps; mm_i++) {
 			uint32_t depth = 0;
 			uint32_t image_total = get_image_format_required_size(texture->format, texture->width, texture->height, texture->depth, mm_i + 1, &width, &height, &depth);
 
@@ -3073,7 +3097,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 				tb.prev_layout = p_dst_layout;
 				tb.next_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 				tb.subresources.aspect = texture->barrier_aspect_flags;
-				tb.subresources.mipmap_count = texture->mipmaps;
+				tb.subresources.mipmap_count = p_data_mipmaps;
 				tb.subresources.base_layer = p_layer;
 				tb.subresources.layer_count = 1;
 				transfer_worker->texture_barriers.push_back(tb);
@@ -3884,6 +3908,154 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const 
 	draw_graph->add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
 
 	return OK;
+}
+
+Error RenderingDevice::texture_copy_shared_mipmaps(RID p_from_texture, uint32_t p_from_mipmap, RID p_to_texture, uint32_t p_to_mipmap, uint32_t p_mipmaps) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(p_mipmaps == 0, ERR_INVALID_PARAMETER);
+
+	Texture *src_tex = texture_owner.get_or_null(p_from_texture);
+	ERR_FAIL_NULL_V(src_tex, ERR_INVALID_PARAMETER);
+	Texture *dst_tex = texture_owner.get_or_null(p_to_texture);
+	ERR_FAIL_NULL_V(dst_tex, ERR_INVALID_PARAMETER);
+
+	ERR_FAIL_COND_V_MSG(src_tex->owner.is_valid() || dst_tex->owner.is_valid(), ERR_INVALID_PARAMETER, "Pass the textures shared views are made from, not the views.");
+	ERR_FAIL_COND_V_MSG(!(src_tex->usage_flags & TEXTURE_USAGE_CAN_COPY_FROM_BIT), ERR_INVALID_PARAMETER, "Source texture requires TEXTURE_USAGE_CAN_COPY_FROM_BIT.");
+	ERR_FAIL_COND_V_MSG(!(dst_tex->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER, "Destination texture requires TEXTURE_USAGE_CAN_COPY_TO_BIT.");
+	ERR_FAIL_COND_V_MSG(src_tex->format != dst_tex->format || src_tex->type != dst_tex->type || src_tex->layers != dst_tex->layers || src_tex->samples != dst_tex->samples || src_tex->read_aspect_flags != dst_tex->read_aspect_flags, ERR_INVALID_PARAMETER,
+			"Source and destination textures must have the same format, type, layers and samples.");
+	ERR_FAIL_COND_V(p_from_mipmap + p_mipmaps > src_tex->mipmaps || p_to_mipmap + p_mipmaps > dst_tex->mipmaps, ERR_INVALID_PARAMETER);
+
+	ERR_FAIL_COND_V_MSG(MAX(1u, src_tex->width >> p_from_mipmap) != MAX(1u, dst_tex->width >> p_to_mipmap) || MAX(1u, src_tex->height >> p_from_mipmap) != MAX(1u, dst_tex->height >> p_to_mipmap) || MAX(1u, src_tex->depth >> p_from_mipmap) != MAX(1u, dst_tex->depth >> p_to_mipmap), ERR_INVALID_PARAMETER,
+			"The copied levels must have the same size in both textures.");
+
+	// The copy is recorded ahead of the frame's graph, which knows nothing of it: both textures must be ones the graph
+	// never tracks (immutable, sampled), so that they are in the sampling layout outside the transfer barriers.
+	ERR_FAIL_COND_V_MSG(src_tex->draw_tracker != nullptr || dst_tex->draw_tracker != nullptr, ERR_UNAVAILABLE,
+			"Shared levels can only be copied between immutable textures.");
+
+	// A texture whose upload is still in a transfer worker makes this frame wait for that worker, whose barriers must come
+	// first (the destination's first levels, the source's whole chain).
+	_check_transfer_worker_texture(src_tex);
+	_check_transfer_worker_texture(dst_tex);
+
+	Frame::SharedMipmapCopy copy;
+	copy.src = src_tex->driver_id;
+	copy.dst = dst_tex->driver_id;
+	copy.barrier_aspect = src_tex->barrier_aspect_flags;
+	copy.read_aspect = src_tex->read_aspect_flags;
+	copy.src_mipmap = p_from_mipmap;
+	copy.dst_mipmap = p_to_mipmap;
+	copy.mipmaps = p_mipmaps;
+	copy.layers = src_tex->layers;
+	copy.width = MAX(1u, src_tex->width >> p_from_mipmap);
+	copy.height = MAX(1u, src_tex->height >> p_from_mipmap);
+	copy.depth = MAX(1u, src_tex->depth >> p_from_mipmap);
+	frames[frame].shared_mipmap_copies.push_back(copy);
+
+	return OK;
+}
+
+void RenderingDevice::_record_shared_mipmap_copies(RDD::CommandBufferID p_command_buffer, LocalVector<Frame::SharedMipmapCopy> &p_copies) {
+	const bool barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS);
+	thread_local LocalVector<RDD::TextureBarrier> before_barriers;
+	thread_local LocalVector<RDD::TextureBarrier> after_barriers;
+	thread_local LocalVector<RDD::TextureCopyRegion> regions;
+
+	// The copies go in batches, each with one barrier before and one after all of its copies (barriers are batched, as the
+	// D3D12 and Vulkan vendors' guides ask). A batch ends before a copy that touches a texture an earlier copy of the batch
+	// touches: two mip changes of one streamed texture in a frame, whose second copy reads what the first wrote.
+	uint32_t batch_begin = 0;
+	while (batch_begin < p_copies.size()) {
+		uint32_t batch_end = batch_begin + 1;
+		for (; batch_end < p_copies.size(); batch_end++) {
+			const Frame::SharedMipmapCopy &next = p_copies[batch_end];
+			bool shares_texture = false;
+			for (uint32_t i = batch_begin; i < batch_end && !shares_texture; i++) {
+				shares_texture = p_copies[i].src == next.src || p_copies[i].src == next.dst || p_copies[i].dst == next.src || p_copies[i].dst == next.dst;
+			}
+			if (shares_texture) {
+				break;
+			}
+		}
+
+		if (barriers) {
+			before_barriers.clear();
+			after_barriers.clear();
+			for (uint32_t i = batch_begin; i < batch_end; i++) {
+				const Frame::SharedMipmapCopy &copy = p_copies[i];
+
+				// The source is in the sampling layout (an immutable texture); the destination's copied levels were never
+				// written (texture_create_streamed() transitions only the levels it uploads): their contents are discarded.
+				RDD::TextureBarrier src_barrier;
+				src_barrier.texture = copy.src;
+				src_barrier.src_access = RDD::BARRIER_ACCESS_SHADER_READ_BIT;
+				src_barrier.dst_access = RDD::BARRIER_ACCESS_COPY_READ_BIT;
+				src_barrier.prev_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				src_barrier.next_layout = RDD::TEXTURE_LAYOUT_COPY_SRC_OPTIMAL;
+				src_barrier.subresources.aspect = copy.barrier_aspect;
+				src_barrier.subresources.base_mipmap = copy.src_mipmap;
+				src_barrier.subresources.mipmap_count = copy.mipmaps;
+				src_barrier.subresources.layer_count = copy.layers;
+				before_barriers.push_back(src_barrier);
+
+				RDD::TextureBarrier dst_barrier;
+				dst_barrier.texture = copy.dst;
+				dst_barrier.dst_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
+				dst_barrier.prev_layout = RDD::TEXTURE_LAYOUT_UNDEFINED;
+				dst_barrier.next_layout = RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL;
+				dst_barrier.subresources.aspect = copy.barrier_aspect;
+				dst_barrier.subresources.base_mipmap = copy.dst_mipmap;
+				dst_barrier.subresources.mipmap_count = copy.mipmaps;
+				dst_barrier.subresources.layer_count = copy.layers;
+				before_barriers.push_back(dst_barrier);
+
+				src_barrier.src_access = RDD::BARRIER_ACCESS_COPY_READ_BIT;
+				src_barrier.dst_access = RDD::BARRIER_ACCESS_SHADER_READ_BIT;
+				src_barrier.prev_layout = RDD::TEXTURE_LAYOUT_COPY_SRC_OPTIMAL;
+				src_barrier.next_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				after_barriers.push_back(src_barrier);
+
+				dst_barrier.src_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
+				dst_barrier.dst_access = RDD::BARRIER_ACCESS_SHADER_READ_BIT;
+				dst_barrier.prev_layout = RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL;
+				dst_barrier.next_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				after_barriers.push_back(dst_barrier);
+			}
+			driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, RDD::PIPELINE_STAGE_COPY_BIT, {}, {}, before_barriers, {});
+		}
+
+		for (uint32_t i = batch_begin; i < batch_end; i++) {
+			const Frame::SharedMipmapCopy &copy = p_copies[i];
+			regions.clear();
+			uint32_t width = copy.width;
+			uint32_t height = copy.height;
+			uint32_t depth = copy.depth;
+			for (uint32_t j = 0; j < copy.mipmaps; j++) {
+				RDD::TextureCopyRegion region;
+				region.src_subresources.aspect = copy.read_aspect;
+				region.src_subresources.mipmap = copy.src_mipmap + j;
+				region.src_subresources.layer_count = copy.layers;
+				region.dst_subresources.aspect = copy.read_aspect;
+				region.dst_subresources.mipmap = copy.dst_mipmap + j;
+				region.dst_subresources.layer_count = copy.layers;
+				region.size = Vector3i(width, height, depth);
+				regions.push_back(region);
+				width = MAX(1u, width >> 1);
+				height = MAX(1u, height >> 1);
+				depth = MAX(1u, depth >> 1);
+			}
+			driver->command_copy_texture(p_command_buffer, copy.src, RDD::TEXTURE_LAYOUT_COPY_SRC_OPTIMAL, copy.dst, RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL, regions);
+		}
+
+		if (barriers) {
+			driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_COPY_BIT, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, {}, {}, after_barriers, {});
+		}
+
+		batch_begin = batch_end;
+	}
+
+	p_copies.clear();
 }
 
 Error RenderingDevice::texture_resolve_multisample(RID p_from_texture, RID p_to_texture) {
@@ -9718,6 +9890,13 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 		case MEMORY_RESERVED: {
 			return driver->get_total_memory_reserved();
 		}
+		case MEMORY_VIDEO_BUDGET:
+		case MEMORY_VIDEO_USAGE: {
+			uint64_t budget = 0;
+			uint64_t usage = 0;
+			driver->get_video_memory_budget(budget, usage);
+			return p_type == MEMORY_VIDEO_BUDGET ? budget : usage;
+		}
 		default: {
 			DEV_ASSERT(false);
 			return 0;
@@ -9824,6 +10003,11 @@ void RenderingDevice::_replay_frame(uint32_t p_frame, RenderingDeviceGraph *p_gr
 		GodotProfileZoneGrouped(_profile_zone, "transfer barriers");
 		driver->command_pipeline_barrier(command_buffer, RDD::PIPELINE_STAGE_COPY_BIT, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, {}, {}, transfer_barriers, {});
 		transfer_barriers.clear();
+	}
+
+	if (!frames[p_frame].shared_mipmap_copies.is_empty()) {
+		GodotProfileZoneGrouped(_profile_zone, "shared mipmap copies");
+		_record_shared_mipmap_copies(command_buffer, frames[p_frame].shared_mipmap_copies);
 	}
 
 #ifdef DEBUG_ENABLED
@@ -11895,6 +12079,8 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(MEMORY_BLAS);
 	BIND_ENUM_CONSTANT(MEMORY_TLAS);
 	BIND_ENUM_CONSTANT(MEMORY_RESERVED);
+	BIND_ENUM_CONSTANT(MEMORY_VIDEO_BUDGET);
+	BIND_ENUM_CONSTANT(MEMORY_VIDEO_USAGE);
 
 	BIND_CONSTANT(INVALID_ID);
 	BIND_CONSTANT(INVALID_FORMAT_ID);

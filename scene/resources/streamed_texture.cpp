@@ -92,17 +92,26 @@ void StreamedTexture2D::texture_reload(uint8_t p_mip_level) {
 
 	_current_mip.store((uint8_t)new_mip); // Atomic store
 
-	// Recreate the texture at the new mip level.
-	StreamedTexture2DLoadData load_data;
-	load_data.image.instantiate();
-	Error err = _load_data(path_to_file, _current_mip.load(), load_data);
-	if (err != OK) {
-		ERR_PRINT(vformat("Failed to load texture data for %s. Falling back to full reload.", path_to_file));
-		_load_internal(path_to_file, false);
-		return;
+	// Recreate the texture at the new mip level. With a RenderingDevice, only what the texture lacks is read and uploaded
+	// (Unreal's streaming does the same): going down a level uploads nothing, going up one level uploads that level alone,
+	// and the levels both textures have are copied on the GPU. A jump of several levels up reads the whole chain.
+	RID new_texture;
+	if (RS::get_singleton()->get_rendering_device() != nullptr && (new_mip > current_mip || new_mip + 1 == current_mip)) {
+		new_texture = _create_streamed_mip_texture(new_mip, new_mip < current_mip);
 	}
 
-	RID new_texture = RS::get_singleton()->texture_2d_create(load_data.image);
+	if (new_texture.is_null()) {
+		StreamedTexture2DLoadData load_data;
+		load_data.image.instantiate();
+		Error err = _load_data(path_to_file, _current_mip.load(), load_data);
+		if (err != OK) {
+			ERR_PRINT(vformat("Failed to load texture data for %s. Falling back to full reload.", path_to_file));
+			_load_internal(path_to_file, false);
+			return;
+		}
+
+		new_texture = RS::get_singleton()->texture_2d_create(load_data.image);
+	}
 	if (new_texture.is_null()) {
 		ERR_PRINT(vformat("Failed to create new texture for %s. Falling back to full reload.", path_to_file));
 		_load_internal(path_to_file, false);
@@ -260,6 +269,30 @@ Error StreamedTexture2D::_load_data(const String &p_path, const uint8_t p_mip_le
 	p_load_data.image->set_data(mip_width, mip_height, mip_count > 0, header.format, data);
 
 	return OK;
+}
+
+RID StreamedTexture2D::_create_streamed_mip_texture(uint32_t p_mip_level, bool p_upload_top_level) {
+	StreamedTextureFileHeader header;
+	Ref<FileAccess> f;
+	Error err = _parse_header(path_to_file, header, f);
+	ERR_FAIL_COND_V(err != OK, RID());
+	ERR_FAIL_COND_V(header.width == 0 || header.height == 0 || header.width > 16384 || header.height > 16384, RID());
+	ERR_FAIL_COND_V(p_mip_level > header.num_mipmaps, RID());
+
+	const int width = MAX(1u, header.width >> p_mip_level);
+	const int height = MAX(1u, header.height >> p_mip_level);
+	const int mipmaps = header.num_mipmaps - p_mip_level + 1;
+
+	Ref<Image> top_level;
+	if (p_upload_top_level) {
+		Vector<uint8_t> data;
+		err = _load_mips_from_file(f, header, p_mip_level, 1, data);
+		ERR_FAIL_COND_V(err != OK, RID());
+		top_level = Image::create_from_data(width, height, false, header.format, data);
+		ERR_FAIL_COND_V(top_level.is_null() || top_level->is_empty(), RID());
+	}
+
+	return RS::get_singleton()->texture_2d_streamed_create(header.format, width, height, mipmaps, top_level);
 }
 
 Error StreamedTexture2D::_save_data(const String &p_path, const Ref<Image> &p_image, uint32_t p_flags, uint32_t p_streaming_min, uint32_t p_streaming_max) {

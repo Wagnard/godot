@@ -3779,10 +3779,10 @@
 		<member name="rendering/textures/streaming/enabled" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], enables texture streaming. This system dynamically loads and unloads texture mipmaps based on visibility, reducing VRAM usage. Useful for projects with many large textures.
 		</member>
-		<member name="rendering/textures/streaming/inactivity_decay_rate_ms" type="int" setter="" getter="" default="5000">
-			The time (in milliseconds) per mipmap level of quality decay for textures that are no longer visible. When a streamed texture is not requested by the feedback system (e.g., it's off-screen or occluded), its resolution will gradually decrease by one mipmap level for each interval of this duration.
-			For example, with the default value of [code]5000[/code] ms, a texture that hasn't been visible for 10 seconds will have its quality reduced by 2 mipmap levels.
-			Set to [code]0[/code] to disable inactivity decay entirely, keeping textures at their last requested resolution indefinitely.
+		<member name="rendering/textures/streaming/inactivity_decay_rate_ms" type="int" setter="" getter="" default="0">
+			The time (in milliseconds) per mipmap level of quality decay for textures that are no longer visible. When a streamed texture is not requested by the feedback system (e.g., it's off-screen or occluded), its resolution will gradually decrease by one mipmap level for each interval of this duration, whether or not the memory is needed.
+			For example, with a value of [code]5000[/code] ms, a texture that hasn't been visible for 10 seconds will have its quality reduced by 2 mipmap levels.
+			With the default value of [code]0[/code], inactivity decay is disabled: a texture keeps its last requested resolution until [member rendering/textures/streaming/memory_budget_mb] needs the memory, and the textures that have not been requested for the longest are reduced first. This avoids reloading textures one mipmap level at a time each time the camera returns to an area.
 		</member>
 		<member name="rendering/textures/streaming/max_lod" type="int" setter="" getter="" default="3">
 			The maximum LOD (mipmap level) that streamed textures can load. Lower values allow higher resolution textures but use more VRAM. Valid values are [code]0[/code] (full resolution) to [code]13[/code] (lowest resolution).
@@ -3790,11 +3790,15 @@
 		<member name="rendering/textures/streaming/max_ops_per_second" type="int" setter="" getter="" default="200">
 			The maximum number of texture streaming operations (loading/unloading mipmaps) per second. Higher values allow faster adaptation to scene changes but may impact performance.
 		</member>
-		<member name="rendering/textures/streaming/memory_budget_enabled" type="bool" setter="" getter="" default="false">
-			If [code]true[/code], limits the maximum VRAM allocated for streamed textures to the value specified in [member rendering/textures/streaming/memory_budget_mb]. If exceeded, the system reduces the resolution of textures to stay within budget.
+		<member name="rendering/textures/streaming/memory_budget_enabled" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], limits the VRAM used by streamed textures to a budget: by default a percentage of the video memory the operating system lets the process use ([member rendering/textures/streaming/memory_budget_vram_percent]), otherwise [member rendering/textures/streaming/memory_budget_mb]. When the budget is exceeded, the system lowers the resolution of the least important textures one mipmap at a time until they fit: textures with more detail than the view currently needs first, then textures that are no longer visible (least recently seen first), then visible textures (largest first). Textures keep their resolution while the budget allows it.
 		</member>
 		<member name="rendering/textures/streaming/memory_budget_mb" type="int" setter="" getter="" default="512">
-			The maximum VRAM (in megabytes) allocated for streamed textures. If exceeded, the system reduces the resolution of less important textures to stay within budget.
+			The maximum VRAM (in megabytes) allocated for streamed textures. If exceeded, the system reduces the resolution of less important textures to stay within budget. Not used when [member rendering/textures/streaming/memory_budget_vram_percent] is above [code]0[/code], unless the driver cannot report the system's video memory budget.
+		</member>
+		<member name="rendering/textures/streaming/memory_budget_vram_percent" type="int" setter="" getter="" default="90">
+			If above [code]0[/code], the memory budget follows the GPU instead of [member rendering/textures/streaming/memory_budget_mb]: the whole process may use this percentage of the video memory the operating system lets it use ([constant RenderingDevice.MEMORY_VIDEO_BUDGET]), and the streamed textures get what everything else (render targets, meshes, non-streamed textures, ray tracing structures and so on) leaves of it. The budget is updated once per second, so it shrinks on a GPU with less video memory and when other applications use more of it. Requires [member rendering/textures/streaming/memory_budget_enabled]. [member TextureStreaming.memory_budget_mb_override] takes precedence when set.
+			Values close to [code]100[/code] leave no margin for allocations made between two updates. [code]0[/code] uses the fixed [member rendering/textures/streaming/memory_budget_mb] instead.
 		</member>
 		<member name="rendering/textures/streaming/min_lod" type="int" setter="" getter="" default="0">
 			The minimum LOD (mipmap level) that streamed textures start at when loaded. Higher values result in lower initial resolution and faster loading. Valid values are [code]0[/code] (full resolution) to [code]13[/code] (lowest resolution).

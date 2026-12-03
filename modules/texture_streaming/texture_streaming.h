@@ -416,11 +416,11 @@ private:
 	// Settings
 	bool setting_streaming_is_enabled = true;
 	uint32_t setting_budget_mb = 512;
-	bool setting_budget_enabled = false;
+	bool setting_budget_enabled = true;
 	uint8_t setting_min_lod = MIN_LOD_LEVEL; // Best quality mip level - 0 = full resolution
 	uint8_t setting_max_lod = 3; // Worst quality mip level - 3 ≈ 128px for 8K texture
 	uint32_t setting_max_ops_per_second = 500; // 60 fps would be ~8 ops/frame
-	uint64_t setting_inactivity_decay_rate_ms = 5000; // Time per mip level of decay (ms)
+	uint64_t setting_inactivity_decay_rate_ms = 0; // Time per mip level of decay (ms), 0 = only the memory budget reduces
 	uint32_t setting_budget_mb_override = UINT32_MAX;
 	uint8_t setting_min_lod_override = UINT8_MAX;
 	uint8_t setting_max_lod_override = UINT8_MAX;
@@ -430,6 +430,13 @@ private:
 		setting_min_lod_override = UINT8_MAX;
 		setting_max_lod_override = UINT8_MAX;
 	}
+
+	// rendering/textures/streaming/memory_budget_vram_percent: 0 = the fixed memory_budget_mb; otherwise the part of the
+	// system's video memory budget the whole process may use, and the streamed textures get what the rest leaves.
+	uint32_t setting_budget_vram_percent = 90;
+	uint64_t vram_budget_bytes = 0; // Feedback thread only: the budget last derived from the system's.
+	uint64_t vram_budget_refresh_msec = 0;
+	uint64_t _get_memory_budget_bytes(uint64_t p_ticks_msec);
 
 	_FORCE_INLINE_ uint32_t _get_memory_budget_mb() const { return setting_budget_mb_override != UINT32_MAX ? setting_budget_mb_override : setting_budget_mb; }
 	_FORCE_INLINE_ uint8_t _get_system_min_lod() const { return setting_min_lod_override != UINT8_MAX ? setting_min_lod_override : setting_min_lod; }
@@ -448,10 +455,13 @@ private:
 		uint8_t min_lod = MIN_LOD_LEVEL; // Best quality mip level allowed
 		uint8_t max_lod = MAX_LOD_LEVEL; // Worst quality mip level allowed
 		uint8_t target_mip = 0; // Current target mip level (adjusted during budget fitting)
-		uint64_t inactivity_msec = 0; // Time since last shader request for this texture
+		uint64_t inactivity_msec = 0; // Time since last shader request for this texture, 0 within VISIBLE_WINDOW_MSEC
 		uint64_t bytes = 0; // Memory footprint at target_mip (updated as target changes)
 	};
 	LocalVector<FitCandidate> fit_candidates; // Reused across _feedback_buffer_process calls to reduce allocations
+
+	// A texture requested by the shaders within this window is visible for the budget fitting (see FitCandidate).
+	static constexpr uint64_t VISIBLE_WINDOW_MSEC = 1000;
 
 	struct FitCandidateComparator {
 		_FORCE_INLINE_ bool operator()(const FitCandidate *p_a, const FitCandidate *p_b) const {

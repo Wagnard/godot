@@ -1056,6 +1056,14 @@ public:
 	// Device memory the driver's allocator holds: its blocks and dedicated allocations, freed allocations inside a block
 	// still counted. A driver without such a pool reports what it uses.
 	virtual uint64_t get_total_memory_reserved() { return get_total_memory_used(); }
+	// The device-local memory budget the operating system gives this process and the process's current usage of it, all
+	// of it, allocations made outside the driver's allocator included (D3D12: IDXGIAdapter3::QueryVideoMemoryInfo through
+	// D3D12MA::Allocator::GetBudget(); Vulkan: VK_EXT_memory_budget through vmaGetHeapBudgets(), an estimate from the heap
+	// sizes without it). Both 0 when the driver cannot tell. May be called from any thread.
+	virtual void get_video_memory_budget(uint64_t &r_budget, uint64_t &r_usage) {
+		r_budget = 0;
+		r_usage = 0;
+	}
 	// Textures at least this large (bytes) get an allocation of their own (a D3D12 committed resource, a Vulkan dedicated
 	// allocation) instead of a place in the allocator's shared blocks; 0 disables it. GODOT_DEDICATED_TEXTURE_MB.
 	static uint64_t dedicated_texture_min_size();

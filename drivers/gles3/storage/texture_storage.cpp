@@ -1227,6 +1227,13 @@ void TextureStorage::texture_proxy_initialize(RID p_texture, RID p_base) {
 	texture_owner.initialize_rid(p_texture, proxy_tex);
 }
 
+void TextureStorage::texture_2d_streamed_initialize(RID p_texture, Image::Format p_format, int p_width, int p_height, int p_mipmaps, const Ref<Image> &p_top_mipmap) {
+	// The streamed mip change copies levels on the GPU through RenderingDevice; StreamedTexture2D only asks for it when
+	// the renderer has one.
+	ERR_PRINT("Streamed mip changes are not supported by the Compatibility renderer.");
+	texture_2d_placeholder_initialize(p_texture);
+}
+
 void TextureStorage::texture_drawable_initialize(RID p_texture, int p_width, int p_height, RSE::TextureDrawableFormat p_format, const Color &p_color, bool p_with_mipmaps) {
 	// Behaves identically to Texture_2D_Initialize by generating a white image based on parameters.
 

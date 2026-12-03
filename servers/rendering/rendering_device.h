@@ -514,7 +514,8 @@ public:
 
 	uint32_t _texture_layer_count(Texture *p_texture) const;
 	uint32_t _texture_alignment(Texture *p_texture) const;
-	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
+	// p_data holds the texture's first p_data_mipmaps levels: only those are written and transitioned.
+	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
 	void _texture_free_shared_fallback(Texture *p_texture);
@@ -563,6 +564,16 @@ public:
 	};
 
 	RID texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data = Vector<Vector<uint8_t>>());
+	// Texture streaming (C++ only): an immutable sampled texture of which only the first p_data_mipmaps levels are given
+	// (p_data holds them, one entry per layer, or is empty when p_data_mipmaps is 0). Its other levels hold nothing until
+	// texture_copy_shared_mipmaps() fills them from the texture it replaces. Created off the render thread, it returns
+	// once its upload is done, so no frame waits for it.
+	RID texture_create_streamed(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data, uint32_t p_data_mipmaps);
+	// Copies p_mipmaps levels of p_from_texture, from p_from_mipmap, into p_to_texture from p_to_mipmap, on the GPU, at the
+	// start of the frame being recorded (Unreal's RHICopySharedMips). Both must be immutable sampled textures made with
+	// initial data (texture_create() or texture_create_streamed()) and TEXTURE_USAGE_CAN_COPY_FROM_BIT /
+	// TEXTURE_USAGE_CAN_COPY_TO_BIT; the levels of p_to_texture it writes must not have been given data.
+	Error texture_copy_shared_mipmaps(RID p_from_texture, uint32_t p_from_mipmap, RID p_to_texture, uint32_t p_to_mipmap, uint32_t p_mipmaps);
 	RID texture_create_shared(const TextureView &p_view, RID p_with_texture);
 	RID texture_create_from_extension(TextureType p_type, DataFormat p_format, TextureSamples p_samples, BitField<RenderingDevice::TextureUsageBits> p_usage, uint64_t p_image, uint64_t p_width, uint64_t p_height, uint64_t p_depth, uint64_t p_layers, uint64_t p_mipmaps = 1);
 	RID texture_create_shared_from_slice(const TextureView &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D, uint32_t p_layers = 0);
@@ -2119,6 +2130,22 @@ private:
 		// recorded by its replay (_replay_frame()), which may run on another thread.
 		LocalVector<RDD::TextureBarrier> transfer_texture_barriers;
 
+		// texture_copy_shared_mipmaps() calls of this frame, recorded by its replay after the transfer barriers.
+		struct SharedMipmapCopy {
+			RDD::TextureID src;
+			RDD::TextureID dst;
+			BitField<RDD::TextureAspectBits> barrier_aspect;
+			BitField<RDD::TextureAspectBits> read_aspect;
+			uint32_t src_mipmap = 0;
+			uint32_t dst_mipmap = 0;
+			uint32_t mipmaps = 0;
+			uint32_t layers = 1;
+			uint32_t width = 0; // Of src_mipmap.
+			uint32_t height = 0;
+			uint32_t depth = 0;
+		};
+		LocalVector<SharedMipmapCopy> shared_mipmap_copies;
+
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
@@ -2196,6 +2223,12 @@ private:
 	int frame = 0;
 	TightLocalVector<Frame> frames;
 	uint64_t frames_drawn = 0;
+
+	// texture_create() (p_data_mipmaps -1) and texture_create_streamed().
+	RID _texture_create_internal(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data, int32_t p_data_mipmaps);
+
+	// Records and clears a frame's texture_copy_shared_mipmaps() calls (_replay_frame(), after the transfer barriers).
+	void _record_shared_mipmap_copies(RDD::CommandBufferID p_command_buffer, LocalVector<Frame::SharedMipmapCopy> &p_copies);
 
 	// Whenever logic/physics request a graphics operation (not just deleting a resource) that requires
 	// us to flush all graphics commands, we must set frames_pending_resources_for_processing = frames.size().
@@ -2288,6 +2321,8 @@ public:
 		MEMORY_BLAS,
 		MEMORY_TLAS,
 		MEMORY_RESERVED,
+		MEMORY_VIDEO_BUDGET,
+		MEMORY_VIDEO_USAGE,
 	};
 
 	uint64_t get_memory_usage(MemoryType p_type) const;

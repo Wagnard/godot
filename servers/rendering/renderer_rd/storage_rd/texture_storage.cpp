@@ -1058,6 +1058,82 @@ void TextureStorage::texture_2d_initialize(RID p_texture, const Ref<Image> &p_im
 	texture_owner.initialize_rid(p_texture, texture);
 }
 
+void TextureStorage::texture_2d_streamed_initialize(RID p_texture, Image::Format p_format, int p_width, int p_height, int p_mipmaps, const Ref<Image> &p_top_mipmap) {
+	ERR_FAIL_COND(p_width < 1 || p_height < 1 || p_mipmaps < 1);
+	ERR_FAIL_COND(p_mipmaps > Image::get_image_required_mipmaps(p_width, p_height, p_format) + 1);
+	if (p_top_mipmap.is_valid()) {
+		ERR_FAIL_COND_MSG(p_top_mipmap->get_format() != p_format || p_top_mipmap->get_width() != p_width || p_top_mipmap->get_height() != p_height || p_top_mipmap->has_mipmaps(), "The top level must be an image of the texture's format and size, without mipmaps.");
+	}
+
+	// The RenderingDevice format depends on the image format only: a small image of that format gives it when the
+	// texture's levels all come from the texture it replaces.
+	TextureToRDFormat ret_format;
+	Ref<Image> image = _validate_texture_format(p_top_mipmap.is_valid() ? p_top_mipmap : Image::create_empty(4, 4, false, p_format), ret_format);
+	ERR_FAIL_COND(image.is_null());
+
+	Texture texture;
+
+	texture.type = TextureStorage::TYPE_2D;
+
+	texture.width = p_width;
+	texture.height = p_height;
+	texture.layers = 1;
+	texture.mipmaps = p_mipmaps;
+	texture.depth = 1;
+	texture.format = p_format;
+	texture.validated_format = image->get_format();
+
+	texture.rd_type = RD::TEXTURE_TYPE_2D;
+	texture.rd_format = ret_format.format;
+	texture.rd_format_srgb = ret_format.format_srgb;
+
+	RD::TextureFormat rd_format;
+	rd_format.format = texture.rd_format;
+	rd_format.width = texture.width;
+	rd_format.height = texture.height;
+	rd_format.depth = 1;
+	rd_format.array_layers = 1;
+	rd_format.mipmaps = texture.mipmaps;
+	rd_format.texture_type = texture.rd_type;
+	rd_format.samples = RD::TEXTURE_SAMPLES_1;
+	// As texture_2d_initialize(), plus the copy of the levels the texture it replaces already holds.
+	rd_format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
+		rd_format.shareable_formats.push_back(texture.rd_format);
+		rd_format.shareable_formats.push_back(texture.rd_format_srgb);
+	}
+
+	RD::TextureView rd_view;
+	rd_view.swizzle_r = ret_format.swizzle_r;
+	rd_view.swizzle_g = ret_format.swizzle_g;
+	rd_view.swizzle_b = ret_format.swizzle_b;
+	rd_view.swizzle_a = ret_format.swizzle_a;
+
+	Vector<Vector<uint8_t>> data_slices;
+	if (p_top_mipmap.is_valid()) {
+		data_slices.push_back(image->get_data());
+	}
+	texture.rd_texture = RD::get_singleton()->texture_create_streamed(rd_format, rd_view, data_slices, p_top_mipmap.is_valid() ? 1 : 0);
+	ERR_FAIL_COND(texture.rd_texture.is_null());
+	if (texture.rd_format_srgb != RD::DATA_FORMAT_MAX) {
+		rd_view.format_override = texture.rd_format_srgb;
+		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, texture.rd_texture);
+		if (texture.rd_texture_srgb.is_null()) {
+			RD::get_singleton()->free_rid(texture.rd_texture);
+			ERR_FAIL_COND(texture.rd_texture_srgb.is_null());
+		}
+	}
+
+	texture.width_2d = texture.width;
+	texture.height_2d = texture.height;
+	texture.is_render_target = false;
+	texture.rd_view = rd_view;
+	texture.is_proxy = false;
+	texture.streamed_uploaded_mipmaps = p_top_mipmap.is_valid() ? 1 : 0;
+
+	texture_owner.initialize_rid(p_texture, texture);
+}
+
 void TextureStorage::texture_2d_layered_initialize(RID p_texture, const Vector<Ref<Image>> &p_layers, RSE::TextureLayeredType p_layered_type) {
 	ERR_FAIL_COND(p_layers.is_empty());
 
@@ -2112,6 +2188,26 @@ void TextureStorage::texture_replace_compatible(RID p_texture, RID p_by_texture)
 		return;
 	}
 
+	if (by_tex->streamed_uploaded_mipmaps >= 0) {
+		// A streamed mip change (texture_2d_streamed_initialize()): the levels after the ones it uploaded are the ones this
+		// texture already holds, copied on the GPU at the start of the frame (Unreal's RHICopySharedMips).
+		const int shared_mipmaps = by_tex->mipmaps - by_tex->streamed_uploaded_mipmaps;
+		const int from_mipmap = tex->mipmaps - shared_mipmaps;
+		Error err = OK;
+		if (tex->type != TYPE_2D || tex->is_render_target || tex->rd_texture.is_null() || tex->rd_format != by_tex->rd_format || from_mipmap < 0) {
+			err = ERR_INVALID_PARAMETER;
+		} else if (shared_mipmaps > 0) {
+			err = RD::get_singleton()->texture_copy_shared_mipmaps(tex->rd_texture, from_mipmap, by_tex->rd_texture, by_tex->streamed_uploaded_mipmaps, shared_mipmaps);
+		}
+		if (err != OK) {
+			// Keep what is on screen: the new texture lacks the levels it was to share.
+			WARN_PRINT_ONCE("A streamed mip change could not share its levels with the texture it replaces; the texture keeps its current levels.");
+			texture_free(p_by_texture);
+			return;
+		}
+		by_tex->streamed_uploaded_mipmaps = -1;
+	}
+
 	RID old_rd_texture = tex->rd_texture;
 	RID old_rd_texture_srgb = tex->rd_texture_srgb;
 	RID new_rd_texture = by_tex->rd_texture;
@@ -2144,18 +2240,55 @@ void TextureStorage::texture_replace_compatible(RID p_texture, RID p_by_texture)
 	if (old_rd_texture_srgb.is_valid() && old_rd_texture_srgb != new_rd_texture_srgb) {
 		if (new_rd_texture_srgb.is_valid()) {
 			RD::get_singleton()->texture_replace_rid(old_rd_texture_srgb, new_rd_texture_srgb);
+			_rd_texture_replaced(old_rd_texture_srgb, new_rd_texture_srgb);
 		} else {
 			RD::get_singleton()->free_rid(old_rd_texture_srgb);
 		}
 	}
 	if (old_rd_texture != new_rd_texture) {
 		RD::get_singleton()->texture_replace_rid(old_rd_texture, new_rd_texture);
+		_rd_texture_replaced(old_rd_texture, new_rd_texture);
 	}
 
 	//delete last, so proxies can be updated
 	texture_owner.free(p_by_texture);
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
+}
+
+void TextureStorage::_rd_texture_replaced(RID p_old_rd_texture, RID p_new_rd_texture) {
+	const uint64_t now = OS::get_singleton()->get_ticks_msec();
+	rd_texture_replacements[p_old_rd_texture] = { p_new_rd_texture, now };
+
+	// Forget the old ones about once per keep period: a lookup only follows a chain, so stale entries cost memory only.
+	if (now - rd_texture_replacements_pruned_msec >= RD_TEXTURE_REPLACEMENT_KEEP_MSEC) {
+		rd_texture_replacements_pruned_msec = now;
+		LocalVector<RID> expired;
+		for (const KeyValue<RID, RDTextureReplacement> &E : rd_texture_replacements) {
+			if (now - E.value.msec >= RD_TEXTURE_REPLACEMENT_KEEP_MSEC) {
+				expired.push_back(E.key);
+			}
+		}
+		for (const RID &rid : expired) {
+			rd_texture_replacements.erase(rid);
+		}
+	}
+}
+
+RID TextureStorage::texture_rd_get_replacement(RID p_rd_texture) const {
+	RID rd_texture = p_rd_texture;
+	// RID values are never reused, so a chain cannot loop; the bound is a safeguard.
+	for (uint32_t i = 0; i < 64; i++) {
+		const RDTextureReplacement *replacement = rd_texture_replacements.getptr(rd_texture);
+		if (!replacement) {
+			break;
+		}
+		rd_texture = replacement->by_rd_texture;
+	}
+	if (rd_texture == p_rd_texture || !RD::get_singleton()->texture_is_valid(rd_texture)) {
+		return RID();
+	}
+	return rd_texture;
 }
 
 void TextureStorage::texture_set_size_override(RID p_texture, int p_width, int p_height) {

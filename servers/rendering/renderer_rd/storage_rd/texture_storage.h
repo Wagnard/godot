@@ -200,6 +200,11 @@ private:
 		int height_2d;
 		int width_2d;
 
+		// A texture made by texture_2d_streamed_initialize() for a streamed mip change: only its first
+		// streamed_uploaded_mipmaps levels hold data, the others are copied on the GPU from the texture it replaces
+		// (texture_replace_compatible()). -1 for any other texture.
+		int streamed_uploaded_mipmaps = -1;
+
 		struct BufferSlice3D {
 			Size2i size;
 			uint32_t offset = 0;
@@ -239,6 +244,16 @@ private:
 	// Textures can be created from threads, so this RID_Owner is thread safe.
 	mutable RID_Owner<Texture, true> texture_owner;
 	Texture *get_texture(RID p_rid) { return texture_owner.get_or_null(p_rid); }
+
+	// texture_rd_get_replacement(): old RD texture -> {new RD texture, when (OS ticks, ms)}.
+	static constexpr uint64_t RD_TEXTURE_REPLACEMENT_KEEP_MSEC = 10000;
+	struct RDTextureReplacement {
+		RID by_rd_texture;
+		uint64_t msec = 0;
+	};
+	HashMap<RID, RDTextureReplacement> rd_texture_replacements;
+	uint64_t rd_texture_replacements_pruned_msec = 0;
+	void _rd_texture_replaced(RID p_old_rd_texture, RID p_new_rd_texture);
 
 	struct TextureToRDFormat {
 		RD::DataFormat format;
@@ -626,6 +641,7 @@ public:
 	virtual void texture_external_initialize(RID p_texture, int p_width, int p_height, uint64_t p_external_buffer) override;
 	virtual void texture_proxy_initialize(RID p_texture, RID p_base) override; //all slices, then all the mipmaps, must be coherent
 	virtual void texture_drawable_initialize(RID p_texture, int p_width, int p_height, RSE::TextureDrawableFormat p_format, const Color &p_color, bool p_with_mipmaps) override;
+	virtual void texture_2d_streamed_initialize(RID p_texture, Image::Format p_format, int p_width, int p_height, int p_mipmaps, const Ref<Image> &p_top_mipmap) override;
 
 	virtual RID texture_create_from_native_handle(RSE::TextureType p_type, Image::Format p_format, uint64_t p_native_handle, int p_width, int p_height, int p_depth, int p_layers = 1, RSE::TextureLayeredType p_layered_type = RSE::TEXTURE_LAYERED_2D_ARRAY) override;
 
@@ -655,6 +671,14 @@ public:
 
 	virtual void texture_replace(RID p_texture, RID p_by_texture) override;
 	virtual void texture_replace_compatible(RID p_texture, RID p_by_texture) override;
+
+	// The RD texture that replaced p_rd_texture through texture_replace_compatible() (texture streaming swaps a texture's RD
+	// texture at each mip change), following later replacements, or an invalid RID. RD::texture_replace_rid() patches every
+	// uniform set that held the old one, so a cache keyed by RD texture (a bindless table's slot, the path tracer's materials)
+	// can keep its entry under the new texture instead of rebuilding. Replacements are remembered for
+	// RD_TEXTURE_REPLACEMENT_KEEP_MSEC; a cache that looks later finds nothing and rebuilds. Render thread only.
+	RID texture_rd_get_replacement(RID p_rd_texture) const;
+
 	virtual void texture_set_size_override(RID p_texture, int p_width, int p_height) override;
 
 	virtual void texture_set_path(RID p_texture, const String &p_path) override;

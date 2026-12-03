@@ -224,8 +224,12 @@ RID TextureStreaming::material_set_textures(RID p_feedback_rid, const Vector<RID
 void TextureStreaming::register_project_settings() {
 	// Global settings
 	GLOBAL_DEF_RST("rendering/textures/streaming/enabled", false);
-	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "rendering/textures/streaming/memory_budget_enabled"), false);
+	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "rendering/textures/streaming/memory_budget_enabled"), true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/memory_budget_mb"), 512);
+	// 0 = memory_budget_mb. Otherwise the budget follows the GPU: this percentage of the video memory the system lets the
+	// process use (RenderingDevice::MEMORY_VIDEO_BUDGET), minus what everything else uses (Unreal's
+	// r.Streaming.PoolSizeVRAMPercentage sizes its pool the same way from the GPU's memory).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/memory_budget_vram_percent", PROPERTY_HINT_RANGE, "0,100,1"), 90);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/max_ops_per_second"), 200);
 
 	// Mip level settings: 0 = full resolution (best quality), higher = lower resolution
@@ -233,8 +237,12 @@ void TextureStreaming::register_project_settings() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/max_lod", PROPERTY_HINT_RANGE, "0,13,1"), 3);
 
 	// Inactivity decay: time per mip level of decay in milliseconds.
-	// The first decay happens after one rate period. Set to 0 to disable decay.
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/inactivity_decay_rate_ms", PROPERTY_HINT_RANGE, "0,60000,100,or_greater"), 5000);
+	// The first decay happens after one rate period. 0 (the default) disables decay: a texture that is no longer
+	// requested keeps its mips until the memory budget needs them, and the budget fitting below then reduces the
+	// textures unrequested for the longest first (Unreal keeps unwanted mips while its streaming pool has room;
+	// dropping them anyway is its r.Streaming.DropMips debug option). Decaying regardless of memory made every
+	// return to an area reload its textures one mip at a time, each reload replacing the texture on the render thread.
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/inactivity_decay_rate_ms", PROPERTY_HINT_RANGE, "0,60000,100,or_greater"), 0);
 }
 
 TextureStreaming::TextureStreaming() {
@@ -247,6 +255,7 @@ TextureStreaming::TextureStreaming() {
 	setting_max_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/max_lod")), int(MIN_LOD_LEVEL), int(MAX_LOD_LEVEL)));
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
 	setting_budget_enabled = GLOBAL_GET("rendering/textures/streaming/memory_budget_enabled");
+	setting_budget_vram_percent = CLAMP(int(GLOBAL_GET("rendering/textures/streaming/memory_budget_vram_percent")), 0, 100);
 	setting_inactivity_decay_rate_ms = GLOBAL_GET("rendering/textures/streaming/inactivity_decay_rate_ms");
 
 	ProjectSettings::get_singleton()->connect("settings_changed", callable_mp(this, &TextureStreaming::_on_settings_changed));
@@ -273,6 +282,7 @@ void TextureStreaming::_on_settings_changed() {
 	setting_max_lod = uint8_t(CLAMP(int(GLOBAL_GET("rendering/textures/streaming/max_lod")), int(MIN_LOD_LEVEL), int(MAX_LOD_LEVEL)));
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
 	setting_budget_enabled = GLOBAL_GET("rendering/textures/streaming/memory_budget_enabled");
+	setting_budget_vram_percent = CLAMP(int(GLOBAL_GET("rendering/textures/streaming/memory_budget_vram_percent")), 0, 100);
 	setting_inactivity_decay_rate_ms = GLOBAL_GET("rendering/textures/streaming/inactivity_decay_rate_ms");
 }
 
@@ -580,6 +590,47 @@ void TextureStreaming::_feedback_buffer_thread_main() {
 	}
 }
 
+// The streamed textures' budget in bytes, 0 for none. The script override and memory_budget_mb are fixed sizes. With
+// memory_budget_vram_percent, the budget is that percentage of the video memory the system gives the process, minus what
+// the process uses for everything but the streamed textures' resident mips (the system's usage counts every allocation:
+// render targets, meshes, acceleration structures, the swap chain, other libraries), so it shrinks as the rest grows and
+// on a smaller GPU. Refreshed once a second; a change under 5 % is ignored, as the fitting's own hysteresis is 5 %: a budget
+// that followed every transient allocation would reload textures back and forth, each reload replacing a texture on the
+// render thread.
+uint64_t TextureStreaming::_get_memory_budget_bytes(uint64_t p_ticks_msec) {
+	if (!setting_budget_enabled) {
+		return 0;
+	}
+	if (setting_budget_mb_override != UINT32_MAX || setting_budget_vram_percent == 0) {
+		return uint64_t(_get_memory_budget_mb()) * 1024ull * 1024ull;
+	}
+
+	if (vram_budget_bytes == 0 || p_ticks_msec - vram_budget_refresh_msec >= 1000) {
+		vram_budget_refresh_msec = p_ticks_msec;
+		RenderingDevice *rd = RenderingDevice::get_singleton();
+		const uint64_t system_budget = rd ? rd->get_memory_usage(RenderingDevice::MEMORY_VIDEO_BUDGET) : 0;
+		if (system_budget == 0) {
+			// The driver cannot tell (or no RenderingDevice): the fixed size.
+			vram_budget_bytes = uint64_t(setting_budget_mb) * 1024ull * 1024ull;
+			return vram_budget_bytes;
+		}
+		const uint64_t system_usage = rd->get_memory_usage(RenderingDevice::MEMORY_VIDEO_USAGE);
+		const uint64_t streamed = texture_streaming_total_memory.load(std::memory_order_relaxed);
+		const uint64_t others = system_usage > streamed ? system_usage - streamed : 0;
+		const uint64_t allowed = system_budget / 100 * setting_budget_vram_percent;
+		// At least one byte: 0 means "no budget" to the fitting. Too little memory left takes every texture to its worst
+		// mip (the fitting warns once).
+		const uint64_t budget = MAX(allowed > others ? allowed - others : 0, uint64_t(1));
+		const uint64_t change = budget > vram_budget_bytes ? budget - vram_budget_bytes : vram_budget_bytes - budget;
+		if (vram_budget_bytes == 0 || change > vram_budget_bytes / 20) {
+			vram_budget_bytes = budget;
+			print_verbose(vformat("TextureStreaming: budget %s (%d%% of the system's %s video memory budget, %s used by the rest).",
+					String::humanize_size(budget), setting_budget_vram_percent, String::humanize_size(system_budget), String::humanize_size(others)));
+		}
+	}
+	return vram_budget_bytes;
+}
+
 // Fits requested mip levels to the streaming budget.
 //
 // Phase 1 builds candidates from shader feedback and cached state.
@@ -660,7 +711,12 @@ void TextureStreaming::_feedback_buffer_process(uint64_t p_ticks_msec) {
 		candidate.min_lod = selected_min_lod;
 		candidate.max_lod = selected_max_lod;
 		candidate.target_mip = initial_target;
-		candidate.inactivity_msec = msecs_since_request;
+		// Every texture the shaders asked for within VISIBLE_WINDOW_MSEC counts as visible, with no order among them: a
+		// visible material misses some feedback readbacks (not drawn in that frame, or its fragments elsewhere), and ordering
+		// by the milliseconds since its last request swapped mips between visible textures at every pass under a tight
+		// budget. Unreal's streamer does the same: it drops the mips that are not visible first, the least recently seen
+		// first, and keeps visible mips over them ("Texture Streaming Overview", "Texture Streaming Metrics").
+		candidate.inactivity_msec = msecs_since_request < VISIBLE_WINDOW_MSEC ? 0 : msecs_since_request;
 
 		candidate.bytes = state->get_bytes_at_mip(initial_target);
 		total_requested_bytes += candidate.bytes;
@@ -671,7 +727,7 @@ void TextureStreaming::_feedback_buffer_process(uint64_t p_ticks_msec) {
 
 	// Phase 2: Budget fitting - iteratively reduce textures until within memory budget.
 	uint64_t assigned_bytes = total_requested_bytes;
-	const uint64_t budget_bytes = setting_budget_enabled ? uint64_t(_get_memory_budget_mb()) * 1024ull * 1024ull : 0;
+	const uint64_t budget_bytes = _get_memory_budget_bytes(p_ticks_msec);
 	if (budget_bytes > 0) {
 		// Symmetric hysteresis with a 10% total deadband.
 		const uint64_t budget_high = budget_bytes + (budget_bytes / 20); // +5% = trigger reduction

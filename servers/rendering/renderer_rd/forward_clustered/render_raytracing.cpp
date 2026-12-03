@@ -3369,6 +3369,15 @@ const RenderRaytracing::BaseCodeFeatures &RenderRaytracing::_get_base_code_featu
 	return base_code_features.insert(hash_a, features)->value;
 }
 
+void RTMaterialData::update_omm_alpha_key() {
+	// The hit group runs the cut-out's code (a slot per shader source, SceneShaderRaytracing::register_custom_shader()).
+	uint64_t key = hash64_murmur3_64(rt_sbt_offset, omm_alpha_values_key);
+	for (const RID &texture : omm_alpha_textures) {
+		key = hash64_murmur3_64(texture.get_id(), key);
+	}
+	omm_alpha_key = key;
+}
+
 RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter) {
 	// Static default material for invalid/null materials
 	static RTMaterialData s_default_mat;
@@ -3405,21 +3414,52 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	bool needs_refresh = !entry->ptr ||
 			entry->cached_rid_version != mat_version ||
 			entry->cached_counter != p_material_invalidation_counter;
-	// A texture of the material was destroyed (texture streaming replaces a texture's RD texture at each mip change; a
-	// resource reload does too): BindlessBlock::_scrub_dead_textures() frees its slot and gives it to the next texture
-	// added, so the material would sample another one (a normal map as albedo). Rebuilt now, before this frame's table:
-	// the material's invalidation counter is not enough, it advances only when the material's raster uniform set dies.
-	// The material's counter is advanced too, so that the other caches keyed by it (displaced geometry) rebuild as well: the
-	// rebuilt data is cached with the new value. Its opacity micromaps are keyed by the RD textures their cut-out reads
-	// (omm_alpha_key): a new one bakes them again from the new resident level.
+	// A texture of the material was destroyed. Texture streaming replaces a texture's RD texture at each mip change
+	// (TextureStorage::texture_replace_compatible()): RD::texture_replace_rid() patched the bindless sets, so the slot is
+	// forwarded to the replacement and the material kept (Unreal's streamed textures keep their bindless handle the same
+	// way). Any other destruction (a resource reload): BindlessBlock::_scrub_dead_textures() frees the slot and gives it to
+	// the next texture added, so the material would sample another one (a normal map as albedo): rebuilt now, before this
+	// frame's table; the material's invalidation counter is not enough, it advances only when the material's raster
+	// uniform set dies. Either way the material's counter is advanced, so that the caches keyed by it (displaced geometry,
+	// whose vertex() may sample the texture) evaluate it again; the entry is cached with the new value. The opacity
+	// micromaps are keyed by the RD textures their cut-out reads (omm_alpha_key): a replaced one bakes them again from the
+	// new resident level.
 	if (!needs_refresh) {
-		for (const RID &texture : entry->ptr->bindless_textures) {
-			if (!RD::get_singleton()->texture_is_valid(texture)) {
+		RendererRD::TextureStorage *texture_storage_rd = RendererRD::TextureStorage::get_singleton();
+		bool textures_replaced = false;
+		bool alpha_replaced = false;
+		for (RTMaterialData::BindlessTexture &bindless : entry->ptr->bindless_textures) {
+			if (RD::get_singleton()->texture_is_valid(bindless.texture)) {
+				continue;
+			}
+			// Every dead texture is forwarded before a rebuild, which then finds the replacements in their slots.
+			const RID replacement = texture_storage_rd->texture_rd_get_replacement(bindless.texture);
+			if (replacement.is_valid()) {
+				bindless.table->forward_texture(bindless.texture, replacement);
+			}
+			if (replacement.is_null() || bindless.table->get_texture(bindless.index) != replacement) {
 				needs_refresh = true;
-				RendererRD::MaterialStorage *material_storage_rd = RendererRD::MaterialStorage::get_singleton();
-				material_storage_rd->material_rt_invalidate(p_material_rid);
-				p_material_invalidation_counter = material_storage_rd->material_get_rt_invalidation_counter(p_material_rid);
-				break;
+				continue;
+			}
+			for (RID &alpha_texture : entry->ptr->omm_alpha_textures) {
+				if (alpha_texture == bindless.texture) {
+					alpha_texture = replacement;
+					alpha_replaced = true;
+				}
+			}
+			bindless.texture = replacement;
+			textures_replaced = true;
+		}
+		if (needs_refresh || textures_replaced) {
+			(needs_refresh ? materials_rebuilt_dead_texture : materials_textures_forwarded)++;
+			RendererRD::MaterialStorage *material_storage_rd = RendererRD::MaterialStorage::get_singleton();
+			material_storage_rd->material_rt_invalidate(p_material_rid);
+			p_material_invalidation_counter = material_storage_rd->material_get_rt_invalidation_counter(p_material_rid);
+			if (!needs_refresh) {
+				entry->cached_counter = p_material_invalidation_counter;
+				if (alpha_replaced) {
+					entry->ptr->update_omm_alpha_key();
+				}
 			}
 		}
 	}
@@ -3454,15 +3494,20 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	// Only valid ones: a texture already dead here is replaced by the default one, and recorded it would rebuild the
 	// material (and its micromaps) every frame.
 	auto bindless_add = [mat_data](BindlessBlock *p_table, RID p_texture) -> uint32_t {
+		const uint32_t index = p_table->add_texture(p_texture);
 		if (p_texture.is_valid() && RD::get_singleton()->texture_is_valid(p_texture)) {
-			mat_data->bindless_textures.push_back(p_texture);
+			mat_data->bindless_textures.push_back({ p_table, p_texture, index });
 		}
-		return p_table->add_texture(p_texture);
+		return index;
 	};
-	// What the cut-out reads, hashed as it is filled in (RTMaterialData::omm_alpha_key).
+	// What the cut-out reads (RTMaterialData::omm_alpha_key): its values hashed as they are filled in, its textures listed.
 	uint64_t alpha_key = 0;
 	auto alpha_key_add = [&alpha_key](uint64_t p_value) {
 		alpha_key = hash64_murmur3_64(p_value, alpha_key);
+	};
+	mat_data->omm_alpha_textures.clear();
+	auto alpha_texture_add = [mat_data](RID p_texture) {
+		mat_data->omm_alpha_textures.push_back(p_texture);
 	};
 
 	// Initialize defaults
@@ -3724,7 +3769,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				if (cse->alpha_uniforms.has(tui.name)) {
 					// The texture itself, not its slot: texture streaming replaces a texture's RD texture at each mip change,
 					// and the cut-out is baked again from the new level.
-					alpha_key_add(bound_rd.get_id());
+					alpha_texture_add(bound_rd);
 					alpha_texture_count++;
 					alpha_texture_idx = tui.is_array ? UINT32_MAX : bindless_idx;
 				}
@@ -3953,7 +3998,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	// Hit group 0's cut-out (raytracing_omm_bake.glsl's standard variant, _omm_fill_job()): the albedo texture's alpha times
 	// the color's, through the UV1 transform, times the vertex color's when used.
 	if (!mat_data->is_custom_shader) {
-		alpha_key_add(albedo_rd.get_id());
+		alpha_texture_add(albedo_rd);
 		const float inputs[5] = { mat.albedo_color[3], mat.uv1_scale[0], mat.uv1_scale[1], mat.uv1_offset[0], mat.uv1_offset[1] };
 		for (const float input : inputs) {
 			uint32_t bits;
@@ -3962,8 +4007,8 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		}
 		alpha_key_add(mat.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO);
 	}
-	// The hit group runs the cut-out's code (a slot per shader source, SceneShaderRaytracing::register_custom_shader()).
-	mat_data->omm_alpha_key = hash64_murmur3_64(mat_data->rt_sbt_offset, alpha_key);
+	mat_data->omm_alpha_values_key = alpha_key;
+	mat_data->update_omm_alpha_key();
 
 	// Update cache entry
 	entry->cached_counter = p_material_invalidation_counter;
@@ -6478,6 +6523,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				omm_entries.size(), omm_baked, omm_bake_queue.size(), omm_bakes_started, omm_bakes_done));
 		omm_bakes_started = 0;
 		omm_bakes_done = 0;
+		print_line(vformat("RTCACHES materials since the previous log: %d kept their replaced textures' slots, %d built again for a destroyed texture | bindless table version %d",
+				materials_textures_forwarded, materials_rebuilt_dead_texture, int64_t(bindless_block ? bindless_block->get_version() : 0)));
+		materials_textures_forwarded = 0;
+		materials_rebuilt_dead_texture = 0;
 		print_line(vformat("RTCACHES frame %d: TLAS %d instances, %d BLAS builds, %d refits | displaced %d (%d vertices), %d deferred | surfaces %d, merged MultiMeshes %d, deformed %d, LOD views %d, materials %d, dedicated UBOs %d | hit groups %d, pipeline swaps %d | video %d MB",
 				RSG::rasterizer->get_frame_number(), tlas_instance_count, rt_blas_builds, rt_blas_refits,
 				displaced_evaluated, int64_t(displaced_vertices), displaced_deferred,

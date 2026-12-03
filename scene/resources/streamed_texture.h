@@ -77,6 +77,9 @@ class StreamedTexture2D : public Texture2D {
 	static Error _parse_header(const String &p_path, StreamedTextureFileHeader &r_header, Ref<FileAccess> &r_file);
 	static Error _load_mips_from_file(Ref<FileAccess> p_file, const StreamedTextureFileHeader &p_header, uint32_t p_start_mip, uint32_t p_mip_count, Vector<uint8_t> &r_mip_data);
 	static Error _load_data(const String &p_path, const uint8_t p_mip_level, struct StreamedTexture2DLoadData &p_load_data);
+	// A texture for a mip change to p_mip_level that shares its levels with the current one (RS::texture_2d_streamed_create()):
+	// only level p_mip_level is read and uploaded, and only when p_upload_top_level (one level up).
+	RID _create_streamed_mip_texture(uint32_t p_mip_level, bool p_upload_top_level);
 	static Error _save_data(const String &p_path, const Ref<Image> &p_image, uint32_t p_flags, uint32_t p_streaming_min, uint32_t p_streaming_max);
 	uint8_t _get_initial_streaming_mip(uint32_t p_streaming_min, uint32_t p_streaming_max) const;
 

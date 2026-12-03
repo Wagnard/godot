@@ -664,13 +664,24 @@ struct RTMaterialData {
 	RID normal_texture_rd;
 	RID orm_texture_rd;
 	RID emission_texture_rd;
-	// The RD textures the material put in the bindless tables: one destroyed makes process_material() rebuild it.
-	LocalVector<RID> bindless_textures;
+	// The RD textures the material put in the bindless tables, with their table and slot: one destroyed makes
+	// process_material() rebuild it, unless texture streaming replaced it (the slot then holds the replacement).
+	struct BindlessTexture {
+		BindlessBlock *table = nullptr;
+		RID texture;
+		uint32_t index = 0;
+	};
+	LocalVector<BindlessTexture> bindless_textures;
 	// What the material's cut-out depends on, hashed: its hit group, and what its alpha test reads (hit group 0: the albedo
 	// texture, alpha, UV1 transform and vertex color switch; a custom shader: the values and textures of the uniforms
 	// rt_alpha_dependencies() finds). Its opacity micromaps are keyed by it (RTOmmKey), not by the material's invalidation
-	// counter: a parameter the cut-out does not read (a uniform set every frame) keeps them.
+	// counter: a parameter the cut-out does not read (a uniform set every frame) keeps them. The values are hashed in
+	// omm_alpha_values_key, the RD textures are omm_alpha_textures: a replaced texture changes the key (the micromaps are
+	// baked again from its new resident level) without rebuilding the material.
 	uint64_t omm_alpha_key = 0;
+	uint64_t omm_alpha_values_key = 0;
+	LocalVector<RID> omm_alpha_textures;
+	void update_omm_alpha_key();
 };
 
 struct RTCacheEntry {
@@ -1397,6 +1408,10 @@ private:
 	// Bakes started and finished since the previous GODOT_RT_LOG_CACHES log.
 	uint32_t omm_bakes_started = 0;
 	uint32_t omm_bakes_done = 0;
+	// Materials whose replaced textures kept their bindless slots, and materials built again for a destroyed texture, since
+	// the previous GODOT_RT_LOG_CACHES log.
+	uint32_t materials_textures_forwarded = 0;
+	uint32_t materials_rebuilt_dead_texture = 0;
 	// The surface's cut-out baked with the material into a micromap, when the material allows it, the surface lasted and
 	// its bake is done, or null (the bake started or carried on for this frame). With p_lod, the triangles of that LOD.
 	// Keyed by the material's cut-out (RTMaterialData::omm_alpha_key), not by its invalidation counter.
