@@ -750,6 +750,7 @@ struct RTDeformedCacheEntry {
 
 	uint32_t updated_frame = 0; // The last frame its BLAS was built or refit; 0 = never.
 	uint32_t budget_held_frame = 0; // The last frame the dynamic BLAS budgets held its update (_schedule_dynamic_updates()).
+	uint64_t active_build = 0; // The build_tlas() call (RenderRaytracing::tlas_build_serial) that listed it active last.
 };
 
 /// Cache entry for a per-(MultiMesh, surface) merged BLAS.
@@ -814,6 +815,7 @@ struct RTMergedMMEntry {
 	// (RenderRaytracing::MMSurfaceHandles).
 	uint32_t claimed_frame = 0;
 	uint32_t claimed_lod = 0;
+	uint64_t active_build = 0; // The build_tlas() call (RenderRaytracing::tlas_build_serial) that listed it active last.
 };
 
 /// A mesh LOD reduced to the vertices its indices use, for the merged MultiMesh BLASes: a LOD keeps the base
@@ -1235,12 +1237,22 @@ private:
 	uint64_t lod_switch_triangles = 0; // Merged BLAS triangles built again this frame for a LOD switch alone.
 
 	RID_Owner<RTDeformedCacheEntry> deformed_pool;
-	LocalVector<RID> deformed_active_this_frame;
+	LocalVector<RID> deformed_active_this_frame; // Once each per build_tlas() (RTDeformedCacheEntry::active_build).
 
 	RID_Owner<RTMergedMMEntry> merged_mm_pool;
-	LocalVector<RID> merged_mm_active_this_frame;
+	LocalVector<RID> merged_mm_active_this_frame; // Once each per build_tlas() (RTMergedMMEntry::active_build).
 	// MultiMesh buffers the hit shaders read this frame for their instances' COLOR and INSTANCE_CUSTOM.
 	LocalVector<RID> multimesh_buffers_read_this_frame;
+	// get_buffers_read_by_address() of the last build_tlas() (buffers_read_by_address_build: its tlas_build_serial):
+	// gathered once for the lists of its view that declare them.
+	LocalVector<RID> buffers_read_by_address;
+	uint64_t buffers_read_by_address_build = 0;
+	uint32_t buffers_read_by_address_sizes[5] = {}; // The sizes of the lists it was gathered from.
+
+	// The device address of every buffer queried (_buffer_address()), emptied every BUFFER_ADDRESS_CACHE_FRAMES.
+	HashMap<RID, uint64_t> buffer_address_cache;
+	uint32_t buffer_address_cache_frame = 0;
+	uint64_t _buffer_address(RID p_buffer);
 	// Points r_geom at those of p_mm_rid (its current instances), when it has colors or custom data, or is merged
 	// (p_vertex_count: vertices per instance; UINT32_MAX for one instance); false otherwise.
 	bool _set_multimesh_instance_data(RT_GeometryData &r_geom, RID p_mm_rid, RID p_mm_gpu_buffer, uint32_t p_vertex_count);

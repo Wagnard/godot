@@ -565,7 +565,7 @@ void RenderRaytracing::mat_ubo_pool_ensure_initialized() {
 			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 	if (mat_ubo_pool_buffer.is_valid()) {
 		RD::get_singleton()->set_resource_name(mat_ubo_pool_buffer, "RT Material UBO Pool");
-		mat_ubo_pool_bda = RD::get_singleton()->buffer_get_device_address(mat_ubo_pool_buffer);
+		mat_ubo_pool_bda = _buffer_address(mat_ubo_pool_buffer);
 	}
 }
 
@@ -702,6 +702,9 @@ void RenderRaytracing::cleanup_caches() {
 	deformed_active_this_frame.clear();
 	merged_mm_active_this_frame.clear();
 	multimesh_buffers_read_this_frame.clear();
+	buffers_read_by_address.clear();
+	buffers_read_by_address_build = 0;
+	buffer_address_cache.clear();
 
 	for (KeyValue<RTLodViewKey, RTLodView> &kv : lod_views) {
 		_free_lod_view(kv.value);
@@ -788,6 +791,24 @@ uint32_t RenderRaytracing::get_rid_version(RID p_rid) {
 	return static_cast<uint32_t>(p_rid.get_id() >> 32);
 }
 
+// A buffer's device address does not change while it lives (Vulkan vkGetBufferDeviceAddress, D3D12 the heap index of its
+// raw UAV), and a RID is not given to another buffer: it is queried once and kept, as applications keep the addresses
+// they query (NVIDIA's vk_raytracing_tutorial). Through RenderingDevice (its owner lookups and transfer check, then the
+// driver) the ~5,900 queries a frame of godot3d's Mir cost the render thread about 0.6 ms. The first query still waits
+// for the buffer's initial upload (RenderingDevice::buffer_get_device_address()). Emptied every
+// BUFFER_ADDRESS_CACHE_FRAMES, so that freed buffers do not pile up (prepare_frame()).
+uint64_t RenderRaytracing::_buffer_address(RID p_buffer) {
+	const uint64_t *cached = buffer_address_cache.getptr(p_buffer);
+	if (cached) {
+		return *cached;
+	}
+	const uint64_t address = RenderingDevice::get_singleton()->buffer_get_device_address(p_buffer);
+	if (address != 0) {
+		buffer_address_cache.insert(p_buffer, address);
+	}
+	return address;
+}
+
 RTCacheEntry *RenderRaytracing::get_surface_cache_entry(uint32_t p_index) {
 	uint32_t chunk_idx = p_index >> RT_CACHE_CHUNK_SHIFT;
 	uint32_t entry_idx = p_index & RT_CACHE_CHUNK_MASK;
@@ -847,7 +868,12 @@ RTDeformedCacheEntry *RenderRaytracing::_access_deformed_slot(RID &r_handle) {
 		r_handle = deformed_pool.make_rid();
 		entry = deformed_pool.get_or_null(r_handle);
 	}
-	deformed_active_this_frame.push_back(r_handle);
+	// A displaced surface is reached twice per build (_displace_surfaces(), then process_deformed_surface()): its buffers
+	// are declared once.
+	if (entry->active_build != tlas_build_serial) {
+		entry->active_build = tlas_build_serial;
+		deformed_active_this_frame.push_back(r_handle);
+	}
 	return entry;
 }
 
@@ -901,7 +927,10 @@ RTMergedMMEntry *RenderRaytracing::_access_merged_mm_slot(RID &r_handle) {
 		r_handle = merged_mm_pool.make_rid();
 		entry = merged_mm_pool.get_or_null(r_handle);
 	}
-	merged_mm_active_this_frame.push_back(r_handle);
+	if (entry->active_build != tlas_build_serial) {
+		entry->active_build = tlas_build_serial;
+		merged_mm_active_this_frame.push_back(r_handle);
+	}
 	return entry;
 }
 
@@ -933,6 +962,12 @@ void RenderRaytracing::prepare_frame() {
 
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
 	RD *rd = RD::get_singleton();
+
+	static constexpr uint32_t BUFFER_ADDRESS_CACHE_FRAMES = 3600;
+	if (current_frame - buffer_address_cache_frame >= BUFFER_ADDRESS_CACHE_FRAMES) {
+		buffer_address_cache_frame = current_frame;
+		buffer_address_cache.clear();
+	}
 
 	// TTL-evict stale deformed-surface entries.
 	{
@@ -1340,7 +1375,7 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 
 	if (entry.ptr && entry.ptr->blas.is_valid()) {
 		entry.ptr->geometry.flags |= RT_GEOM_FLAG_DEFORMED;
-		uint64_t prev_addr = rd->buffer_get_device_address(entry.prev_pos_vb);
+		uint64_t prev_addr = _buffer_address(entry.prev_pos_vb);
 		entry.ptr->geometry.prev_vertex_buffer_address_lo = static_cast<uint32_t>(prev_addr & 0xFFFFFFFFULL);
 		entry.ptr->geometry.prev_vertex_buffer_address_hi = static_cast<uint32_t>(prev_addr >> 32);
 	}
@@ -1563,13 +1598,13 @@ void RenderRaytracing::_populate_surface_blas(
 	RT_GeometryData &geom = r_surf_data->geometry;
 
 	if (vertex_buffer.is_valid()) {
-		geom.vertex_buffer_address = rd->buffer_get_device_address(vertex_buffer);
+		geom.vertex_buffer_address = _buffer_address(vertex_buffer);
 	}
 	if (attribute_buffer.is_valid()) {
-		geom.attribute_buffer_address = rd->buffer_get_device_address(attribute_buffer);
+		geom.attribute_buffer_address = _buffer_address(attribute_buffer);
 	}
 	if (index_buffer.is_valid() && geom.index_format != RT_INDEX_FORMAT_NONE) {
-		geom.index_buffer_address = rd->buffer_get_device_address(index_buffer);
+		geom.index_buffer_address = _buffer_address(index_buffer);
 	}
 	_rt_set_unindexed_index_address(geom);
 
@@ -2068,9 +2103,14 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// A skinned surface follows its skinning (its deformed buffer is vertex()'s input).
 			const uint64_t deformation = skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : 0;
 			// rt_vertex_frozen: only what changes the surface or its shader evaluates it again.
-			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset || (!frozen && entry->displaced_transform != inst->transform);
+			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset;
+			// The instance moved (Terrain3D's clipmap and a sea that follow the camera: vertex() reads the world position):
+			// evaluated again and refit, as for its other inputs, the triangles' active state kept by the refit and a hole
+			// that moves built again a frame later by the guard (below). Built again at every move, Terrain3D's clipmap took
+			// about two builds a frame while walking in godot3d's Mir.
+			const bool moved = !frozen && entry->displaced_transform != inst->transform;
 			// A refit kept vertices vertex() turned on or off: built again now, even if nothing else moves.
-			bool evaluate = reshaped || entry->displaced_guard_rebuild || refit_switched;
+			bool evaluate = reshaped || moved || entry->displaced_guard_rebuild || refit_switched;
 			const bool inputs_moved = !frozen && (entry->displaced_material_counter != material_counter || entry->displaced_instance_uniforms_hash != instance_uniforms_hash || cse->uses_vertex_time || (cse->vertex_reads_camera && camera_moved));
 			if (!evaluate && (entry->displaced_deferred || inputs_moved || entry->displaced_deformation != deformation)) {
 				// What vertex() keeps moving (TIME, the camera, a parameter set every frame: Terrain3D's geomorphing, an
@@ -2105,11 +2145,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 				evaluate = true;
 				reshaped = true;
 			}
-			// What can turn triangles on or off builds the BLAS again: a new surface or buffer, another hit group, the
-			// instance moved (Terrain3D's clipmap: the only time its holes move), another micromap. Otherwise (TIME, the
-			// camera, a material parameter, an instance uniform or a global shader parameter set every frame: Terrain3D's
-			// _camera_pos) it is refit, and every DISPLACED_REBUILD_PERIOD refits built again, as the BVH of a refit keeps the
-			// topology of its build.
+			// A new surface or buffer, another hit group or another micromap builds the BLAS again. Otherwise (the instance
+			// moved, TIME, the camera, a material parameter, an instance uniform or a global shader parameter set every frame:
+			// Terrain3D's _camera_pos) it is refit, as NVIDIA's RTX best practices advise for moderate deformation, and every
+			// DISPLACED_REBUILD_PERIOD refits built again, as the BVH of a refit keeps the topology of its build.
 			// The refit keeps the triangles' state (raytracing_displace.glsl); a vertex turning on or off sets the guard,
 			// which builds the BLAS again a frame later (DXR and Vulkan: an update cannot change a primitive's active
 			// state). rendering/pathtracing/displaced_refit off builds again every time. GeometryInstance3D.rt_blas_update (or
@@ -2128,7 +2167,8 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			if (!evaluate) {
 				continue;
 			}
-			if (dynamic_budgets && !required_rebuild) {
+			// A moved instance is never held: traced with its new transform, it needs the positions vertex() gives there.
+			if (dynamic_budgets && !required_rebuild && !moved) {
 				RTDynamicCandidate candidate;
 				candidate.entry = entry;
 				candidate.aabb = inst->transformed_aabb;
@@ -2234,15 +2274,15 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			if (!deformed_prev_vb.is_valid()) {
 				deformed_prev_vb = vertex_buffer;
 			}
-			const uint64_t prev_address = rd->buffer_get_device_address(deformed_prev_vb);
+			const uint64_t prev_address = _buffer_address(deformed_prev_vb);
 			data.geometry.prev_vertex_buffer_address_lo = static_cast<uint32_t>(prev_address & 0xFFFFFFFFULL);
 			data.geometry.prev_vertex_buffer_address_hi = static_cast<uint32_t>(prev_address >> 32);
 		}
 		if (vertex_buffer.is_valid()) {
-			data.geometry.vertex_buffer_address = rd->buffer_get_device_address(vertex_buffer);
+			data.geometry.vertex_buffer_address = _buffer_address(vertex_buffer);
 		}
 		if (attribute_buffer.is_valid()) {
-			data.geometry.attribute_buffer_address = rd->buffer_get_device_address(attribute_buffer);
+			data.geometry.attribute_buffer_address = _buffer_address(attribute_buffer);
 		}
 		RendererRD::MaterialStorage::store_transform(inst->transform, data.model_matrix);
 		RendererRD::MaterialStorage::store_transform(inst->transform.affine_inverse(), data.inv_model_matrix);
@@ -2684,13 +2724,13 @@ bool RenderRaytracing::_omm_fill_job(RTOmmEntry &r_entry, void *p_mesh_surface, 
 		geometry.primitive_count = lod_index_count / 3;
 	}
 	if (vertex_buffer.is_valid()) {
-		geometry.vertex_buffer_address = rd->buffer_get_device_address(vertex_buffer);
+		geometry.vertex_buffer_address = _buffer_address(vertex_buffer);
 	}
 	if (attribute_buffer.is_valid()) {
-		geometry.attribute_buffer_address = rd->buffer_get_device_address(attribute_buffer);
+		geometry.attribute_buffer_address = _buffer_address(attribute_buffer);
 	}
 	if (index_buffer.is_valid() && geometry.index_format != RT_INDEX_FORMAT_NONE) {
-		geometry.index_buffer_address = rd->buffer_get_device_address(index_buffer);
+		geometry.index_buffer_address = _buffer_address(index_buffer);
 	}
 	if (geometry.primitive_count == 0 || !vertex_buffer.is_valid()) {
 		return false;
@@ -3013,10 +3053,10 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		_fill_surface_geometry_data(request.mesh_surface, false, &source, &vertex_buffer, &attribute_buffer);
 		data.geometry = source.geometry;
 		if (vertex_buffer.is_valid()) {
-			data.geometry.vertex_buffer_address = rd->buffer_get_device_address(vertex_buffer);
+			data.geometry.vertex_buffer_address = _buffer_address(vertex_buffer);
 		}
 		if (attribute_buffer.is_valid()) {
-			data.geometry.attribute_buffer_address = rd->buffer_get_device_address(attribute_buffer);
+			data.geometry.attribute_buffer_address = _buffer_address(attribute_buffer);
 		}
 		RendererRD::MaterialStorage::store_transform(request.transform, data.model_matrix);
 		RendererRD::MaterialStorage::store_transform(request.transform.affine_inverse(), data.inv_model_matrix);
@@ -3157,7 +3197,7 @@ void RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalV
 
 	// BDA for shader access.
 	if (p_state->expose_bounds && p_state->gpu_buffer.is_valid()) {
-		p_state->gpu_buffer_address = RD::get_singleton()->buffer_get_device_address(p_state->gpu_buffer);
+		p_state->gpu_buffer_address = _buffer_address(p_state->gpu_buffer);
 	} else {
 		p_state->gpu_buffer_address = 0;
 	}
@@ -3754,7 +3794,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					mat_ubo_dedicated_buffers.insert(mat_data->uniform_buffer);
 					RD::get_singleton()->set_resource_name(mat_data->uniform_buffer, String("RT Material UBO [sbt=") + itos(mat_data->rt_sbt_offset) + "]");
 				}
-				mat.uniform_address = RD::get_singleton()->buffer_get_device_address(mat_data->uniform_buffer);
+				mat.uniform_address = _buffer_address(mat_data->uniform_buffer);
 			}
 		}
 	}
@@ -4249,7 +4289,7 @@ const RTLodView *RenderRaytracing::_get_lod_view(void *p_mesh_surface, uint32_t 
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, new_view.index_buffer));
 	const RID uniform_set = rd->uniform_set_create(uniforms, lod_compact_shader.version_shader[0], 0, /*p_linear_pool=*/true);
 
-	const uint64_t index_address = rd->buffer_get_device_address(index_buffer);
+	const uint64_t index_address = _buffer_address(index_buffer);
 	const uint32_t params[8] = { uint32_t(index_address), uint32_t(index_address >> 32), index_count, vertex_count <= 65536 ? 1u : 0u, vertex_count, 0, 0, 0 };
 	const uint32_t threads[LodCompactShader::MODE_MAX] = { index_count, vertex_count, index_count };
 
@@ -4287,7 +4327,7 @@ bool RenderRaytracing::_set_multimesh_instance_data(RT_GeometryData &r_geom, RID
 	// The 3D layout, as raster reads it: 12 floats of transform, then 4 of color and 4 of custom data when used.
 	const uint32_t color_offset = uses_colors ? 12 : 0xFFFF;
 	const uint32_t custom_offset = uses_custom_data ? (uses_colors ? 16 : 12) : 0xFFFF;
-	const uint64_t address = RD::get_singleton()->buffer_get_device_address(p_mm_gpu_buffer);
+	const uint64_t address = _buffer_address(p_mm_gpu_buffer);
 	r_geom.multimesh_address_lo = uint32_t(address);
 	r_geom.multimesh_address_hi = uint32_t(address >> 32);
 	r_geom.multimesh_stride = mesh_storage->multimesh_get_stride(p_mm_rid);
@@ -4578,7 +4618,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	// Pre-validate source vertex buffer before opening the compute list.
 	RID vtx_buf = mesh_storage->mesh_surface_get_vertex_buffer(p_mesh_surface);
 	ERR_FAIL_COND_V(!vtx_buf.is_valid(), false);
-	uint64_t vtx_bda = rd->buffer_get_device_address(vtx_buf);
+	uint64_t vtx_bda = _buffer_address(vtx_buf);
 
 	// Positions displaced while near the camera go back to rest once it is no longer displaced. A BLAS not built yet is
 	// built by whichever user finds it so (a later one when its micromap arrived or was evicted between two views): a new
@@ -4677,7 +4717,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		pc.src_vtx_hi = uint32_t(vtx_bda >> 32);
 
 		if (indexed) {
-			uint64_t src_idx_bda = lod_view ? 0 : rd->buffer_get_device_address(index_buffer);
+			uint64_t src_idx_bda = lod_view ? 0 : _buffer_address(index_buffer);
 			pc.src_idx_lo = uint32_t(src_idx_bda);
 			pc.src_idx_hi = uint32_t(src_idx_bda >> 32);
 			pc.index_count = index_count;
@@ -4861,13 +4901,13 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	RT_GeometryData &geom = r_surf_data->geometry;
 
 	// Point vertex address at merged buffer (positions + TBN all baked world-space).
-	geom.vertex_buffer_address = rd->buffer_get_device_address(entry.merged_vtx_buffer);
+	geom.vertex_buffer_address = _buffer_address(entry.merged_vtx_buffer);
 	geom.vertex_count = p_mm_count * vertex_count;
 	geom.position_stride = 12; // float3, uncompressed
 	geom.flags &= ~RT_GEOM_FLAG_COMPRESSED;
 	if (entry.displaced_this_frame) {
 		// Moving with its vertex() this frame: the previous positions give the motion vectors.
-		const uint64_t prev_address = rd->buffer_get_device_address(entry.merged_prev_buffer);
+		const uint64_t prev_address = _buffer_address(entry.merged_prev_buffer);
 		geom.flags |= RT_GEOM_FLAG_DEFORMED;
 		geom.prev_vertex_buffer_address_lo = static_cast<uint32_t>(prev_address & 0xFFFFFFFFULL);
 		geom.prev_vertex_buffer_address_hi = static_cast<uint32_t>(prev_address >> 32);
@@ -4889,7 +4929,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 
 	// Point attribute address at fully replicated attribute buffer.
 	if (has_attr && entry.merged_attr_buffer.is_valid()) {
-		geom.attribute_buffer_address = rd->buffer_get_device_address(entry.merged_attr_buffer);
+		geom.attribute_buffer_address = _buffer_address(entry.merged_attr_buffer);
 	}
 
 	// Its instances' COLOR, INSTANCE_CUSTOM and motion, read from the MultiMesh buffer: instance = merged vertex / vertex_count.
@@ -4899,7 +4939,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 
 	// Point index address at the replicated (uint32) index buffer.
 	if (indexed && entry.replicated_idx_buffer.is_valid()) {
-		geom.index_buffer_address = rd->buffer_get_device_address(entry.replicated_idx_buffer);
+		geom.index_buffer_address = _buffer_address(entry.replicated_idx_buffer);
 		geom.index_format = RT_INDEX_FORMAT_UINT32; // always uint32 in replicated buffer
 		geom.primitive_count = p_mm_count * prim_count;
 	} else {
@@ -5695,7 +5735,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 						// The rest positions follow the deformed vertex buffer's sections.
 						const RT_GeometryData &g = surf_data->geometry;
 						const uint32_t tbn_bytes = g.normal_byte_offset == RT_OFFSET_NONE ? 0 : g.normal_stride;
-						const uint64_t rest_address = RD::get_singleton()->buffer_get_device_address(displaced->displaced_vb) + uint64_t(g.vertex_count) * (g.position_stride + tbn_bytes);
+						const uint64_t rest_address = _buffer_address(displaced->displaced_vb) + uint64_t(g.vertex_count) * (g.position_stride + tbn_bytes);
 						surf_data->geometry.flags |= RT_GEOM_FLAG_DISPLACED;
 						surf_data->geometry.rest_vertex_buffer_address_lo = static_cast<uint32_t>(rest_address & 0xFFFFFFFFULL);
 						surf_data->geometry.rest_vertex_buffer_address_hi = static_cast<uint32_t>(rest_address >> 32);
@@ -5986,7 +6026,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			uint32_t particles_prev_offset = 0;
 			if (pending.particles) {
 				RendererRD::ParticlesStorage::get_singleton()->particles_get_instance_buffer_motion_vectors_offsets(pending.mm_rid, particles_current_offset, particles_prev_offset);
-				const uint64_t address = RD::get_singleton()->buffer_get_device_address(pending.mm_gpu_buffer);
+				const uint64_t address = _buffer_address(pending.mm_gpu_buffer);
 				mm_geometry.multimesh_address_lo = uint32_t(address);
 				mm_geometry.multimesh_address_hi = uint32_t(address >> 32);
 				mm_geometry.multimesh_stride = RT_PARTICLE_INSTANCE_FLOATS;
@@ -6014,7 +6054,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			RendererRD::MaterialStorage::store_transform_transposed_3x4(pending.instance_transform, job.data.node);
 			RendererRD::MaterialStorage::store_transform_transposed_3x4(pending.transform_moved ? pending.prev_instance_transform : pending.instance_transform, job.data.prev_node);
 			RendererRD::MaterialStorage::store_transform_transposed_3x4(surf_data->is_compressed ? surf_data->aabb_transform : Transform3D(), job.data.aabb);
-			const uint64_t mm_address = RD::get_singleton()->buffer_get_device_address(pending.mm_gpu_buffer);
+			const uint64_t mm_address = _buffer_address(pending.mm_gpu_buffer);
 			job.data.mm_address_lo = uint32_t(mm_address);
 			job.data.mm_address_hi = uint32_t(mm_address >> 32);
 			if (pending.particles) {
@@ -7949,15 +7989,28 @@ void RenderRaytracing::get_buffers_read_by_address(LocalVector<RID> &r_buffers) 
 	// declared -- otherwise the producing copy/dispatch may not be visible
 	// to the trace. (Static mesh VB/AB/IB are uploaded once via the transfer
 	// worker and don't need per-frame barriers.)
+	// Gathered once per build_tlas(): every list of its view that reads by address declares them (the ray traced shadows
+	// of a rasterized view: the mask, the transparent pass, the fog).
+	const uint32_t sizes[] = { deformed_active_this_frame.size(), merged_mm_active_this_frame.size(), multimesh_buffers_read_this_frame.size(), mat_ubo_dedicated_buffers.size(), mat_ubo_pool_buffer.is_valid() ? 1u : 0u };
+	if (buffers_read_by_address_build == tlas_build_serial && memcmp(sizes, buffers_read_by_address_sizes, sizeof(sizes)) == 0) {
+		for (const RID &buffer : buffers_read_by_address) {
+			r_buffers.push_back(buffer);
+		}
+		return;
+	}
+	buffers_read_by_address_build = tlas_build_serial;
+	memcpy(buffers_read_by_address_sizes, sizes, sizeof(sizes));
+	buffers_read_by_address.clear();
+	LocalVector<RID> &gathered = buffers_read_by_address;
 
 	// Mat UBO pool buffer dependency.
 	if (mat_ubo_pool_buffer.is_valid()) {
-		r_buffers.push_back(mat_ubo_pool_buffer);
+		gathered.push_back(mat_ubo_pool_buffer);
 	}
 	// Materials too large for a pool slot: their buffers can be created this frame, the upload of their data
 	// must come before the trace.
 	for (const RID &buffer : mat_ubo_dedicated_buffers) {
-		r_buffers.push_back(buffer);
+		gathered.push_back(buffer);
 	}
 
 	// Deformed surface buffer dependencies.
@@ -7967,13 +8020,13 @@ void RenderRaytracing::get_buffers_read_by_address(LocalVector<RID> &r_buffers) 
 			continue;
 		}
 		if (e->owned_vb_full.is_valid()) {
-			r_buffers.push_back(e->owned_vb_full);
+			gathered.push_back(e->owned_vb_full);
 		}
 		if (e->prev_pos_vb.is_valid()) {
-			r_buffers.push_back(e->prev_pos_vb);
+			gathered.push_back(e->prev_pos_vb);
 		}
 		if (e->displaced_vb.is_valid()) {
-			r_buffers.push_back(e->displaced_vb);
+			gathered.push_back(e->displaced_vb);
 		}
 	}
 
@@ -7984,20 +8037,24 @@ void RenderRaytracing::get_buffers_read_by_address(LocalVector<RID> &r_buffers) 
 			continue;
 		}
 		if (e->merged_vtx_buffer.is_valid()) {
-			r_buffers.push_back(e->merged_vtx_buffer);
+			gathered.push_back(e->merged_vtx_buffer);
 		}
 		if (e->merged_attr_buffer.is_valid()) {
-			r_buffers.push_back(e->merged_attr_buffer);
+			gathered.push_back(e->merged_attr_buffer);
 		}
 		if (e->replicated_idx_buffer.is_valid()) {
-			r_buffers.push_back(e->replicated_idx_buffer);
+			gathered.push_back(e->replicated_idx_buffer);
 		}
 		if (e->displaced && e->merged_prev_buffer.is_valid()) {
-			r_buffers.push_back(e->merged_prev_buffer);
+			gathered.push_back(e->merged_prev_buffer);
 		}
 	}
 	// MultiMesh buffers, written by every change of their instances.
 	for (const RID &buffer : multimesh_buffers_read_this_frame) {
+		gathered.push_back(buffer);
+	}
+
+	for (const RID &buffer : gathered) {
 		r_buffers.push_back(buffer);
 	}
 }
