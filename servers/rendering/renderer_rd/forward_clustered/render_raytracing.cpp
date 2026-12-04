@@ -1941,6 +1941,34 @@ static uint32_t _rt_vertex_uniforms_hash(RTVertexUniformsHash &r_cache, int32_t 
 
 // Runs the vertex() of every material that moves VERTEX on its surfaces, so their BLAS holds what raster draws
 // (Terrain3D builds its whole relief there). The output goes through the deformed path in build_tlas().
+// A displacement job's set 3 (raytracing_displace.glsl): the set its entry kept while the shader and the nine buffers are
+// the same (UniformSetCacheRD frees it when one of them is freed), else UniformSetCacheRD's. Hashing nine uniforms in the
+// cache for every displaced surface and frame weighed on the render thread (godot3d's village, 2026-12-04 trace).
+static RID _displace_job_uniform_set(RID &r_set, RID (&r_key)[10], RID p_shader, const RID (&p_buffers)[9]) {
+	bool same = r_set.is_valid() && r_key[0] == p_shader;
+	for (uint32_t i = 0; same && i < 9; i++) {
+		same = r_key[i + 1] == p_buffers[i];
+	}
+	if (same && RD::get_singleton()->uniform_set_is_valid(r_set)) {
+		return r_set;
+	}
+	r_set = UniformSetCacheRD::get_singleton()->get_cache(p_shader, 3,
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_buffers[0]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_buffers[1]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_buffers[2]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_buffers[3]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_buffers[4]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_buffers[5]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers[6]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_buffers[7]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_buffers[8]));
+	r_key[0] = p_shader;
+	for (uint32_t i = 0; i < 9; i++) {
+		r_key[i + 1] = p_buffers[i];
+	}
+	return r_set;
+}
+
 void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, const UpdateTurns &p_turns) {
 	SceneShaderRaytracing *rt_shader = SceneShaderRaytracing::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -2053,6 +2081,14 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// Transparent surfaces too, as build_tlas() traces them for their reflections; not those it leaves out.
 			const bool front_layer = _front_layer_surface(surf);
 			if ((front_layer && _front_layer_skipped(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
+				continue;
+			}
+			// Only a vertex() that writes VERTEX or MODELVIEW_MATRIX displaces (CustomShaderEntry::writes_vertex). The surface
+			// draws with its material's raster shader, compiled from the same code: its write flags leave out every other
+			// surface before its material is looked up (godot3d's village: ~12,000 instances walked every frame).
+			// A surface without a material of its own (material_rid null: none, or one whose shader is invalid) is looked
+			// up as before.
+			if (surf->material_rid.is_valid() && surf->shader && !surf->shader->uses_vertex && !surf->shader->writes_modelview_or_projection) {
 				continue;
 			}
 			const RID material_rid = surface_material(surf);
@@ -2466,18 +2502,22 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			bound_pipeline = job.pipeline;
 		}
 
-		RD::Uniform output(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, job.entry->displaced_vb);
-		RD::Uniform material(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, job.material_buffer);
-		RD::Uniform mm_transforms(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lod_view_dummy_buffer);
-		RD::Uniform mm_remap(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, lod_view_dummy_buffer);
-		RD::Uniform mm_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, displace_dummy_buffer);
-		RD::Uniform blas_positions(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, job.blas_positions.is_valid() ? job.blas_positions : lod_view_dummy_buffer);
-		RD::Uniform guard_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, displace_guard_buffer);
-		RD::Uniform deformed(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, job.deformed_vb.is_valid() ? job.deformed_vb : lod_view_dummy_buffer);
-		RD::Uniform deformed_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, job.deformed_prev_vb.is_valid() ? job.deformed_prev_vb : lod_view_dummy_buffer);
+		// Output, material, MultiMesh transforms, remap and previous positions, BLAS positions, guard counts, deformed and
+		// previous deformed vertices.
+		const RID buffers[9] = {
+			job.entry->displaced_vb,
+			job.material_buffer,
+			lod_view_dummy_buffer,
+			lod_view_dummy_buffer,
+			displace_dummy_buffer,
+			job.blas_positions.is_valid() ? job.blas_positions : lod_view_dummy_buffer,
+			displace_guard_buffer,
+			job.deformed_vb.is_valid() ? job.deformed_vb : lod_view_dummy_buffer,
+			job.deformed_prev_vb.is_valid() ? job.deformed_prev_vb : lod_view_dummy_buffer,
+		};
 		// The same buffers every frame for a surface: cached (UniformSetCacheRD drops a set when one of its resources is
 		// freed). Created and freed each frame, the sets cost the render thread ~2 ms at godot3d's Mir (D3D12).
-		const RID job_set = UniformSetCacheRD::get_singleton()->get_cache(job.shader, 3, output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous);
+		const RID job_set = _displace_job_uniform_set(job.entry->displace_set, job.entry->displace_set_key, job.shader, buffers);
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
 		if (job.blas_positions.is_valid()) {
 			guard_handles[i] = job.handle;
@@ -3125,19 +3165,24 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 			bound_pipeline = job.pipeline;
 		}
 
-		// The displaced positions replace the merged ones, which the BLAS build reads next.
-		RD::Uniform output(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, request.merged_vtx_buffer);
-		RD::Uniform material(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, job.material_buffer);
-		RD::Uniform mm_transforms(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, request.mm_gpu_buffer);
-		RD::Uniform mm_remap(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, request.remap_buffer.is_valid() ? request.remap_buffer : lod_view_dummy_buffer);
-		RD::Uniform mm_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, request.merged_prev_buffer);
-		// A merged MultiMesh folds removed points onto the origin, it needs no guard.
-		RD::Uniform blas_positions(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, lod_view_dummy_buffer);
-		RD::Uniform guard_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, displace_dummy_buffer);
-		RD::Uniform deformed(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, lod_view_dummy_buffer);
-		RD::Uniform deformed_previous(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, lod_view_dummy_buffer);
+		// The displaced positions replace the merged ones, which the BLAS build reads next. A merged MultiMesh folds removed
+		// points onto the origin, it needs no guard.
+		const RID buffers[9] = {
+			request.merged_vtx_buffer,
+			job.material_buffer,
+			request.mm_gpu_buffer,
+			request.remap_buffer.is_valid() ? request.remap_buffer : lod_view_dummy_buffer,
+			request.merged_prev_buffer,
+			lod_view_dummy_buffer,
+			displace_dummy_buffer,
+			lod_view_dummy_buffer,
+			lod_view_dummy_buffer,
+		};
 		// Cached, as _displace_surfaces()'s: the same buffers every frame for a merged MultiMesh.
-		const RID job_set = UniformSetCacheRD::get_singleton()->get_cache(job.shader, 3, output, material, mm_transforms, mm_remap, mm_previous, blas_positions, guard_counts, deformed, deformed_previous);
+		RTMergedMMEntry *entry = merged_mm_pool.get_or_null(request.entry);
+		RID unkept_set;
+		RID unkept_key[10];
+		const RID job_set = _displace_job_uniform_set(entry ? entry->displace_set : unkept_set, entry ? entry->displace_set_key : unkept_key, job.shader, buffers);
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
 
 		const uint32_t push_constant[4] = { i, 0, 0, 0 };
@@ -4966,6 +5011,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		render_info_counters.captured++;
 		render_info_counters.captured_vertices += uint64_t(p_mm_count) * vertex_count;
 		MMDisplaceRequest request;
+		request.entry = slots[p_slot];
 		request.merged_vtx_buffer = entry.merged_vtx_buffer;
 		request.merged_prev_buffer = entry.merged_prev_buffer;
 		request.mm_gpu_buffer = p_mm_gpu_buffer;

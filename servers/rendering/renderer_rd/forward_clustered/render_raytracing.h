@@ -766,6 +766,9 @@ struct RTDeformedCacheEntry {
 	// Last evaluated by a vertex capture (rt_capture_inc.glsl), which leaves the previous positions' section out: the
 	// previous positions are then the last evaluation's (process_deformed_surface()).
 	bool displaced_captured = false;
+	// The displacement's set 3 (UniformSetCacheRD's), with the shader and buffers it binds (_displace_job_uniform_set()).
+	RID displace_set;
+	RID displace_set_key[10];
 
 	// The surface's cut-out baked into an opacity micromap (build_tlas() sets it, _omm_entry()), and the one the BLAS
 	// was built with: a change builds the BLAS again.
@@ -821,6 +824,9 @@ struct RTMergedMMEntry {
 	uint32_t displaced_inputs = 0; // Hash of the material's parameters and the uniforms vertex() was evaluated with.
 	RTVertexUniformsHash vertex_uniforms; // The uniforms' current hash.
 	RID merged_prev_buffer; // float3 per merged vertex, the previous frame's displaced positions.
+	// The displacement's set 3 (UniformSetCacheRD's), with the shader and buffers it binds (_displace_job_uniform_set()).
+	RID displace_set;
+	RID displace_set_key[10];
 	bool indexed = false; // selects MODE_INDEXED vs MODE_NON_INDEXED variant
 	uint32_t last_tbn_stride = 0; // The strides the buffers were sized with.
 	uint32_t last_attrib_stride = 0;
@@ -1074,6 +1080,7 @@ class RenderRaytracing {
 
 	// Merged MultiMeshes whose material's vertex() moves them (wind), displaced after the merge.
 	struct MMDisplaceRequest {
+		RID entry; // Its merged_mm_pool entry.
 		RID merged_vtx_buffer;
 		RID merged_prev_buffer;
 		RID mm_gpu_buffer;
