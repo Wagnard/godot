@@ -288,6 +288,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	RD::get_singleton()->draw_command_begin_label("Render Setup");
 
 	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);
+	// The VoxelGI instances' indices the rasterized surfaces take (_fill_instance_data(): gi_offset_cache), as raster: they
+	// were the last raster view's (another viewport, a reflection probe's face), so a transparent surface inside a VoxelGI
+	// read another probe's slot or none.
+	_setup_voxelgis(*p_render_data->voxel_gi_instances);
 
 	p_render_data->scene_data->directional_light_count = _count_directional_lights(p_render_data);
 
