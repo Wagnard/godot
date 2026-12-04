@@ -1305,6 +1305,7 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 		entry.owned_vb_full_capacity = full_size;
 		rd->set_resource_name(entry.owned_vb_full, "RT deformed owned VB [" + itos(p_source.cache_key) + "]");
 		entry.prev_pos_seeded = false;
+		entry.prev_pos_matches_owned = false;
 		needs_full_rebuild = true;
 	}
 	if (entry.prev_pos_vb_capacity < pos_size) {
@@ -1316,6 +1317,7 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 		entry.prev_pos_vb_capacity = pos_size;
 		rd->set_resource_name(entry.prev_pos_vb, "RT deformed prev pos VB [" + itos(p_source.cache_key) + "]");
 		entry.prev_pos_seeded = false;
+		entry.prev_pos_matches_owned = false;
 	}
 
 	// The previous positions are taken once per frame, by the first view that traces the surface. New data is copied by
@@ -1328,17 +1330,23 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 		if (p_source.prev_offset != UINT32_MAX && data_changed) {
 			rd->buffer_copy(p_source.prev_vb, entry.prev_pos_vb, p_source.prev_offset, 0, pos_size);
 			entry.prev_pos_seeded = true;
-		} else if (entry.prev_pos_seeded) {
+			entry.prev_pos_matches_owned = false;
+		} else if (entry.prev_pos_seeded && !entry.prev_pos_matches_owned) {
+			// Not again while nothing changed since (a displaced surface waiting for its turn, a skinned one at rest):
+			// prev_pos_vb already holds these positions, its motion stays zero.
 			rd->buffer_copy(entry.owned_vb_full, entry.prev_pos_vb, 0, 0, pos_size);
+			entry.prev_pos_matches_owned = true;
 		}
 	}
 	if (data_changed || !entry.prev_pos_seeded) {
 		rd->buffer_copy(p_source.current_vb, entry.owned_vb_full, 0, 0, full_size);
+		entry.prev_pos_matches_owned = false;
 	}
 	if (!entry.prev_pos_seeded) {
 		// Seed prev = current so motion vectors are zero on the first frame.
 		rd->buffer_copy(entry.owned_vb_full, entry.prev_pos_vb, 0, 0, pos_size);
 		entry.prev_pos_seeded = true;
+		entry.prev_pos_matches_owned = true;
 	}
 
 	if (needs_full_rebuild) {

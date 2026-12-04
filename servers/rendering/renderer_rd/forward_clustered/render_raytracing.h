@@ -723,8 +723,9 @@ struct RTVertexUniformsHash {
 ///   * owned_vb_full mirrors the skinned VB layout (positions + N + T) and is what
 ///     the BLAS and the hit shader read from this frame.
 ///   * prev_pos_vb stores the previous-frame positions only (float3 packed) for the
-///     motion-vector path. Updated from owned_vb_full's position section each frame
-///     before owned_vb_full is overwritten with the new skinned data.
+///     motion-vector path. Updated from owned_vb_full's position section before
+///     owned_vb_full is overwritten with new data, and once more the frame after the
+///     last change (no motion at rest); not again while nothing changes.
 struct RTDeformedCacheEntry {
 	RTSurfaceData *ptr = nullptr;
 	uint32_t last_used_frame = 0;
@@ -741,6 +742,9 @@ struct RTDeformedCacheEntry {
 	uint32_t cached_vertex_count = 0;
 	uint32_t cached_full_size = 0;
 	bool prev_pos_seeded = false; // False until the first owned->prev copy has run.
+	// prev_pos_vb holds owned_vb_full's positions (its last owned->prev copy came after its last write): a surface that
+	// did not change since copies nothing again.
+	bool prev_pos_matches_owned = false;
 
 	// Displacement by the material's vertex() (_displace_surfaces()).
 	RID displaced_vb; // [displaced float3 positions][rest TBN block][rest float3 positions][previous frame's displaced float3 positions].
