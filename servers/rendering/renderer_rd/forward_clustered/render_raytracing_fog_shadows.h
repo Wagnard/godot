@@ -71,12 +71,17 @@ private:
 	};
 	static_assert(sizeof(ParamsUBO) == 80);
 
+	// Per shader group: without and with opacity micromaps, then the same two with SDFGI's light injection.
+	static constexpr int VARIANTS_PER_GROUP = 4;
+	static constexpr int SDFGI_VARIANT_OFFSET = 2;
+
 	VolumetricFogProcessShaderRD shader;
 	RID shader_version;
 	// The variant of the device: with RT_OPACITY_MICROMAPS where the TLAS can hold opacity micromaps (a ray query
-	// meeting one without being allowed to is undefined in DXR).
+	// meeting one without being allowed to is undefined in DXR). Its SDFGI form is variant + SDFGI_VARIANT_OFFSET.
 	int variant = 0;
 	PipelineDeferredRD pipelines[MAX_POSITIONAL_SHADOW_RAYS];
+	PipelineDeferredRD sdfgi_pipelines[MAX_POSITIONAL_SHADOW_RAYS];
 
 	RID bindless_uniform_set;
 	uint64_t bindless_version = UINT64_MAX;
@@ -84,6 +89,7 @@ private:
 	LocalVector<RID> buffer_dependencies;
 
 	RID _get_shader_rd();
+	RID _get_sdfgi_shader_rd();
 	RID _update_bindless_uniform_set(RenderRaytracing *p_raytracing);
 };
 

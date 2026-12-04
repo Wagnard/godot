@@ -116,7 +116,14 @@ layout(set = 0, binding = 14) uniform sampler linear_sampler_with_mipmaps;
 
 #ifdef ENABLE_SDFGI
 
-// SDFGI Integration on set 1
+// SDFGI Integration on set 1; on set 3 in the ray query variant, whose sets 1 and 2 hold the path tracer's TLAS and
+// bindless textures (volumetric_fog_ray_query_inc.glsl).
+#ifdef USE_RAY_QUERY_SHADOWS
+#define SDFGI_UNIFORM_SET 3
+#else
+#define SDFGI_UNIFORM_SET 1
+#endif
+
 #define SDFGI_MAX_CASCADES 8
 
 struct SDFVoxelGICascadeData {
@@ -128,7 +135,7 @@ struct SDFVoxelGICascadeData {
 	float exposure_normalization;
 };
 
-layout(set = 1, binding = 0, std140) uniform SDFGI {
+layout(set = SDFGI_UNIFORM_SET, binding = 0, std140) uniform SDFGI {
 	vec3 grid_size;
 	uint max_cascades;
 
@@ -156,9 +163,9 @@ layout(set = 1, binding = 0, std140) uniform SDFGI {
 }
 sdfgi;
 
-layout(set = 1, binding = 1) uniform texture2DArray sdfgi_ambient_texture;
+layout(set = SDFGI_UNIFORM_SET, binding = 1) uniform texture2DArray sdfgi_ambient_texture;
 
-layout(set = 1, binding = 2) uniform texture3D sdfgi_occlusion_texture;
+layout(set = SDFGI_UNIFORM_SET, binding = 2) uniform texture3D sdfgi_occlusion_texture;
 
 #endif //SDFGI
 

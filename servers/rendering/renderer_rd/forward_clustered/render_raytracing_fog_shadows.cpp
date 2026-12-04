@@ -51,28 +51,32 @@ void RTFogShadows::initialize(bool p_bake) {
 	RendererRD::Fog *fog = RendererRD::Fog::get_singleton();
 	ERR_FAIL_NULL(fog);
 
-	// Per group of the raster fog's shader (memory model, image atomics), without and with opacity micromaps.
+	// Per group of the raster fog's shader (memory model, image atomics), without and with opacity micromaps, each
+	// without and with SDFGI's light injection (ENABLE_SDFGI, as the raster fog's DENSITY_WITH_SDFGI): VARIANTS_PER_GROUP.
 	Vector<ShaderRD::VariantDefine> variants;
 	for (int group = 0; group < RendererRD::Fog::get_process_shader_group_count(); group++) {
 		const String defines = RendererRD::Fog::get_process_shader_group_define(group) + "\n#define MODE_DENSITY\n#define USE_RAY_QUERY_SHADOWS\n";
 		variants.push_back(ShaderRD::VariantDefine(group, defines, false));
 		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define RT_OPACITY_MICROMAPS\n", false));
+		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define ENABLE_SDFGI\n", false));
+		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define RT_OPACITY_MICROMAPS\n#define ENABLE_SDFGI\n", false));
 	}
 	shader.initialize(variants, fog->get_process_shader_defines());
 
 	const int group = RendererRD::Fog::get_process_shader_group();
 	const bool opacity_micromaps = RD::get_singleton()->has_feature(RD::SUPPORTS_OPACITY_MICROMAP);
-	variant = group * 2 + (opacity_micromaps ? 1 : 0);
+	variant = group * VARIANTS_PER_GROUP + (opacity_micromaps ? 1 : 0);
 	if (!p_bake) {
 		for (int i = 0; i < variants.size(); i++) {
-			shader.set_variant_enabled(i, i == variant);
+			shader.set_variant_enabled(i, i == variant || i == variant + SDFGI_VARIANT_OFFSET);
 		}
 	}
 	shader.enable_group(group);
 	shader_version = shader.version_create();
 
 	RID shader_rd = _get_shader_rd();
-	if (shader_rd.is_null()) {
+	RID sdfgi_shader_rd = _get_sdfgi_shader_rd();
+	if (shader_rd.is_null() || sdfgi_shader_rd.is_null()) {
 		WARN_PRINT_ONCE("Path tracing: the volumetric fog's ray query shader could not be built; the fog reads the shadow maps instead (rendering/pathtracing/volumetric_fog_shadows).");
 		shader.version_free(shader_version);
 		shader_version = RID();
@@ -85,11 +89,16 @@ void RTFogShadows::initialize(bool p_bake) {
 		sc.constant_id = 0;
 		sc.int_value = i + 1;
 		pipelines[i].create_compute_pipeline(shader_rd, { sc });
+		sdfgi_pipelines[i].create_compute_pipeline(sdfgi_shader_rd, { sc });
 	}
 }
 
 RID RTFogShadows::_get_shader_rd() {
 	return shader.version_get_shader(shader_version, variant);
+}
+
+RID RTFogShadows::_get_sdfgi_shader_rd() {
+	return shader.version_get_shader(shader_version, variant + SDFGI_VARIANT_OFFSET);
 }
 
 RID RTFogShadows::_update_bindless_uniform_set(RenderRaytracing *p_raytracing) {
@@ -153,6 +162,8 @@ bool RTFogShadows::prepare(RenderRaytracing *p_raytracing, RTViewportState *p_st
 	const int rays = CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/pathtracing/volumetric_fog_positional_shadow_rays")), 1, int(MAX_POSITIONAL_SHADOW_RAYS));
 
 	r_shadows.pipeline = pipelines[rays - 1].get_rid();
+	r_shadows.sdfgi_pipeline = sdfgi_pipelines[rays - 1].get_rid();
+	r_shadows.sdfgi_shader = _get_sdfgi_shader_rd();
 	r_shadows.uniform_set = uniform_set;
 	r_shadows.bindless_uniform_set = bindless_set;
 	r_shadows.buffer_dependencies = &buffer_dependencies;
@@ -162,6 +173,7 @@ bool RTFogShadows::prepare(RenderRaytracing *p_raytracing, RTViewportState *p_st
 RTFogShadows::~RTFogShadows() {
 	for (uint32_t i = 0; i < MAX_POSITIONAL_SHADOW_RAYS; i++) {
 		pipelines[i].free();
+		sdfgi_pipelines[i].free();
 	}
 	if (bindless_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(bindless_uniform_set)) {
 		RD::get_singleton()->free_rid(bindless_uniform_set);

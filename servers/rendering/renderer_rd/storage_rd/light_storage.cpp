@@ -786,6 +786,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	spot_light_count = 0;
 	area_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
+	p_render_data->contact_shadow_lights.clear();
 	p_render_data->raster_rt_shadow_lights.clear();
 
 	r_directional_light_soft_shadows = false;
@@ -846,9 +847,12 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.shadow_opacity = (p_using_shadows && light->has_shadow_in(p_render_data->shadow_renderer))
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
-				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
-						? directional_contact_shadows_count++
-						: 0xffffffff;
+				// The scene shader reads a light's contact shadow only where its shadow opacity is set.
+				light_data.sscs_index = 0xffffffff;
+				if (light->shadow && light->allow_contact_shadows && light_data.shadow_opacity > 0.0) {
+					light_data.sscs_index = directional_contact_shadows_count++;
+					p_render_data->contact_shadow_lights.push_back(p_lights[i]);
+				}
 				light_data.rt_shadow_index = 0xffffffff;
 				if (p_render_data->raster_rt_shadows && light_data.shadow_opacity > 0.0) {
 					light_data.rt_shadow_index = p_render_data->raster_rt_shadow_lights.size();

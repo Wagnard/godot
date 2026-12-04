@@ -364,10 +364,14 @@ public:
 	/// Fog to sample this frame. Null when p_environment disables it, even if p_render_buffers still keeps its froxels.
 	static Ref<VolumetricFog> get_active(RenderSceneBuffersRD *p_render_buffers, RID p_environment);
 
-	// Replaces shadow map lookups of the density pass with ray queries, set 1 and 2 are owned by the caller. The caller
+	// Replaces shadow map lookups of the density pass with ray queries, set 1 and 2 are owned by the caller (and set 3,
+	// SDFGI's, by the fog when it injects SDFGI's light). The caller
 	// also orders the buffers read through device addresses, which the draw graph can't see.
 	struct VolumetricFogRayQueryShadows {
 		RID pipeline;
+		// The same pass injecting SDFGI's light (ENABLE_SDFGI), which reads SDFGI on set 3, and its shader for that set.
+		RID sdfgi_pipeline;
+		RID sdfgi_shader;
 		RID uniform_set;
 		RID bindless_uniform_set;
 		// The buffers read through device addresses, declared to the density pass's compute list.

@@ -93,7 +93,10 @@ public:
 	LocalVector<int> cube_shadows;
 	LocalVector<int> shadows;
 	LocalVector<int> directional_shadows;
-	LocalVector<int> contact_shadows;
+	// The light instances of the directional lights given a screen-space contact shadow layer
+	// (DirectionalLightData::sscs_index), in layer order, filled with the light buffers: a light whose shadow is traced
+	// (Viewport.ray_traced_shadows) or whose cascades are not rendered still gets its contact shadow.
+	LocalVector<RID> contact_shadow_lights;
 
 	/* GI info */
 	const RendererSceneRender::RenderSDFGIData *render_sdfgi_regions = nullptr;

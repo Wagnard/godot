@@ -34,6 +34,7 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_default.h"
 
 using namespace RendererRD;
@@ -1074,9 +1075,23 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		}
 	}
 
-	bool using_sdfgi = !p_settings.ray_query_shadows && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001 && RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_enabled(p_settings.env) && (p_settings.sdfgi.is_valid());
+	bool using_sdfgi = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001 && RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_enabled(p_settings.env) && (p_settings.sdfgi.is_valid());
 
-	if (using_sdfgi) {
+	// The ray query density pass injects SDFGI's light too: its variant with ENABLE_SDFGI reads SDFGI on set 3, its sets 1
+	// and 2 holding the TLAS and the bindless textures.
+	RID rq_sdfgi_uniform_set;
+	if (using_sdfgi && p_settings.ray_query_shadows) {
+		const VolumetricFogRayQueryShadows *rq = p_settings.ray_query_shadows;
+		if (rq->sdfgi_pipeline.is_valid() && rq->sdfgi_shader.is_valid()) {
+			rq_sdfgi_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(rq->sdfgi_shader, 3,
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_settings.gi->sdfgi_ubo),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_settings.sdfgi->ambient_texture),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_settings.sdfgi->occlusion_texture));
+		}
+		using_sdfgi = rq_sdfgi_uniform_set.is_valid();
+	}
+
+	if (using_sdfgi && !p_settings.ray_query_shadows) {
 		if (fog->sdfgi_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(fog->sdfgi_uniform_set)) {
 			Vector<RD::Uniform> uniforms;
 
@@ -1221,10 +1236,13 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	if (p_settings.ray_query_shadows) {
 		const VolumetricFogRayQueryShadows *rq = p_settings.ray_query_shadows;
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, rq->pipeline);
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, using_sdfgi ? rq->sdfgi_pipeline : rq->pipeline);
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set_density, 0);
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rq->uniform_set, 1);
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rq->bindless_uniform_set, 2);
+		if (using_sdfgi) {
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rq_sdfgi_uniform_set, 3);
+		}
 		if (rq->buffer_dependencies) {
 			for (const RID &buffer : *rq->buffer_dependencies) {
 				RD::get_singleton()->compute_list_add_buffer_dependency(compute_list, buffer);

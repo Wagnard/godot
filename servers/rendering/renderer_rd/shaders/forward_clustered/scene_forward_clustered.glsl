@@ -2653,8 +2653,8 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef RT_RASTER_SHADOWS
 				if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK) && directional_lights.data[i].rt_shadow_index != 0xFFFFFFFF) {
 					// Traced for this view's opaque surfaces (rt_shadow_mask): at every distance, as the path tracer's,
-					// without the shadow maps' fade. The contact shadows still apply. The transparent pass reads the
-					// cascades, which are still rendered for it and the volumetric fog.
+					// without the shadow maps' fade. The contact shadows still apply. The transparent pass traces them
+					// (USE_RT_SHADOWS); the cascades are rendered only for a volumetric fog that reads them.
 					shadow = texelFetch(sampler2DArray(rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), int(directional_lights.data[i].rt_shadow_index)), 0).r;
 #ifdef USE_VERTEX_LIGHTING
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
