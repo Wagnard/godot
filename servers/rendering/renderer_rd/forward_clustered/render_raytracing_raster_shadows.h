@@ -55,7 +55,8 @@ public:
 	// Traces the mask of p_render_data->raster_rt_shadow_lights after its TLAS build; returns it, or an invalid RID when it
 	// cannot run (the opaque pass then reads the shadow maps). With p_denoiser (NRD installed with the ray traced shadows'
 	// programs) and the view's motion vectors, the shadows are soft: one ray per pixel towards a point of each light's disk,
-	// denoised by SIGMA (NRDDenoiser::denoise_shadows()); otherwise hard, towards the light's center.
+	// denoised by SIGMA (NRDDenoiser::denoise_shadows()); otherwise hard, towards the light's center. Where SIGMA fails, the
+	// mask is traced again hard (the traced lights have no shadow map to fall back on), and hard from then on.
 	// p_normal_roughness: the depth pre-pass' normal and roughness, the surface normal the rays leave along.
 	RID render(RenderRaytracing *p_raytracing, RTViewportState *p_state, const RenderDataRD *p_render_data, RID p_normal_roughness, RendererRD::NRDDenoiser *p_denoiser);
 
@@ -93,6 +94,8 @@ private:
 	uint64_t bindless_version = UINT64_MAX;
 
 	LocalVector<RID> buffer_dependencies;
+	// SIGMA failed once (NRDDenoiser::denoise_shadows()): the shadows are hard from then on.
+	bool denoise_failed = false;
 
 	RID _get_shader_rd();
 	RID _update_bindless_uniform_set(RenderRaytracing *p_raytracing);

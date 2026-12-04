@@ -120,24 +120,30 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 
 	// Soft shadows where SIGMA can denoise them. GODOT_RT_RASTER_SHADOWS_SOFT=0 keeps them hard, for comparisons.
 	static const bool soft_allowed = OS::get_singleton()->get_environment("GODOT_RT_RASTER_SHADOWS_SOFT") != "0";
-	const bool denoise = soft_allowed && p_denoiser && RendererRD::NRDDenoiser::is_shadow_available();
+	const bool denoise = soft_allowed && p_denoiser && RendererRD::NRDDenoiser::is_shadow_available() && !denoise_failed;
 
-	// The mask, one layer per light, at the internal resolution, and SIGMA's inputs: made again when the size changes or
-	// more lights than its layers come. Fewer lights use its first layers: the count changes as lights come into view and
-	// leave it while the camera turns, and making the textures again each time cost the render thread (godot3d's Mir).
+	// The mask, one layer per light, at the internal resolution, and SIGMA's inputs: made again when the size changes,
+	// more lights than its layers come or the shadows turn soft or hard. Fewer lights use its first layers: the count
+	// changes as lights come into view and leave it while the camera turns, and making the textures again each time cost
+	// the render thread (godot3d's Mir). The hard shadows write none of SIGMA's inputs: they are bound as 1x1 images then
+	// (a build without NRD, as the Linux templates, kept four internal-size images for nothing: 16 bytes per pixel plus 4
+	// per light, 74 MB with one light at a native 1440p).
 	const Size2i size = rb->get_internal_size();
+	const Size2i input_size = denoise ? size : Size2i(1, 1);
 	if (rb->has_texture(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK)) {
 		const RD::TextureFormat format = rb->get_texture_format(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK);
-		if (format.array_layers < light_count || int(format.width) != size.width || int(format.height) != size.height) {
+		const RD::TextureFormat input_format = rb->get_texture_format(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_PENUMBRA);
+		if (format.array_layers < light_count || int(format.width) != size.width || int(format.height) != size.height ||
+				int(input_format.width) != input_size.width || int(input_format.height) != input_size.height) {
 			rb->clear_context(RB_SCOPE_RASTER_RT_SHADOWS);
 		}
 	}
-	auto ensure_texture = [&](const StringName &p_name, RD::DataFormat p_format, uint32_t p_layers) -> RID {
+	auto ensure_texture = [&](const StringName &p_name, RD::DataFormat p_format, const Size2i &p_size, uint32_t p_layers) -> RID {
 		if (!rb->has_texture(RB_SCOPE_RASTER_RT_SHADOWS, p_name)) {
 			RD::TextureFormat tf;
 			tf.format = p_format;
-			tf.width = size.width;
-			tf.height = size.height;
+			tf.width = p_size.width;
+			tf.height = p_size.height;
 			tf.array_layers = p_layers;
 			tf.texture_type = p_layers > 1 || p_name == RB_RASTER_RT_SHADOW_MASK || p_name == RB_RASTER_RT_SHADOW_PENUMBRA ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D;
 			tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
@@ -145,12 +151,12 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 		}
 		return rb->get_texture(RB_SCOPE_RASTER_RT_SHADOWS, p_name);
 	};
-	const RID mask = ensure_texture(RB_RASTER_RT_SHADOW_MASK, RD::DATA_FORMAT_R8_UNORM, light_count);
-	// SIGMA's inputs, bound in both modes (the hard shadows write none of them).
-	const RID penumbra = ensure_texture(RB_RASTER_RT_SHADOW_PENUMBRA, RD::DATA_FORMAT_R16G16_SFLOAT, light_count);
-	const RID normal_roughness = ensure_texture(RB_RASTER_RT_SHADOW_NORMAL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, 1);
-	const RID view_z = ensure_texture(RB_RASTER_RT_SHADOW_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, 1);
-	const RID motion_vectors = ensure_texture(RB_RASTER_RT_SHADOW_MOTION, RD::DATA_FORMAT_R16G16_SFLOAT, 1);
+	const RID mask = ensure_texture(RB_RASTER_RT_SHADOW_MASK, RD::DATA_FORMAT_R8_UNORM, size, light_count);
+	// SIGMA's inputs, bound in both modes.
+	const RID penumbra = ensure_texture(RB_RASTER_RT_SHADOW_PENUMBRA, RD::DATA_FORMAT_R16G16_SFLOAT, input_size, denoise ? light_count : 1);
+	const RID normal_roughness = ensure_texture(RB_RASTER_RT_SHADOW_NORMAL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, input_size, 1);
+	const RID view_z = ensure_texture(RB_RASTER_RT_SHADOW_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, input_size, 1);
+	const RID motion_vectors = ensure_texture(RB_RASTER_RT_SHADOW_MOTION, RD::DATA_FORMAT_R16G16_SFLOAT, input_size, 1);
 
 	if (p_state->raster_shadows_params_buffer.is_null()) {
 		// The view's ray tracing state, freed with it: in the ray tracing memory pool.
@@ -222,7 +228,6 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	params.light_count = light_count;
 	params.frame = RSG::rasterizer->get_frame_number();
 	params.denoise = denoise ? 1 : 0;
-	RD::get_singleton()->buffer_update(p_state->raster_shadows_params_buffer, 0, sizeof(ParamsUBO), &params);
 
 	const RID shader_rd = _get_shader_rd();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
@@ -254,18 +259,22 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	buffer_dependencies.clear();
 	p_raytracing->get_buffers_read_by_address(buffer_dependencies);
 
-	RD::get_singleton()->draw_command_begin_label("Ray Traced Shadows");
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline.get_rid());
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, view_set, 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, tlas_set, 1);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, bindless_set, 2);
-	for (const RID &buffer : buffer_dependencies) {
-		RD::get_singleton()->compute_list_add_buffer_dependency(compute_list, buffer);
-	}
-	RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
-	RD::get_singleton()->compute_list_end();
-	RD::get_singleton()->draw_command_end_label();
+	auto trace = [&]() {
+		RD::get_singleton()->buffer_update(p_state->raster_shadows_params_buffer, 0, sizeof(ParamsUBO), &params);
+		RD::get_singleton()->draw_command_begin_label("Ray Traced Shadows");
+		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline.get_rid());
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, view_set, 0);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, tlas_set, 1);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, bindless_set, 2);
+		for (const RID &buffer : buffer_dependencies) {
+			RD::get_singleton()->compute_list_add_buffer_dependency(compute_list, buffer);
+		}
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
+		RD::get_singleton()->compute_list_end();
+		RD::get_singleton()->draw_command_end_label();
+	};
+	trace();
 
 	if (denoise) {
 		RD::get_singleton()->draw_command_begin_label("Denoise Ray Traced Shadows");
@@ -287,8 +296,18 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 		const bool denoised = p_denoiser->denoise_shadows(rb.ptr(), denoise_params);
 		RD::get_singleton()->draw_command_end_label();
 		if (!denoised) {
-			// The mask holds nothing this frame: the opaque pass reads the shadow maps.
-			return RID();
+			// The soft trace wrote SIGMA's inputs, not the mask. The traced lights have no shadow map this frame
+			// (RendererSceneCull::_render_scene() leaves them undrawn), so the opaque pass cannot fall back on those: the
+			// mask is traced again hard, and the next frames trace it hard (SIGMA failed creating or setting its instance).
+			WARN_PRINT_ONCE("NRD could not denoise the ray traced shadows: they are traced hard.");
+			denoise_failed = true;
+			params.denoise = 0;
+			for (uint32_t i = 0; i < light_count; i++) {
+				if (denoise_params.directional[i]) {
+					params.light_directions[i][3] = 0.0f;
+				}
+			}
+			trace();
 		}
 	}
 
