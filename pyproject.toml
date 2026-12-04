@@ -102,6 +102,7 @@ ignore-words-list = [
 	"parm",
 	"pEvent",
 	"requestor",
+	"ser", # Shader Execution Reordering (path tracing), not "set".
 	"streamin",
 	"te",
 	"textin",
