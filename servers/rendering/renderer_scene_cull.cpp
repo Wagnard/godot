@@ -1431,6 +1431,12 @@ void RendererSceneCull::_instance_update_shadow_casting(Instance *p_instance) {
 		} else {
 			idata.flags &= ~InstanceData::FLAG_CAST_SHADOWS_ONLY;
 		}
+
+		if (p_instance->casts_shadow_in(RSE::SHADOW_RENDERER_PATH_TRACER)) {
+			idata.flags |= InstanceData::FLAG_RT_CAST_SHADOWS;
+		} else {
+			idata.flags &= ~InstanceData::FLAG_RT_CAST_SHADOWS;
+		}
 	}
 
 	if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && p_instance->base_data) {
@@ -1941,6 +1947,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		}
 		if (p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
 			idata.flags |= InstanceData::FLAG_CAST_SHADOWS_ONLY;
+		}
+		if (p_instance->casts_shadow_in(RSE::SHADOW_RENDERER_PATH_TRACER)) {
+			idata.flags |= InstanceData::FLAG_RT_CAST_SHADOWS;
 		}
 		if (p_instance->redraw_if_visible) {
 			idata.flags |= InstanceData::FLAG_REDRAW_IF_VISIBLE;
@@ -3444,6 +3453,10 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 			if (cull_data.cull->rt_enabled && (LAYER_CHECK & ((1 << 20) - 1))) {
 				// For off-frustum instances, also run VIS_CHECK to match raster gating.
 				bool rt_in_range = in_frustum || (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->rt_aabb) && VIS_CHECK);
+				// Only shadow rays: geometry that casts none would only have the camera ray's mask, which nothing traces.
+				if (rt_in_range && cull_data.cull->rt_shadow_casters_only && ((1 << (idata.flags & InstanceData::FLAG_BASE_TYPE_MASK)) & RSE::INSTANCE_GEOMETRY_MASK) && !(idata.flags & InstanceData::FLAG_RT_CAST_SHADOWS)) {
+					rt_in_range = false;
+				}
 				// Out of view (outside the frustum, or hidden by occlusion culling), what is near or looks large stays: it
 				// can be reflected or cast a shadow in view, whatever its direction. Far and small, it would not cover a pixel.
 				if (rt_in_range && !in_frustum && cull_data.cull->rt_culling) {
@@ -3613,6 +3626,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// A rasterized view tracing its lights' shadows: the same instances (the shadow casters out of view included).
 	const bool raster_rt_shadows = !cull.rt_enabled && p_reflection_probe.is_null() && p_camera_data->view_count == 1 && scene_render->raster_rt_shadows_is_used(p_environment, p_viewport, p_render_buffers);
 	cull.rt_enabled = cull.rt_enabled || raster_rt_shadows;
+	cull.rt_shadow_casters_only = raster_rt_shadows;
 	if (cull.rt_enabled) {
 		float z_far = p_camera_data->main_projection.get_z_far();
 		Vector3 cam_origin = p_camera_data->main_transform.origin;

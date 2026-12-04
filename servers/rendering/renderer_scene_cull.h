@@ -291,6 +291,8 @@ public:
 			FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN = (1 << 22),
 			FLAG_GEOM_PROJECTOR_SOFTSHADOW_DIRTY = (1 << 23),
 			FLAG_IGNORE_ALL_CULLING = (1 << 24),
+			// Casts shadows in the ray traced renderers (RSE::SHADOW_RENDERER_PATH_TRACER), as the TLAS's shadow mask.
+			FLAG_RT_CAST_SHADOWS = (1 << 25),
 		};
 
 		uint32_t flags = 0;
@@ -1202,6 +1204,9 @@ public:
 		real_t rt_culling_tan_half_angle = 0.0;
 		// rendering/pathtracing/trace_gpu_particles: particles enter the TLAS too.
 		bool rt_particles = false;
+		// A rasterized view tracing only its shadows (Viewport.ray_traced_shadows): every ray it traces is a shadow ray
+		// (TLAS mask RT_INSTANCE_MASK_SHADOW), so geometry that casts no shadow stays out of the TLAS.
+		bool rt_shadow_casters_only = false;
 	} cull;
 
 	struct VisibilityCullData {
