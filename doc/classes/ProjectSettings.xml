@@ -3650,6 +3650,8 @@
 		</member>
 		<member name="rendering/rendering_device/vsync/frame_queue_size" type="int" setter="" getter="" default="2">
 			The number of frames to track on the CPU side before stalling to wait for the GPU.
+			When recorded frames are replayed into command buffers by a thread of their own (Direct3D 12, and Vulkan on desktop without OpenXR), that replay is one more stage of the pipeline and gets one more frame slot, up to 4 in total. The GPU is then not left waiting for each frame's replay when the CPU and the GPU take about as long per frame, but when the GPU is the bottleneck, the CPU may queue one more frame ahead of it (up to one more frame of input latency, unless a latency reducer such as NVIDIA Reflex paces the CPU).
+			[code]1[/code] trades that slot back for the lowest latency: two frame slots with the replay thread. Without it, [code]1[/code] behaves as [code]2[/code], since the CPU would otherwise wait for the GPU to finish every frame.
 			Try the [url=https://darksylinc.github.io/vsync_simulator/]V-Sync Simulator[/url], an interactive interface that simulates presentation to better understand how it is affected by different variables under various conditions.
 			[b]Note:[/b] This property is only read when the project starts. There is currently no way to change this value at run-time.
 		</member>

@@ -10486,9 +10486,38 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	ERR_FAIL_COND_V_MSG((device_index < 0) || (device_index >= int32_t(device_count)), ERR_CANT_CREATE, "None of the devices supports both graphics and present queues.");
 
+	// With a window, frames are submitted and presented by a thread of their own (GODOT_SUBMIT_THREAD=0 disables it).
+	// D3D12, and Vulkan on desktop without OpenXR (its runtime submits to the main queue itself). The threads start once
+	// the frames exist, below.
+	bool submit_thread_api = driver->get_api_name() == "D3D12";
+	if (driver->get_api_name() == "Vulkan" && !OS::get_singleton()->has_feature("mobile")) {
+		submit_thread_api = true;
+#ifndef XR_DISABLED
+		const XRServer::XRMode xr_mode = XRServer::get_xr_mode();
+		if (xr_mode == XRServer::XRMODE_ON || (xr_mode == XRServer::XRMODE_DEFAULT && bool(GLOBAL_GET("xr/openxr/enabled")))) {
+			submit_thread_api = false;
+		}
+#endif
+	}
+	const bool use_submit_thread = main_surface != 0 && submit_thread_api && OS::get_singleton()->get_environment("GODOT_SUBMIT_THREAD") != "0";
+	// And replayed by another (GODOT_RD_REPLAY_THREAD=0 disables it).
+	const bool use_replay_thread = use_submit_thread && OS::get_singleton()->get_environment("GODOT_RD_REPLAY_THREAD") != "0";
+
 	uint32_t frame_count = 1;
 	if (main_surface != 0) {
-		frame_count = MAX(2U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
+		frame_count = MAX(1U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
+		if (use_replay_thread) {
+			// The replay thread is a pipeline stage of its own: frame N is replayed and submitted while N+1 is recorded,
+			// as Unreal's RHI thread translates while its render thread moves ahead. It gets a frame slot of its own;
+			// otherwise recording, replay + submission and the GPU share the queue's slots, and with the CPU and the GPU
+			// about as fast the GPU idles while each frame is replayed, every other frame (FRAME-QUEUE-DEPTH-FIXES.md).
+			// The slot lets the CPU queue one more frame when the GPU is the bottleneck: a queue size of 1 trades it back
+			// for the lowest latency (two slots, as before), like Unity's maxQueuedFrames = 1.
+			frame_count++;
+		}
+		// At least 2, or the CPU would wait for the GPU to finish every frame before recording the next one. At most 4:
+		// the drivers encode a dynamic buffer's frame index in 2 bits (buffer_get_dynamic_offsets()).
+		frame_count = CLAMP(frame_count, 2U, 4U);
 	}
 
 	frame = 0;
@@ -10672,20 +10701,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	// Only Vulkan presentation needs it.
 	submit_after_previous_frame = main_surface != 0 && frames.size() > 1 && driver->get_api_name() == "Vulkan" && bool(GLOBAL_GET("rendering/rendering_device/vsync/submit_after_previous_frame"));
 
-	// With a window, frames are submitted and presented by a thread of their own (GODOT_SUBMIT_THREAD=0 disables it).
-	// D3D12, and Vulkan on desktop without OpenXR (its runtime submits to the main queue itself).
 	frame_stats.enabled = is_main_instance && (OS::get_singleton()->get_environment("GODOT_RD_STATS") == "1" || OS::get_singleton()->get_environment("GODOT_PARALLEL_DRAW_LISTS_STATS") == "1");
-	bool submit_thread_api = driver->get_api_name() == "D3D12";
-	if (driver->get_api_name() == "Vulkan" && !OS::get_singleton()->has_feature("mobile")) {
-		submit_thread_api = true;
-#ifndef XR_DISABLED
-		const XRServer::XRMode xr_mode = XRServer::get_xr_mode();
-		if (xr_mode == XRServer::XRMODE_ON || (xr_mode == XRServer::XRMODE_DEFAULT && bool(GLOBAL_GET("xr/openxr/enabled")))) {
-			submit_thread_api = false;
-		}
-#endif
-	}
-	submit_thread_enabled = main_surface != 0 && submit_thread_api && OS::get_singleton()->get_environment("GODOT_SUBMIT_THREAD") != "0";
+	submit_thread_enabled = use_submit_thread;
 	if (submit_thread_enabled) {
 		submit_frame_job.resize(frames.size());
 		for (uint64_t &job : submit_frame_job) {
@@ -10694,11 +10711,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		submit_thread.start(_submit_thread_func, this);
 		print_verbose("RenderingDevice: frames are submitted and presented by a thread of their own.");
 
-		// And replayed by another (GODOT_RD_REPLAY_THREAD=0 disables it).
-		replay_thread_enabled = OS::get_singleton()->get_environment("GODOT_RD_REPLAY_THREAD") != "0";
+		replay_thread_enabled = use_replay_thread;
 		if (replay_thread_enabled) {
 			replay_thread.start(_replay_thread_func, this);
-			print_verbose("RenderingDevice: recorded frames are replayed by a thread of their own.");
+			print_verbose(vformat("RenderingDevice: recorded frames are replayed by a thread of their own (%d frame slots).", frames.size()));
 		}
 	}
 
