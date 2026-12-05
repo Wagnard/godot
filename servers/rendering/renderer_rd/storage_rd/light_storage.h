@@ -70,6 +70,7 @@ private:
 		uint32_t max_sdfgi_cascade = 2;
 		uint32_t cull_mask = 0xFFFFFFFF;
 		uint32_t shadow_caster_mask = 0xFFFFFFFF;
+		bool shadow_ray_traced = true;
 		uint32_t shadow_renderers = RSE::SHADOW_RENDERER_ALL;
 		bool distance_fade = false;
 		real_t distance_fade_begin = 40.0;
@@ -539,6 +540,8 @@ public:
 	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) override;
 	virtual void light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) override;
 	virtual uint32_t light_get_shadow_caster_mask(RID p_light) const override;
+	virtual void light_set_shadow_ray_traced(RID p_light, bool p_enabled) override;
+	virtual bool light_get_shadow_ray_traced(RID p_light) const override;
 	virtual void light_set_shadow_renderers(RID p_light, BitField<RSE::ShadowRenderer> p_renderers) override;
 	virtual void light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) override;
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) override;

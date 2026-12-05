@@ -73,6 +73,11 @@ public:
 	virtual void light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) = 0;
 	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) = 0;
 	virtual bool light_get_allow_contact_shadows(RID p_light) const = 0;
+	// Light3D.shadow_ray_traced: whether a view with Viewport.ray_traced_shadows may trace this light's shadow (Unreal's
+	// per-light "Cast Ray Traced Shadows", HDRP's per-light "Ray-Traced Shadows"); false keeps its shadow map. Renderers
+	// without ray traced shadows ignore it.
+	virtual void light_set_shadow_ray_traced(RID p_light, bool p_enabled) {}
+	virtual bool light_get_shadow_ray_traced(RID p_light) const { return true; }
 
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) = 0;
 

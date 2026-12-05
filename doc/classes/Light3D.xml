@@ -136,6 +136,10 @@
 		<member name="shadow_opacity" type="float" setter="set_param" getter="get_param" default="1.0">
 			The opacity to use when rendering the light's shadow map. Values lower than [code]1.0[/code] make the light appear through shadows. This can be used to fake global illumination at a low performance cost. At [code]0.0[/code], the shadow is skipped entirely, as if [member shadow_enabled] was [code]false[/code].
 		</member>
+		<member name="shadow_ray_traced" type="bool" setter="set_shadow_ray_traced" getter="is_shadow_ray_traced" default="true">
+			If [code]true[/code], a view with [member Viewport.ray_traced_shadows] may trace this light's shadow for its opaque surfaces instead of reading its shadow map. Such a view traces all of its shadowed [DirectionalLight3D]s, and up to [member ProjectSettings.rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights] [OmniLight3D]s and [SpotLight3D]s, the ones nearest to the camera. If [code]false[/code], the light always uses its shadow map, and leaves its place to another light. Turn it off for small or secondary lights (sconces, candles) so that the traced places go to the lights that matter.
+			[b]Note:[/b] Transparent surfaces in such a view trace the shadows of every light, and path traced views trace every light's shadow whatever this property.
+		</member>
 		<member name="shadow_renderers" type="int" setter="set_shadow_renderers" getter="get_shadow_renderers" enum="RenderingServer.ShadowRenderer" is_bitfield="true" default="3">
 			The renderers that draw this light's shadow while [member shadow_enabled] is [code]true[/code]. Unticking [b]Rasterizer[/b] skips shadow maps, ray query shadows and GI shadows entirely. Unticking [b]Path Tracer[/b] skips the path tracer's shadow rays, including the volumetric fog's shadows while the scene is path traced. [member shadow_opacity] and [member distance_fade_shadow] apply to both renderers.
 		</member>

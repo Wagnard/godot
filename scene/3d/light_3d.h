@@ -76,6 +76,7 @@ private:
 	bool reverse_cull = false;
 	uint32_t cull_mask = 0;
 	uint32_t shadow_caster_mask = 0xFFFFFFFF;
+	bool shadow_ray_traced = true;
 	BitField<RSE::ShadowRenderer> shadow_renderers = RSE::SHADOW_RENDERER_ALL;
 	bool distance_fade_enabled = false;
 	real_t distance_fade_begin = 40.0;
@@ -140,6 +141,9 @@ public:
 
 	void set_shadow_caster_mask(uint32_t p_caster_mask);
 	uint32_t get_shadow_caster_mask() const;
+
+	void set_shadow_ray_traced(bool p_enabled);
+	bool is_shadow_ray_traced() const;
 
 	void set_shadow_renderers(BitField<RSE::ShadowRenderer> p_renderers);
 	BitField<RSE::ShadowRenderer> get_shadow_renderers() const;

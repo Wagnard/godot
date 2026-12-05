@@ -352,6 +352,24 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
 	return light->shadow_caster_mask;
 }
 
+void LightStorage::light_set_shadow_ray_traced(RID p_light, bool p_enabled) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->shadow_ray_traced = p_enabled;
+
+	// A light that leaves the traced ones needs its shadow map again.
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
+bool LightStorage::light_get_shadow_ray_traced(RID p_light) const {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, true);
+
+	return light->shadow_ray_traced;
+}
+
 void LightStorage::light_set_shadow_renderers(RID p_light, BitField<RSE::ShadowRenderer> p_renderers) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -854,7 +872,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					p_render_data->contact_shadow_lights.push_back(p_lights[i]);
 				}
 				light_data.rt_shadow_index = 0xffffffff;
-				if (p_render_data->raster_rt_shadows && light_data.shadow_opacity > 0.0) {
+				if (p_render_data->raster_rt_shadows && light_data.shadow_opacity > 0.0 && light->shadow_ray_traced) {
 					light_data.rt_shadow_index = p_render_data->raster_rt_shadow_lights.size();
 					p_render_data->raster_rt_shadow_lights.push_back(p_lights[i]);
 				}

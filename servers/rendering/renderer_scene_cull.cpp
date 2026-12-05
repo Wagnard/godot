@@ -3683,10 +3683,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			//check shadow..
 
 			if (light) {
-				if (raster_rt_shadows && p_using_shadows && RSG::light_storage->light_has_shadow(E->base) && RSG::light_storage->light_get_param(E->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0) {
+				// A path traced view traces every light; a rasterized one, those whose Light3D.shadow_ray_traced is set.
+				const bool traced = !raster_rt_shadows || RSG::light_storage->light_get_shadow_ray_traced(E->base);
+				if (raster_rt_shadows && traced && p_using_shadows && RSG::light_storage->light_has_shadow(E->base) && RSG::light_storage->light_get_param(E->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0) {
 					raster_rt_directional_layers++;
 				}
-				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) && needs_shadow_map(E->base, true)) {
+				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) && needs_shadow_map(E->base, traced)) {
 					lights_with_shadow.push_back(E);
 				}
 				//add to list
@@ -3698,8 +3700,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		for (int i = 0; i < lights_with_shadow.size(); i++) {
 			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
-			if (rt_shadow_maps_for_fog_only) {
-				// The cascades that begin beyond the fog are neither culled nor drawn.
+			if (rt_shadow_maps_for_fog_only && (!raster_rt_shadows || RSG::light_storage->light_get_shadow_ray_traced(lights_with_shadow[i]->base))) {
+				// The cascades of a traced light that begin beyond the fog are neither culled nor drawn.
 				Cull::Shadow &shadow = cull.shadows[i];
 				uint32_t needed = 1;
 				while (needed < shadow.cascade_count && shadow.cascades[needed - 1].split < rt_fog_depth) {
@@ -3803,16 +3805,22 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
-	// The omni and spot lights whose shadows a rasterized view traces: the nearest shadowed ones, up to
-	// rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights and the mask's layers left by the directional
-	// lights, as HDRP caps its screen-space shadows. Marked on their instances for the light buffers
-	// (LightStorage::update_light_buffers() gives them their layers), which must agree with the shadow maps left undrawn
-	// here. The marks of the previous such view are cleared first.
+	// The omni and spot lights whose shadows a rasterized view traces: the nearest shadowed ones whose
+	// Light3D.shadow_ray_traced is set, up to rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights and the
+	// mask's layers left by the directional lights, as HDRP caps its screen-space shadows (the others keep their shadow
+	// maps). A light traced by the previous such view keeps its place until another is more than 10 % nearer (the
+	// hysteresis of the path tracer's culling, Instance::rt_culling_kept): two lights at about the same distance would
+	// otherwise swap from frame to frame, each time between its traced and its mapped shadow, and restart the denoiser.
+	// Marked on their instances for the light buffers (LightStorage::update_light_buffers() gives them their layers),
+	// which must agree with the shadow maps left undrawn here. The marks of the previous such view are cleared first.
 	thread_local HashSet<RID> raster_rt_traced;
 	raster_rt_traced.clear();
 	if (raster_rt_shadows && p_using_shadows) {
+		thread_local HashSet<RID> previously_traced;
+		previously_traced.clear();
 		for (const RID &light_instance : raster_rt_traced_lights) {
 			RSG::light_storage->light_instance_set_raster_rt_traced(light_instance, false);
+			previously_traced.insert(light_instance);
 		}
 		raster_rt_traced_lights.clear();
 		// Read every frame: a game may change it at run time.
@@ -3827,8 +3835,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size() && max_positional > 0; i++) {
 			Instance *ins = scene_cull_result.lights[i];
 			const RSE::LightType type = RSG::light_storage->light_get_type(ins->base);
-			if ((type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT) && RSG::light_storage->light_has_shadow(ins->base) && RSG::light_storage->light_get_param(ins->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0) {
-				candidates.push_back({ camera_position.distance_to(ins->transform.origin), static_cast<InstanceLightData *>(ins->base_data)->instance });
+			if ((type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT) && RSG::light_storage->light_has_shadow(ins->base) && RSG::light_storage->light_get_param(ins->base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.0 && RSG::light_storage->light_get_shadow_ray_traced(ins->base)) {
+				const RID light_instance = static_cast<InstanceLightData *>(ins->base_data)->instance;
+				real_t distance = camera_position.distance_to(ins->transform.origin);
+				if (previously_traced.has(light_instance)) {
+					distance *= real_t(0.9);
+				}
+				candidates.push_back({ distance, light_instance });
 			}
 		}
 		candidates.sort();

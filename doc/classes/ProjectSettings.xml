@@ -3275,7 +3275,7 @@
 			[b]Note:[/b] This property is only read when the project starts. To change ray traced shadows at run time, set [member Viewport.ray_traced_shadows] instead (on the root viewport: [code]get_viewport().ray_traced_shadows = true[/code]).
 		</member>
 		<member name="rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights" type="int" setter="" getter="" default="4">
-			With [member Viewport.ray_traced_shadows], the number of shadowed [OmniLight3D]s and [SpotLight3D]s whose shadows a view traces: the ones nearest to the camera. The others read their shadow maps. A view traces 8 lights at most, its shadowed [DirectionalLight3D]s first. Each traced light costs one ray per pixel, and its own denoiser. Read every frame: it can be changed at run time.
+			With [member Viewport.ray_traced_shadows], the number of shadowed [OmniLight3D]s and [SpotLight3D]s whose shadows a view traces: the ones nearest to the camera among those with [member Light3D.shadow_ray_traced]. The others read their shadow maps. A traced light keeps its place until another one is more than 10% nearer to the camera, so that lights at about the same distance do not swap from frame to frame. A view traces 8 lights at most, its traced [DirectionalLight3D]s first. Each traced light costs one ray per pixel, its own denoiser, and about 9 bytes per pixel of video memory (33 MB at a 2560×1440 internal resolution). Read every frame: it can be changed at run time.
 		</member>
 		<member name="rendering/lights_and_shadows/tighter_shadow_caster_culling" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], items that cannot cast shadows into the view frustum will not be rendered into shadow maps.

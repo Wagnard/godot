@@ -2377,6 +2377,14 @@
 				Sets the shadow caster mask for this 3D light. Shadows will only be cast using objects in the selected layers. Equivalent to [member Light3D.shadow_caster_mask].
 			</description>
 		</method>
+		<method name="light_set_shadow_ray_traced">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<description>
+				If [code]true[/code], a view with ray traced shadows may trace this light's shadow instead of reading its shadow map. Equivalent to [member Light3D.shadow_ray_traced].
+			</description>
+		</method>
 		<method name="light_set_shadow_renderers">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />
