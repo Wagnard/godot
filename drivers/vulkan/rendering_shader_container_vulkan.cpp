@@ -30,7 +30,90 @@
 
 #include "rendering_shader_container_vulkan.h"
 
+#include "core/os/os.h"
+
 #include <thirdparty/misc/smolv.h>
+
+#include <spirv-tools/optimizer.hpp>
+
+// SPIR-V optimization.
+//
+// glslang emits SPIR-V without optimizing it (every local is a Function variable, every if a branch). The other paths
+// optimize before the driver sees the code (Mesa's NIR passes on D3D12), and engines that target Vulkan commonly run
+// SPIRV-Tools' optimizer on their modules. Fed glslang's SPIR-V, NVIDIA's Vulkan compiler capped Forward+'s scene
+// shader at 96 registers and spilled to local memory (D3D12: 128 registers, no spill); the opaque pass was ~13 % faster
+// once inlined and in SSA form (VULKAN-SPIRV-OPT-FIXES.md).
+//
+// Only the vertex, fragment and compute stages are optimized: the ray tracing stages gained nothing in measurements,
+// and their shape is tuned around Vulkan driver defects (VK-SER-PAYLOAD-AUDIT.md).
+
+bool RenderingShaderContainerVulkan::is_spirv_optimization_enabled() {
+	static const bool enabled = OS::get_singleton()->get_environment("GODOT_VK_SPIRV_OPT") != "0";
+	return enabled;
+}
+
+static spv_target_env _spirv_target_env(uint32_t p_spirv_version_word) {
+	// The SPIR-V header's version word is 0x00MMmm00.
+	const uint32_t minor = (p_spirv_version_word >> 8) & 0xFF;
+	if (minor >= 6) {
+		return SPV_ENV_VULKAN_1_3;
+	} else if (minor == 5) {
+		return SPV_ENV_VULKAN_1_2;
+	} else if (minor == 4) {
+		return SPV_ENV_VULKAN_1_1_SPIRV_1_4;
+	}
+	return SPV_ENV_VULKAN_1_1;
+}
+
+// Returns an empty vector when the module is kept as it is.
+static std::vector<uint32_t> _optimize_spirv(Span<uint32_t> p_spirv, RenderingDeviceCommons::ShaderStage p_stage) {
+	if (p_stage != RenderingDeviceCommons::SHADER_STAGE_VERTEX && p_stage != RenderingDeviceCommons::SHADER_STAGE_FRAGMENT && p_stage != RenderingDeviceCommons::SHADER_STAGE_COMPUTE) {
+		return std::vector<uint32_t>();
+	}
+	if (p_spirv.size() < 5) {
+		return std::vector<uint32_t>();
+	}
+
+	String messages;
+	spvtools::Optimizer optimizer(_spirv_target_env(p_spirv[1]));
+	optimizer.SetMessageConsumer([&messages](spv_message_level_t p_level, const char *, const spv_position_t &, const char *p_message) {
+		if (p_level <= SPV_MSG_ERROR) {
+			messages += String::utf8(p_message) + " ";
+		}
+	});
+	// The opening passes of SPIRV-Tools' performance recipe (RegisterPerformancePasses()): inline every function, then
+	// promote function-scope variables to SSA values. The whole recipe cost twice the CPU time for a slower opaque pass
+	// on NVIDIA (scalar replacement, constant propagation and redundancy elimination leave the driver's compiler less
+	// to work with); see VULKAN-SPIRV-OPT-FIXES.md. The bindings, specialization constants and stage interface the
+	// reflection was made from must stay as they are: re-spirv applies the specialization constants when a pipeline is
+	// created.
+	const bool preserve_interface = true;
+	optimizer.RegisterPass(spvtools::CreateWrapOpKillPass())
+			.RegisterPass(spvtools::CreateMergeReturnPass())
+			.RegisterPass(spvtools::CreateInlineExhaustivePass())
+			.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass())
+			.RegisterPass(spvtools::CreatePrivateToLocalPass())
+			.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
+			.RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
+			.RegisterPass(spvtools::CreateSSARewritePass())
+			.RegisterPass(spvtools::CreateAggressiveDCEPass(preserve_interface))
+			.RegisterPass(spvtools::CreateBlockMergePass());
+
+	spvtools::ValidatorOptions validator_options;
+	// GLSL's std430 / scalar layouts and buffer references (GL_EXT_scalar_block_layout) are valid Vulkan layouts.
+	validator_options.SetScalarBlockLayout(true);
+	spvtools::OptimizerOptions options;
+	options.set_preserve_bindings(true);
+	options.set_preserve_spec_constants(true);
+	options.set_validator_options(validator_options);
+
+	std::vector<uint32_t> optimized;
+	if (!optimizer.Run(p_spirv.ptr(), p_spirv.size(), &optimized, options) || optimized.empty()) {
+		print_verbose(vformat("Vulkan: SPIR-V optimization skipped for a %s stage: %s", RenderingDeviceCommons::SHADER_STAGE_NAMES[p_stage], messages));
+		return std::vector<uint32_t>();
+	}
+	return optimized;
+}
 
 // RenderingShaderContainerVulkan
 
@@ -57,8 +140,13 @@ bool RenderingShaderContainerVulkan::_set_code_from_spirv(const ReflectShader &p
 			shader.code_compression_flags = 0;
 			shader.code_decompressed_size = 0;
 		} else {
+			std::vector<uint32_t> optimized;
+			if (is_spirv_optimization_enabled()) {
+				optimized = _optimize_spirv(p_spirv[i].spirv(), p_spirv[i].shader_stage);
+			}
+
 			// Encode into smolv.
-			Span<uint8_t> spirv = p_spirv[i].spirv().reinterpret<uint8_t>();
+			Span<uint8_t> spirv = optimized.empty() ? p_spirv[i].spirv().reinterpret<uint8_t>() : Span<uint32_t>(optimized.data(), optimized.size()).reinterpret<uint8_t>();
 			smolv::ByteArray smolv_bytes;
 			bool smolv_encoded = smolv::Encode(spirv.ptr(), spirv.size(), smolv_bytes, smolv::kEncodeFlagStripDebugInfo);
 			ERR_FAIL_COND_V_MSG(!smolv_encoded, false, "Failed to compress SPIR-V into smolv.");

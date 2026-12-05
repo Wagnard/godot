@@ -630,6 +630,13 @@ Comment: SPIRV-Reflect
 Copyright: 2017-2022, Google Inc.
 License: Apache-2.0
 
+Files: thirdparty/spirv-tools/*
+Comment: SPIRV-Tools
+Copyright: 2015-2025, The Khronos Group Inc.
+ 2016-2025, Google LLC
+ 2018-2025, and other SPIRV-Tools contributors
+License: Apache-2.0
+
 Files: thirdparty/streamline/*
 Comment: NVIDIA Streamline
 Copyright: 2022-2025, NVIDIA CORPORATION

@@ -64,6 +64,21 @@ env_thirdparty_respirv.disable_warnings()
 thirdparty_sources_respirv = [thirdparty_respirv_dir + "/re-spirv.cpp"]
 env_thirdparty_respirv.add_source_files(thirdparty_obj, thirdparty_sources_respirv)
 
+# Build SPIRV-Tools' optimizer (with the validator and core library it depends on).
+thirdparty_spirv_tools_dir = "#thirdparty/spirv-tools"
+env.Prepend(CPPPATH=[thirdparty_spirv_tools_dir + "/include"])
+env_thirdparty_spirv_tools = env.Clone()
+env_thirdparty_spirv_tools.Prepend(
+    CPPPATH=[
+        thirdparty_spirv_tools_dir,
+        thirdparty_spirv_tools_dir + "/generated",
+        thirdparty_spirv_headers_dir + "/include",
+    ]
+)
+env_thirdparty_spirv_tools.disable_warnings()
+for folder in ["source", "source/util", "source/opt", "source/val"]:
+    env_thirdparty_spirv_tools.add_source_files(thirdparty_obj, thirdparty_spirv_tools_dir + "/" + folder + "/*.cpp")
+
 env.drivers_sources += thirdparty_obj
 
 

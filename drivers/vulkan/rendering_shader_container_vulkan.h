@@ -50,6 +50,9 @@ protected:
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
 
 public:
+	// SPIRV-Tools' performance passes on the vertex, fragment and compute stages; GODOT_VK_SPIRV_OPT=0 turns them off.
+	static bool is_spirv_optimization_enabled();
+
 	RenderingShaderContainerVulkan(bool p_debug_info_enabled);
 };
 

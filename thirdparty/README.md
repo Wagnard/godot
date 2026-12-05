@@ -1157,7 +1157,32 @@ to generate Metal source from Vulkan SPIR-V.
 Files extracted from upstream source:
 
 - `include/spirv/unified1/spirv.{h,hpp,hpp11}` with the same folder structure
+- `include/spirv/unified1/{GLSL.std.450.h,OpenCL.std.h,NonSemanticClspvReflection.h}` and
+  `include/spirv/1.2/GLSL.std.450.h` (used by `spirv-tools`)
 - `LICENSE` (edited to keep only relevant license)
+
+
+## spirv-tools
+
+- Upstream: https://github.com/KhronosGroup/SPIRV-Tools
+- Version: vulkan-sdk-1.4.335.0 (262bdab48146c937467f826699a40da0fdfc0f1a, 2025)
+- License: Apache 2.0
+
+Version should be kept in sync with the `spirv-headers` section (same Vulkan SDK tag).
+
+Files extracted from upstream source:
+
+- `include/` folder
+- `source/*.{cpp,h}`, `source/util/`, `source/opt/` and `source/val/` (`.cpp` and `.h` files),
+  minus `source/mimalloc.cpp` and the precompiled header files `pch_source*`
+- `LICENSE`
+
+Files generated from SPIRV-Headers' grammars at the same tag, as `source/CMakeLists.txt` does, into `generated/`:
+
+- `core_tables_body.inc`, `core_tables_header.inc`: `utils/ggt.py` with the arguments of `source/CMakeLists.txt`
+- `DebugInfo.h`, `OpenCLDebugInfo100.h`, `NonSemanticShaderDebugInfo100.h`: `utils/generate_language_headers.py`
+- `generators.inc`: `utils/generate_registry_tables.py --xml=include/spirv/spir-v.xml`
+- `build-version.inc`: `utils/update_build_version.py CHANGES`
 
 
 ## spirv-reflect
