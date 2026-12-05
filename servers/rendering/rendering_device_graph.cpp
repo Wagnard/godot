@@ -879,6 +879,24 @@ void RenderingDeviceGraph::_add_acceleration_structure_barrier_to_command(RDD::A
 	r_barrier_count++;
 }
 
+void RenderingDeviceGraph::_run_tlas_build_barrier(RDD::CommandBufferID p_command_buffer) {
+	// Every TLAS build gets a barrier of its own right before it, from acceleration structure builds and their writes to
+	// this build, as NVIDIA's RTX best practices ("a single global UAV barrier before TLAS build to ensure all BLAS builds
+	// are completed") and nvpro's AccelerationStructureBuilder do. The barrier that starts the TLAS build's level already
+	// holds that dependency, merged with the other stages and accesses of the level, which is valid. But with serial
+	// recording, NVIDIA's Vulkan driver (621.47, RTX 5070) still faulted in its acceleration structure build kernel on an
+	// address that is no allocation (device lost, raster with ray traced shadows), until this barrier was added. On
+	// D3D12 every barrier after an acceleration structure write already carries such a barrier
+	// (RenderingDeviceDriverD3D12::command_pipeline_barrier()). GODOT_RD_TLAS_BUILD_BARRIER=0 turns it off.
+	if (!tlas_build_barrier) {
+		return;
+	}
+	RDD::MemoryAccessBarrier barrier;
+	barrier.src_access = RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT;
+	barrier.dst_access = RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT | RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT;
+	driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT, RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT, barrier, {}, {}, {});
+}
+
 void RenderingDeviceGraph::_run_acceleration_structure_build_batch(RDD::CommandBufferID p_command_buffer, const RecordedAccelerationStructureBuild *p_builds, uint32_t p_build_count) {
 	// Builds access their scratch ranges and acceleration structures with the acceleration structure read and write types
 	// at the build stage (Vulkan, vkCmdBuildAccelerationStructuresKHR). D3D12 maps them to its acceleration structure
@@ -894,6 +912,8 @@ void RenderingDeviceGraph::_run_acceleration_structure_build_batch(RDD::CommandB
 		// memory barrier into its own global barrier (D3D12 legacy barriers: a UAV barrier without a resource).
 		if (build.barrier_before) {
 			driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT, RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT, build_barrier, {}, {}, {});
+		} else if (build.type == RecordedAccelerationStructureBuild::TYPE_TLAS_BUILD) {
+			_run_tlas_build_barrier(p_command_buffer);
 		}
 
 		switch (build.type) {
@@ -1215,6 +1235,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD: {
 				const RecordedTopLevelAccelerationStructureBuildCommand *tlas_build_command = reinterpret_cast<const RecordedTopLevelAccelerationStructureBuildCommand *>(command);
+				_run_tlas_build_barrier(r_command_buffer);
 				driver->command_build_tlas(r_command_buffer, tlas_build_command->acceleration_structure, tlas_build_command->scratch_buffer, 0, tlas_build_command->instance_buffer, tlas_build_command->instance_offset, tlas_build_command->instance_count, VectorView<RDD::AccelerationStructureID>(tlas_build_command->blases(), tlas_build_command->blas_count));
 			} break;
 			case RecordedCommand::TYPE_ACCELERATION_STRUCTURE_BUILD_BATCH: {
@@ -2488,6 +2509,8 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 	// GODOT_PARALLEL_RECORDING_SPLIT_DRAW_LISTS=0 keeps every draw list in one slice.
 	parallel_split_draw_lists = driver->api_trait_get(RDD::API_TRAIT_RESUMABLE_RENDER_PASSES) && OS::get_singleton()->get_environment("GODOT_PARALLEL_RECORDING_SPLIT_DRAW_LISTS") != "0";
 	print_verbose(vformat("RenderingDeviceGraph: parallel recording in up to %d command buffers.", parallel_slice_count));
+	// GODOT_RD_TLAS_BUILD_BARRIER=0 records no barrier of its own before TLAS builds (see _run_tlas_build_barrier()).
+	tlas_build_barrier = OS::get_singleton()->get_environment("GODOT_RD_TLAS_BUILD_BARRIER") != "0";
 }
 
 void RenderingDeviceGraph::finalize() {

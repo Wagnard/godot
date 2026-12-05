@@ -989,6 +989,7 @@ private:
 	LocalVector<ParallelSlice> parallel_slices;
 	LocalVector<DrawListReplay> parallel_replays;
 	bool parallel_split_draw_lists = false;
+	bool tlas_build_barrier = true;
 	LocalVector<uint32_t> parallel_claimable_slices;
 	// Generation of the run in the high half, next claimable slice in the low half: a worker that starts after its
 	// run is over, or during a later one, claims nothing (its generation no longer matches).
@@ -1068,6 +1069,7 @@ private:
 	void _run_compute_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
 	void _get_draw_list_render_pass_and_framebuffer(const RecordedDrawListCommand *p_draw_list_command, RDD::RenderPassID &r_render_pass, RDD::FramebufferID &r_framebuffer);
 	void _run_raytracing_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
+	void _run_tlas_build_barrier(RDD::CommandBufferID p_command_buffer);
 	void _run_acceleration_structure_build_batch(RDD::CommandBufferID p_command_buffer, const RecordedAccelerationStructureBuild *p_builds, uint32_t p_build_count);
 	void _run_draw_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
 	void _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);

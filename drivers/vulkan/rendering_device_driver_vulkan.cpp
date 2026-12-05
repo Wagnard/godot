@@ -3490,6 +3490,43 @@ static VkPipelineStageFlags _remove_pipeline_stage_shader_bits(VkPipelineStageFl
 	return p_flags;
 }
 
+// VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR is kept in a memory or buffer barrier wherever the specification allows
+// it, and dropped only where it does not (Vulkan 1.4.363, validusage.json):
+// - VUID-vkCmdPipelineBarrier-srcAccessMask-02815 / dstAccessMask-02816: "The srcAccessMask [dstAccessMask] member of
+//   each element of pMemoryBarriers must only include access flags that are supported by one or more of the pipeline
+//   stages in srcStageMask [dstStageMask], as specified in the table of supported access types". The same for
+//   pBufferMemoryBarriers (VUID-vkCmdPipelineBarrier-pBufferMemoryBarriers-02817 / 02818). That table lists, for this
+//   access, the shader stages, the acceleration structure build stage (and copy stage, synchronization2 only); ALL_GRAPHICS
+//   and ALL_COMMANDS include them.
+// - VUID-vkCmdPipelineBarrier-srcAccessMask-06257 / dstAccessMask-06257: "If the rayQuery feature is not enabled and a
+//   memory barrier srcAccessMask [dstAccessMask] includes VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, srcStageMask
+//   [dstStageMask] must include VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+//   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, or VK_PIPELINE_STAGE_ALL_COMMANDS_BIT".
+// Dropping it from every barrier left a build's reads of the structures that earlier builds wrote (a refit's source, a
+// TLAS build's BLASes) and the ray queries' reads of a built TLAS without a memory dependency.
+static VkAccessFlags _filter_acceleration_structure_read_access(VkAccessFlags p_access, VkPipelineStageFlags p_stages, bool p_ray_query) {
+	if ((p_access & VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR) == 0) {
+		return p_access;
+	}
+	const VkPipelineStageFlags supporting_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+			VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+			VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+			VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+			VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
+			VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT |
+			VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+			VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+			VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags stages_without_ray_query = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+			VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool allowed = (p_stages & supporting_stages) != 0 && (p_ray_query || (p_stages & stages_without_ray_query) != 0);
+	return allowed ? p_access : (p_access & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+}
+
 void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		CommandBufferID p_cmd_buffer,
 		BitField<PipelineStageBits> p_src_stages,
@@ -3498,12 +3535,15 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		VectorView<BufferBarrier> p_buffer_barriers,
 		VectorView<TextureBarrier> p_texture_barriers,
 		VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) {
+	VkPipelineStageFlags src_stage_flags = _rd_to_vk_pipeline_stages(p_src_stages);
+	VkPipelineStageFlags dst_stage_flags = _rd_to_vk_pipeline_stages(p_dst_stages);
+
 	VkMemoryBarrier *vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
 	for (uint32_t i = 0; i < p_memory_barriers.size(); i++) {
 		vk_memory_barriers[i] = {};
 		vk_memory_barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		vk_memory_barriers[i].srcAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].src_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-		vk_memory_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+		vk_memory_barriers[i].srcAccessMask = _filter_acceleration_structure_read_access(_rd_to_vk_access_flags(p_memory_barriers[i].src_access), src_stage_flags, ray_query_support);
+		vk_memory_barriers[i].dstAccessMask = _filter_acceleration_structure_read_access(_rd_to_vk_access_flags(p_memory_barriers[i].dst_access), dst_stage_flags, ray_query_support);
 	}
 
 	VkBufferMemoryBarrier *vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
@@ -3512,8 +3552,8 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_buffer_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
 		vk_buffer_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		vk_buffer_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		vk_buffer_barriers[i].srcAccessMask = _rd_to_vk_access_flags(p_buffer_barriers[i].src_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-		vk_buffer_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_buffer_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+		vk_buffer_barriers[i].srcAccessMask = _filter_acceleration_structure_read_access(_rd_to_vk_access_flags(p_buffer_barriers[i].src_access), src_stage_flags, ray_query_support);
+		vk_buffer_barriers[i].dstAccessMask = _filter_acceleration_structure_read_access(_rd_to_vk_access_flags(p_buffer_barriers[i].dst_access), dst_stage_flags, ray_query_support);
 		vk_buffer_barriers[i].buffer = ((const BufferInfo *)p_buffer_barriers[i].buffer.id)->vk_buffer;
 		vk_buffer_barriers[i].offset = p_buffer_barriers[i].offset;
 		vk_buffer_barriers[i].size = p_buffer_barriers[i].size;
@@ -3538,8 +3578,6 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_image_barriers[i].subresourceRange.layerCount = p_texture_barriers[i].subresources.layer_count;
 	}
 
-	VkPipelineStageFlags src_stage_flags = _rd_to_vk_pipeline_stages(p_src_stages);
-	VkPipelineStageFlags dst_stage_flags = _rd_to_vk_pipeline_stages(p_dst_stages);
 	VkPipelineStageFlags accel_src_stages = src_stage_flags;
 	VkPipelineStageFlags accel_dst_stages = dst_stage_flags;
 
@@ -3549,16 +3587,17 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		VkAccessFlags dst_access = _rd_to_vk_access_flags(p_acceleration_structure_barriers[i].dst_access);
 
 		if (!ray_query_support) {
-			// If the rayQuery feature is not enabled and a memory barrier srcAccessMask includes
-			// VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, srcStageMask must not include any of the
-			// VK_PIPELINE_STAGE_*_SHADER_BIT stages except VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+			// VUID-vkCmdPipelineBarrier-srcAccessMask-06257 / dstAccessMask-06257 (Vulkan 1.4.363): "If the rayQuery
+			// feature is not enabled and a memory barrier srcAccessMask [dstAccessMask] includes
+			// VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, srcStageMask [dstStageMask] must include
+			// VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, or
+			// VK_PIPELINE_STAGE_ALL_COMMANDS_BIT". Older revisions of that rule forbade the other shader stages instead.
+			// Removing them keeps the stages the rule asks for: without ray queries, a structure is only read by builds,
+			// copies and ray tracing shaders, so the stages of a barrier that reads one hold one of those.
 			if ((src_access & VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR) != 0) {
 				accel_src_stages &= _remove_pipeline_stage_shader_bits(accel_src_stages);
 			}
 
-			// If the rayQuery feature is not enabled and a memory barrier dstAccessMask includes
-			// VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, dstStageMask must not include any of the
-			// VK_PIPELINE_STAGE_*_SHADER_BIT stages except VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
 			if ((dst_access & VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR) != 0) {
 				accel_dst_stages = _remove_pipeline_stage_shader_bits(accel_dst_stages);
 			}
