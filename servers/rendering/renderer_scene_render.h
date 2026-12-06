@@ -46,6 +46,9 @@ private:
 public:
 	enum {
 		MAX_DIRECTIONAL_LIGHTS = 8,
+		// Layers of a rasterized view's ray traced shadow mask (Viewport.ray_traced_shadows): its traced directional lights
+		// first, then its traced omni and spot lights (RTRasterShadows::MAX_LIGHTS, NRDDenoiser::MAX_SHADOW_LIGHTS).
+		MAX_RASTER_RT_SHADOW_LIGHTS = 16,
 		MAX_DIRECTIONAL_LIGHT_CASCADES = 4,
 		MAX_RENDER_VIEWS = 2
 	};

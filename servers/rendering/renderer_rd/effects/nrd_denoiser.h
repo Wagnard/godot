@@ -48,7 +48,7 @@ namespace RendererRD {
 // from the SPIR-V NRD embeds: NRD's "native implementation" integration (NRD README, "How to integrate"), as NVIDIA's RTX
 // Remix runtime does, on Vulkan and on D3D12 (SPIR-V to DXIL through Mesa, as every other shader).
 //
-// NRD is under the NVIDIA RTX SDKs licence: it is not in the repository. misc/scripts/install_nrd.py builds the unmodified
+// NRD is under the NVIDIA RTX SDKs license: it is not in the repository. misc/scripts/install_nrd.py builds the unmodified
 // library and this effect's front and back end shaders (nrd_frontend.hlsl, nrd_backend.hlsl) next to the other build
 // dependencies; without it the engine builds with NRD_DENOISER_ENABLED undefined and NRDDenoiser::is_available() false.
 class NRDDenoiser {
@@ -89,7 +89,7 @@ public:
 	// The ray traced shadows of a rasterized view (RTRasterShadows): one SIGMA per light (NRD's README: "SIGMA ... can be
 	// used to denoise ... shadows" per light), sharing the view's guides. Its own instance and history, apart from the path
 	// tracer's denoisers.
-	static constexpr uint32_t MAX_SHADOW_LIGHTS = 8;
+	static constexpr uint32_t MAX_SHADOW_LIGHTS = 16;
 	struct ShadowParameters {
 		RID penumbra; // RG16F 2D array, a layer per light: the distance to the occluder, tan() of the light's angular radius.
 		RID normal_roughness; // RGBA16F: world space normal, linear roughness.
@@ -127,7 +127,7 @@ public:
 
 	// The binaries of NRD's programs are kept under the shader cache (CACHE_FOLDER), keyed by their SPIR-V: on D3D12 each one
 	// would otherwise be translated to DXIL again at every launch. The shader baker (ShaderBakerExportPlugin) writes the same
-	// files for an exported project. They are NRD's object code, inside the application: allowed by its licence.
+	// files for an exported project. They are NRD's object code, inside the application: allowed by its license.
 	static constexpr const char *CACHE_FOLDER = "NRDDenoiser";
 	struct BakeProgram {
 		String name;

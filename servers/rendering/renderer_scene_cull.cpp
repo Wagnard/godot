@@ -3824,7 +3824,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 		raster_rt_traced_lights.clear();
 		// Read every frame: a game may change it at run time.
-		const int max_positional = MIN(CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS)), int(RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) - int(raster_rt_directional_layers));
+		const int max_positional = MIN(CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/ray_traced_shadows/max_positional_lights")), 0, int(RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS)), int(RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS) - int(raster_rt_directional_layers));
 		struct Candidate {
 			real_t distance;
 			RID light_instance;

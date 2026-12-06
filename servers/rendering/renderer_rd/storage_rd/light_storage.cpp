@@ -1387,7 +1387,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	// moves, and a layer that changed light restarts the denoiser's history (NRDDenoiser::denoise_shadows()).
 	raster_rt_positional_traced.sort();
 	for (const RasterRTPositional &traced : raster_rt_positional_traced) {
-		if (p_render_data->raster_rt_shadow_lights.size() >= RendererSceneRender::MAX_DIRECTIONAL_LIGHTS) {
+		if (p_render_data->raster_rt_shadow_lights.size() >= RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS) {
 			break;
 		}
 		traced.light_data->rt_shadow_index = p_render_data->raster_rt_shadow_lights.size();

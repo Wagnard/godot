@@ -29,7 +29,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #include "../raytracing/raytracing_geometry_consts_inc.glsl"
 #include "../raytracing/raytracing_hit_inc.glsl"
 
-#define MAX_LIGHTS 8
+#define MAX_LIGHTS 16 // RTRasterShadows::MAX_LIGHTS.
 
 layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
 layout(r8, set = 0, binding = 1) uniform restrict writeonly image2DArray shadow_mask;

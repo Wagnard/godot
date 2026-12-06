@@ -43,6 +43,9 @@
 
 using namespace RendererSceneRenderImplementation;
 
+static_assert(RTRasterShadows::MAX_LIGHTS == RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS);
+static_assert(RendererRD::NRDDenoiser::MAX_SHADOW_LIGHTS == RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS);
+
 #define RB_SCOPE_RASTER_RT_SHADOWS SNAME("rb_raster_rt_shadows")
 #define RB_RASTER_RT_SHADOW_MASK SNAME("mask")
 #define RB_RASTER_RT_SHADOW_PENUMBRA SNAME("penumbra")

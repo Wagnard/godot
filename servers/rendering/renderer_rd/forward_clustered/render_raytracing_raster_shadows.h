@@ -31,8 +31,8 @@
 #pragma once
 
 #include "core/templates/local_vector.h"
-#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/effects/nrd_denoiser.h"
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/raster_rt_shadows.glsl.gen.h"
 
 class RenderDataRD;
@@ -47,7 +47,8 @@ struct RTViewportState;
 // of the shadow cascades. A shader of its own, made at its first use.
 class RTRasterShadows {
 public:
-	static constexpr uint32_t MAX_LIGHTS = 8;
+	// RendererSceneRender::MAX_RASTER_RT_SHADOW_LIGHTS, and MAX_LIGHTS in raster_rt_shadows.glsl.
+	static constexpr uint32_t MAX_LIGHTS = 16;
 
 	void initialize();
 	bool is_supported() const { return shader_version.is_valid(); }
@@ -82,7 +83,7 @@ private:
 		uint32_t denoise;
 		uint32_t pad[3];
 	};
-	static_assert(sizeof(ParamsUBO) == 704);
+	static_assert(sizeof(ParamsUBO) == 1120);
 
 	RasterRtShadowsShaderRD shader;
 	RID shader_version;
