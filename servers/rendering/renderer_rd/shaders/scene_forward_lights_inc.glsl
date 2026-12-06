@@ -430,7 +430,13 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 	if (blocker_count > 0.0) {
 		//blockers found, do soft shadow
 		blocker_average /= blocker_count;
-		float penumbra = (-pssm_coord.z + blocker_average) / (1.0 - blocker_average);
+		// A directional light's rays are parallel: its penumbra grows linearly with the blocker-to-receiver distance
+		// (Unity HDRP's PCSS: PenumbraSizeDirectional), with no division by the blocker's distance as for a point light.
+		// tex_scale is the penumbra of a blocker on the cascade's near plane (depth 1), so the blocker scales it by its
+		// share of the receiver's distance to that plane, at most 1. Dividing by 1 - blocker_average instead made a
+		// blocker pancaked onto the near plane (depth 0.9999) spread the samples ~10000 times too far: across the whole
+		// atlas, where they could miss every caster and light a closed room at a low sun.
+		float penumbra = (blocker_average - pssm_coord.z) / (1.0 - pssm_coord.z);
 		tex_scale *= penumbra;
 
 		float s = 0.0;
@@ -504,7 +510,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		shadow = mix(half(1.0), half(texelFetch(sampler2DArray(rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), int(omni_lights.data[idx].rt_shadow_index)), 0).r), half(omni_lights.data[idx].shadow_opacity));
 	} else
 #endif
-	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+			if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
 		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length)), half(omni_lights.data[idx].shadow_opacity));
 #else
@@ -825,7 +831,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		shadow = mix(half(1.0), half(texelFetch(sampler2DArray(rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(gl_FragCoord.xy), int(spot_lights.data[idx].rt_shadow_index)), 0).r), half(spot_lights.data[idx].shadow_opacity));
 	} else
 #endif
-	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+			if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
 		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length)), half(spot_lights.data[idx].shadow_opacity));
 #else
