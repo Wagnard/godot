@@ -1240,9 +1240,7 @@ public:
 
 	virtual uint64_t get_rendering_info(RSE::RenderingInfo p_info) override;
 	virtual BitField<RSE::RenderingNotReadyReason> get_rendering_not_ready_reasons() override;
-#ifdef RD_ENABLED
 	virtual RenderingDeviceEnums::DeviceType get_video_adapter_type() const override;
-#endif
 	// An atomic read, from any thread: no wait for a separate render thread.
 	virtual uint32_t pathtracing_get_pending_hit_group_count() const override;
 

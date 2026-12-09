@@ -365,11 +365,9 @@ BitField<RSE::RenderingNotReadyReason> RenderingServerDefault::get_rendering_not
 	return RSG::scene->get_not_ready_reasons();
 }
 
-#ifdef RD_ENABLED
 RenderingDeviceEnums::DeviceType RenderingServerDefault::get_video_adapter_type() const {
 	return RSG::utilities->get_video_adapter_type();
 }
-#endif // RD_ENABLED
 
 void RenderingServerDefault::set_frame_profiling_enabled(bool p_enable) {
 	RSG::utilities->capturing_timestamps = p_enable;

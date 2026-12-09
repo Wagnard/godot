@@ -30,6 +30,7 @@
 
 #include "trail_3d.h"
 
+#include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "scene/resources/material.h"
@@ -268,9 +269,12 @@ void Trail3D::set_material_mode(MaterialMode p_material_mode) {
 	if (material_mode == p_material_mode) {
 		return;
 	}
-	if (material.is_null() && (material_mode == MATERIAL_MODE_ADD || material_mode == MATERIAL_MODE_MIX)) {
+#ifdef TOOLS_ENABLED
+	// Auto-supply a shader so that it's easy to modify
+	if (material.is_null() && (material_mode == MATERIAL_MODE_ADD || material_mode == MATERIAL_MODE_MIX) && Engine::get_singleton()->is_editor_hint() && is_inside_tree()) {
 		material = get_default_material(material_mode, alignment)->duplicate_deep();
 	}
+#endif
 	material_mode = p_material_mode;
 	notify_property_list_changed();
 	_ensure_material();
