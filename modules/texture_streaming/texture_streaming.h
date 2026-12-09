@@ -517,13 +517,12 @@ private:
 	// I/O thread for texture reloading - uses its own command queue
 	SimpleCommandQueue io_command_queue;
 	Thread texture_reload_thread;
-
-	struct CompletionVoid;
+	BinaryMutex reload_mutex; // Held during a reload callback: texture_remove() waits for the one running.
 
 	static void _texture_reload_thread_func(void *p_udata);
 	void _texture_reload_thread_main();
 	void _do_texture_reload(RID p_state_rid);
-	void _texture_remove_finalize(CompletionVoid *p_completion, RID p_state_rid);
+	void _texture_remove_finalize(RID p_state_rid);
 
 	uint64_t next_io_op_ticks = 0;
 	std::atomic<uint64_t> texture_streaming_total_memory = 0;

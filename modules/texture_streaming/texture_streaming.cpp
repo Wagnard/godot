@@ -164,11 +164,14 @@ void TextureStreaming::_texture_configure_streaming_impl(Completion<RID> *p_comp
 
 void TextureStreaming::texture_remove(RID p_rid) {
 	push_and_sync("_texture_remove_impl", this, &TextureStreaming::_texture_remove_impl, p_rid);
+
+	// The state is marked as removing: no new reload of this texture starts. One may be running on the I/O thread, with
+	// the texture this call is freeing: wait for that one only, not for the whole throttled queue (200 textures freed
+	// while others stream in took 2 s). Waited for here and not on the processing thread, which a reload may call.
+	MutexLock lock(reload_mutex);
 }
 
 void TextureStreaming::_texture_remove_impl(CompletionVoid *p_completion, RID p_rid) {
-	bool should_complete = true;
-
 	StreamingState *state = streaming_info_owner.get_or_null(p_rid);
 	if (state) {
 		state->removing.store(true, std::memory_order_relaxed);
@@ -177,16 +180,12 @@ void TextureStreaming::_texture_remove_impl(CompletionVoid *p_completion, RID p_
 
 		if (texture_reload_thread.is_started()) {
 			// Finalize removal on the I/O thread after any earlier reload jobs have drained.
-			io_command_queue.push_internal("_texture_remove_finalize", this, &TextureStreaming::_texture_remove_finalize, p_completion, p_rid);
-			should_complete = false;
+			io_command_queue.push_internal("_texture_remove_finalize", this, &TextureStreaming::_texture_remove_finalize, p_rid);
 		} else {
 			streaming_info_owner.free(p_rid);
 		}
 	}
-
-	if (should_complete) {
-		p_completion->complete();
-	}
+	p_completion->complete();
 }
 
 void TextureStreaming::texture_update(RID p_rid, int p_width, int p_height, int p_min_lod, int p_max_lod) {
@@ -898,8 +897,15 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 		next_mip = current + 1; // Reducing quality.
 	}
 
-	// Perform the actual texture reload at the new mip level.
-	state->reload_callable.call(next_mip);
+	// Perform the actual texture reload at the new mip level. texture_remove() waits for it under this mutex: the texture
+	// may have been removed during the delay above, and is then already freed.
+	{
+		MutexLock lock(reload_mutex);
+		if (state->removing.load(std::memory_order_relaxed)) {
+			return;
+		}
+		state->reload_callable.call(next_mip);
+	}
 	state->current_mip.store(next_mip, std::memory_order_relaxed);
 
 	// If we haven't reached the target yet, requeue to keep stepping.
@@ -913,12 +919,11 @@ void TextureStreaming::_do_texture_reload(RID p_state_rid) {
 	}
 }
 
-void TextureStreaming::_texture_remove_finalize(CompletionVoid *p_completion, RID p_state_rid) {
+void TextureStreaming::_texture_remove_finalize(RID p_state_rid) {
 	StreamingState *state = streaming_info_owner.get_or_null(p_state_rid);
 	if (state) {
 		streaming_info_owner.free(p_state_rid);
 	}
-	p_completion->complete();
 }
 
 void TextureStreaming::flush_texture_streaming() {
