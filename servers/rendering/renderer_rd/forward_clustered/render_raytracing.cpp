@@ -614,6 +614,13 @@ uint64_t RenderRaytracing::mat_ubo_pool_get_address(uint32_t p_slot) const {
 // ---------------------------------------------------------------------------
 
 void RenderRaytracing::cleanup_caches() {
+	for (const BlasFreeLater &later : blas_free_later) {
+		if (RD::get_singleton()->acceleration_structure_is_valid(later.blas)) {
+			RD::get_singleton()->free_rid(later.blas);
+		}
+	}
+	blas_free_later.clear();
+
 	// Before the surfaces' BLASes, which free the micromap BLASes built from the same buffers.
 	_omm_evict(true);
 
@@ -938,7 +945,42 @@ RTMergedMMEntry *RenderRaytracing::_access_merged_mm_slot(RID &r_handle) {
 // Per-frame preparation
 // ---------------------------------------------------------------------------
 
+// A cached BLAS is shared by every instance of its surface. When an instance needs it built otherwise (another
+// instance of the mesh surface casts transparent shadows: no_duplicate_any_hit), a new one replaces it, while the
+// instances walked earlier in the frame already put the old one in the TLAS's list. Freed now, it left them a freed RID
+// (tlas_instances_encode(): "Parameter "blas" is null", the TLAS not built, the trace without its uniform set). It is kept
+// until its frame is over, as a resource in flight is deleted once nothing uses it any more.
+void RenderRaytracing::_free_blas_after_frame(RID p_blas, uint32_t p_last_used_frame) {
+	RD *rd = RD::get_singleton();
+	if (!p_blas.is_valid() || !rd->acceleration_structure_is_valid(p_blas)) {
+		return;
+	}
+	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
+	if (p_last_used_frame != current_frame) {
+		rd->free_rid(p_blas);
+		return;
+	}
+	blas_free_later.push_back({ p_blas, current_frame });
+}
+
 void RenderRaytracing::prepare_frame() {
+	// The BLASes replaced during an earlier frame (_free_blas_after_frame()); not this frame's: another view may still
+	// build its TLAS with them.
+	{
+		RD *rd = RD::get_singleton();
+		const uint32_t frame = RSG::rasterizer->get_frame_number();
+		for (uint32_t i = 0; i < blas_free_later.size();) {
+			if (blas_free_later[i].frame == frame) {
+				i++;
+				continue;
+			}
+			if (rd->acceleration_structure_is_valid(blas_free_later[i].blas)) {
+				rd->free_rid(blas_free_later[i].blas);
+			}
+			blas_free_later.remove_at_unordered(i);
+		}
+	}
+
 	blass.clear();
 	blas_transforms.clear();
 	instance_flags.clear();
@@ -1186,9 +1228,9 @@ RTSurfaceData *RenderRaytracing::process_surface(
 	} else if (entry->ptr->blas.is_valid()) {
 		// Same mesh, surface data changed: the BLAS is still live after a region update, but already freed with the old
 		// vertex buffer when the mesh replaced its surfaces (AnimatedSprite3D, Label3D...). A version mismatch means the old
-		// mesh was deleted, which freed it too.
-		if (entry->cached_rid_version == mesh_version && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
-			RD::get_singleton()->free_rid(entry->ptr->blas);
+		// mesh was deleted, which freed it too. Instances walked earlier this frame may name it (_free_blas_after_frame()).
+		if (entry->cached_rid_version == mesh_version) {
+			_free_blas_after_frame(entry->ptr->blas, entry->last_used_frame);
 		}
 		entry->ptr->blas = RID();
 	}
@@ -1355,10 +1397,9 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 			entry.ptr = memnew(RTSurfaceData);
 		}
 		if (entry.ptr->blas.is_valid()) {
-			// Freed already with the micromap it was built with, when that one was evicted.
-			if (rd->acceleration_structure_is_valid(entry.ptr->blas)) {
-				rd->free_rid(entry.ptr->blas);
-			}
+			// Freed already with the micromap it was built with, when that one was evicted. A next pass draws the same
+			// mesh instance surface: an earlier walk of this frame may name it (_free_blas_after_frame()).
+			_free_blas_after_frame(entry.ptr->blas, entry.last_used_frame);
 			entry.ptr->blas = RID();
 		}
 		entry.ptr->no_duplicate_any_hit = entry.ptr->no_duplicate_any_hit || p_source.no_duplicate_any_hit;

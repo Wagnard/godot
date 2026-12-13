@@ -1111,6 +1111,15 @@ class RenderRaytracing {
 	uint64_t displaced_vertices = 0;
 	uint32_t displaced_refitted = 0; // Of displaced_evaluated, refit instead of built again.
 	uint32_t displaced_guard_rebuilds = 0; // BLASes the NaN guard asked to build again, since the previous log.
+	// BLASes replaced while instances walked earlier in their frame still name them (_free_blas_after_frame()): freed by
+	// prepare_frame() once that frame is over.
+	struct BlasFreeLater {
+		RID blas;
+		uint32_t frame = 0;
+	};
+	LocalVector<BlasFreeLater> blas_free_later;
+	void _free_blas_after_frame(RID p_blas, uint32_t p_last_used_frame);
+
 	uint32_t displaced_inactive_builds = 0; // Updates built, not refit, as vertex() removes points there, since the previous log.
 	// The frame's BLAS updates of deforming geometry waiting for their turn out of view (out_of_view_update_distance), or
 	// held by the dynamic BLAS budgets.
