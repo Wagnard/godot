@@ -419,6 +419,31 @@ private:
 
 	MaterialKey current_key;
 
+	// Whether an enabled feature goes into the shader: not one the shading mode leaves out, which _validate_property()
+	// hides and so neither saves nor duplicates. Compiled in, a material made in code would get a shader that no saved
+	// copy of it has (what the shader baker cooks), and a material's shader would change once saved and loaded again.
+	_FORCE_INLINE_ bool _is_feature_used(Feature p_feature) const {
+		if (!features[p_feature]) {
+			return false;
+		}
+		switch (p_feature) {
+			case FEATURE_EMISSION:
+			case FEATURE_AMBIENT_OCCLUSION:
+			case FEATURE_RIM:
+			case FEATURE_SUBSURFACE_SCATTERING:
+			case FEATURE_SUBSURFACE_TRANSMITTANCE:
+				return shading_mode == SHADING_MODE_PER_PIXEL || shading_mode == SHADING_MODE_PER_VERTEX;
+			case FEATURE_ANISOTROPY:
+			case FEATURE_CLEARCOAT:
+			case FEATURE_NORMAL_MAPPING:
+			case FEATURE_BENT_NORMAL_MAPPING:
+			case FEATURE_BACKLIGHT:
+				return shading_mode == SHADING_MODE_PER_PIXEL;
+			default:
+				return true;
+		}
+	}
+
 	_FORCE_INLINE_ MaterialKey _compute_key() const {
 		MaterialKey mk;
 
@@ -449,7 +474,7 @@ private:
 		mk.stencil_reference = stencil_reference;
 
 		for (int i = 0; i < FEATURE_MAX; i++) {
-			if (features[i]) {
+			if (_is_feature_used(Feature(i))) {
 				mk.feature_mask |= ((uint64_t)1 << i);
 			}
 		}

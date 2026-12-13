@@ -680,11 +680,11 @@ void BaseMaterial3D::_update_shader() {
 		rt.uv2_vertex_transform = detail_uv == DETAIL_UV_2 && !flags[FLAG_UV2_USE_TRIPLANAR];
 		rt.proximity_fade = proximity_fade_enabled;
 		rt.distance_fade_mode = distance_fade;
-		rt.emission = features[FEATURE_EMISSION];
+		rt.emission = _is_feature_used(FEATURE_EMISSION);
 		rt.emission_add = emission_op == EMISSION_OP_ADD;
 		rt.emission_on_uv2 = flags[FLAG_EMISSION_ON_UV2];
 		rt.orm = orm;
-		rt.ambient_occlusion = features[FEATURE_AMBIENT_OCCLUSION];
+		rt.ambient_occlusion = _is_feature_used(FEATURE_AMBIENT_OCCLUSION);
 		rt.roughness_texture_channel = roughness_texture_channel;
 		_material_set_param(shader_names->rt_base_material_state, rt.encode());
 	}
@@ -858,7 +858,7 @@ void BaseMaterial3D::_update_shader() {
 		case SPECULAR_MAX:
 			break; // Internal value, skip.
 	}
-	if (features[FEATURE_SUBSURFACE_SCATTERING] && flags[FLAG_SUBSURFACE_MODE_SKIN]) {
+	if (_is_feature_used(FEATURE_SUBSURFACE_SCATTERING) && flags[FLAG_SUBSURFACE_MODE_SKIN]) {
 		code += ", sss_mode_skin";
 	}
 
@@ -1086,7 +1086,7 @@ uniform bool particles_anim_loop;
 )";
 	}
 
-	if (features[FEATURE_EMISSION]) {
+	if (_is_feature_used(FEATURE_EMISSION)) {
 		code += vformat(R"(
 uniform sampler2D texture_emission : source_color, hint_default_black, %s;
 uniform vec4 emission : source_color;
@@ -1113,20 +1113,20 @@ uniform vec4 refraction_texture_channel;
 		code += "uniform sampler2D depth_texture : hint_depth_texture, repeat_disable, filter_nearest;\n";
 	}
 
-	if (features[FEATURE_NORMAL_MAPPING]) {
+	if (_is_feature_used(FEATURE_NORMAL_MAPPING)) {
 		code += vformat(R"(
 uniform sampler2D texture_normal : hint_roughness_normal, %s;
 uniform float normal_scale : hint_range(-16.0, 16.0);
 )",
 				texfilter_str);
 	}
-	if (features[FEATURE_BENT_NORMAL_MAPPING]) {
+	if (_is_feature_used(FEATURE_BENT_NORMAL_MAPPING)) {
 		code += vformat(R"(
 uniform sampler2D texture_bent_normal : hint_roughness_normal, %s;
 )",
 				texfilter_str);
 	}
-	if (features[FEATURE_RIM]) {
+	if (_is_feature_used(FEATURE_RIM)) {
 		code += vformat(R"(
 uniform float rim : hint_range(0.0, 1.0, 0.01);
 uniform float rim_tint : hint_range(0.0, 1.0, 0.01);
@@ -1134,7 +1134,7 @@ uniform sampler2D texture_rim : hint_default_white, %s;
 )",
 				texfilter_str);
 	}
-	if (features[FEATURE_CLEARCOAT]) {
+	if (_is_feature_used(FEATURE_CLEARCOAT)) {
 		code += vformat(R"(
 uniform float clearcoat : hint_range(0.0, 1.0, 0.01);
 uniform float clearcoat_roughness : hint_range(0.0, 1.0, 0.01);
@@ -1142,14 +1142,14 @@ uniform sampler2D texture_clearcoat : hint_default_white, %s;
 )",
 				texfilter_str);
 	}
-	if (features[FEATURE_ANISOTROPY]) {
+	if (_is_feature_used(FEATURE_ANISOTROPY)) {
 		code += vformat(R"(
 uniform float anisotropy_ratio : hint_range(0.0, 1.0, 0.01);
 uniform sampler2D texture_flowmap : hint_anisotropy, %s;
 )",
 				texfilter_str);
 	}
-	if (features[FEATURE_AMBIENT_OCCLUSION]) {
+	if (_is_feature_used(FEATURE_AMBIENT_OCCLUSION)) {
 		code += vformat(R"(
 uniform sampler2D texture_ambient_occlusion : hint_default_white, %s;
 uniform vec4 ao_texture_channel;
@@ -1167,7 +1167,7 @@ uniform sampler2D texture_detail_mask : hint_default_white, %s;
 				texfilter_str, texfilter_str, texfilter_str);
 	}
 
-	if (features[FEATURE_SUBSURFACE_SCATTERING]) {
+	if (_is_feature_used(FEATURE_SUBSURFACE_SCATTERING)) {
 		code += vformat(R"(
 uniform float subsurface_scattering_strength : hint_range(0.0, 1.0, 0.01);
 uniform sampler2D texture_subsurface_scattering : hint_default_white, %s;
@@ -1175,7 +1175,7 @@ uniform sampler2D texture_subsurface_scattering : hint_default_white, %s;
 				texfilter_str);
 	}
 
-	if (features[FEATURE_SUBSURFACE_TRANSMITTANCE]) {
+	if (_is_feature_used(FEATURE_SUBSURFACE_TRANSMITTANCE)) {
 		code += vformat(R"(
 uniform vec4 transmittance_color : source_color;
 uniform float transmittance_depth : hint_range(0.001, 8.0, 0.001);
@@ -1185,7 +1185,7 @@ uniform float transmittance_boost : hint_range(0.0, 1.0, 0.01);
 				texfilter_str);
 	}
 
-	if (features[FEATURE_BACKLIGHT]) {
+	if (_is_feature_used(FEATURE_BACKLIGHT)) {
 		code += vformat(R"(
 uniform vec4 backlight : source_color;
 uniform sampler2D texture_backlight : hint_default_black, %s;
@@ -1431,7 +1431,7 @@ void fragment() {)";
 )";
 	}
 
-	if ((features[FEATURE_DETAIL] && detail_uv == DETAIL_UV_2) || (features[FEATURE_AMBIENT_OCCLUSION] && flags[FLAG_AO_ON_UV2]) || (features[FEATURE_EMISSION] && flags[FLAG_EMISSION_ON_UV2])) {
+	if ((features[FEATURE_DETAIL] && detail_uv == DETAIL_UV_2) || (_is_feature_used(FEATURE_AMBIENT_OCCLUSION) && flags[FLAG_AO_ON_UV2]) || (_is_feature_used(FEATURE_EMISSION) && flags[FLAG_EMISSION_ON_UV2])) {
 		// Don't add a newline if the UV assignment above is already performed,
 		// so that UV1 and UV2 are closer to each other.
 		if (flags[FLAG_UV1_USE_TRIPLANAR]) {
@@ -1660,7 +1660,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_NORMAL_MAPPING]) {
+	if (_is_feature_used(FEATURE_NORMAL_MAPPING)) {
 		code += R"(
 	// Normal Map: Enabled
 )";
@@ -1672,7 +1672,7 @@ void fragment() {)";
 		code += "	NORMAL_MAP_DEPTH = normal_scale;\n";
 	}
 
-	if (features[FEATURE_BENT_NORMAL_MAPPING]) {
+	if (_is_feature_used(FEATURE_BENT_NORMAL_MAPPING)) {
 		code += R"(
 	// Bent Normal Map: Enabled
 )";
@@ -1683,7 +1683,7 @@ void fragment() {)";
 		}
 	}
 
-	if (features[FEATURE_EMISSION]) {
+	if (_is_feature_used(FEATURE_EMISSION)) {
 		code += R"(
 	// Emission: Enabled
 )";
@@ -1714,7 +1714,7 @@ void fragment() {)";
 	}
 
 	if (features[FEATURE_REFRACTION]) {
-		if (features[FEATURE_NORMAL_MAPPING]) {
+		if (_is_feature_used(FEATURE_NORMAL_MAPPING)) {
 			code += R"(
 	// Refraction: Enabled (with normal map texture)
 	vec3 unpacked_normal = NORMAL_MAP;
@@ -1813,7 +1813,7 @@ void fragment() {)";
 		}
 	}
 
-	if (features[FEATURE_RIM]) {
+	if (_is_feature_used(FEATURE_RIM)) {
 		code += R"(
 	// Rim: Enabled
 )";
@@ -1827,7 +1827,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_CLEARCOAT]) {
+	if (_is_feature_used(FEATURE_CLEARCOAT)) {
 		code += R"(
 	// Clearcoat: Enabled
 )";
@@ -1841,7 +1841,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_ANISOTROPY]) {
+	if (_is_feature_used(FEATURE_ANISOTROPY)) {
 		code += R"(
 	// Anisotropy: Enabled
 )";
@@ -1855,7 +1855,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_AMBIENT_OCCLUSION]) {
+	if (_is_feature_used(FEATURE_AMBIENT_OCCLUSION)) {
 		code += R"(
 	// Ambient Occlusion: Enabled
 )";
@@ -1880,7 +1880,7 @@ void fragment() {)";
 		code += "	AO_LIGHT_AFFECT = ao_light_affect;\n";
 	}
 
-	if (features[FEATURE_SUBSURFACE_SCATTERING]) {
+	if (_is_feature_used(FEATURE_SUBSURFACE_SCATTERING)) {
 		code += R"(
 	// Subsurface Scattering: Enabled
 )";
@@ -1892,7 +1892,7 @@ void fragment() {)";
 		code += "	SSS_STRENGTH = subsurface_scattering_strength * sss_tex;\n";
 	}
 
-	if (features[FEATURE_SUBSURFACE_TRANSMITTANCE]) {
+	if (_is_feature_used(FEATURE_SUBSURFACE_TRANSMITTANCE)) {
 		code += R"(
 	// Subsurface Scattering Transmittance: Enabled
 )";
@@ -1908,7 +1908,7 @@ void fragment() {)";
 )";
 	}
 
-	if (features[FEATURE_BACKLIGHT]) {
+	if (_is_feature_used(FEATURE_BACKLIGHT)) {
 		code += R"(
 	// Backlight: Enabled
 )";
