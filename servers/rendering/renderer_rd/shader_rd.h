@@ -85,6 +85,7 @@ private:
 		CharString intersection_globals;
 		HashMap<StringName, CharString> code_sections;
 		Vector<CharString> custom_defines;
+		String debug_name; // Who owns this version, for the verbose cache miss lines; not part of the cache key.
 		Vector<WorkerThreadPool::GroupID> group_compilation_tasks;
 		Vector<bool> group_loaded_from_cache;
 		uint64_t requested_groups = 0; // The on-demand groups this version asked for; kept across recompilations.
@@ -206,6 +207,8 @@ protected:
 
 public:
 	RID version_create(bool p_embedded = true);
+	// Names the owner of a version (a shader's path, or what its code is) in the verbose "Shader cache miss" lines.
+	void version_set_debug_name(RID p_version, const String &p_name);
 
 	void version_set_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_vertex_globals, const String &p_fragment_globals, const Vector<String> &p_custom_defines);
 	void version_set_compute_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_compute_globals, const Vector<String> &p_custom_defines);

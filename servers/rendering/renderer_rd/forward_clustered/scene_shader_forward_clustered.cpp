@@ -40,6 +40,34 @@
 
 using namespace RendererSceneRenderImplementation;
 
+// What the verbose "Shader cache miss" lines call a scene shader: its path, or for a shader made in code (a
+// BaseMaterial3D's, Shader.new()) the material kind, a hash of the code and its start past the leading comments.
+static String _shader_debug_name(const String &p_path, const String &p_code) {
+	if (!p_path.is_empty()) {
+		return p_path;
+	}
+	String origin = "code";
+	const String first_line = p_code.get_slicec('\n', 0);
+	if (first_line.begins_with("// NOTE: Shader automatically converted from ")) {
+		origin = first_line.ends_with("'s ORMMaterial3D.") ? "ORMMaterial3D" : "StandardMaterial3D";
+	}
+	int start = 0;
+	while (start < p_code.length()) {
+		const int end = p_code.find_char('\n', start);
+		const String line = p_code.substr(start, end < 0 ? -1 : end - start).strip_edges();
+		if (!line.is_empty() && !line.begins_with("//")) {
+			break;
+		}
+		if (end < 0) {
+			start = p_code.length();
+			break;
+		}
+		start = end + 1;
+	}
+	const String head = p_code.substr(start, 200).replace_char('\n', ' ').replace_char('\t', ' ');
+	return vformat("<%s %08x> %s", origin, p_code.hash(), head);
+}
+
 void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	//compile
 
@@ -305,6 +333,9 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 		precompiled_surfaces_update = false;
 	}
 
+	if (OS::get_singleton()->is_stdout_verbose()) {
+		SceneShaderForwardClustered::singleton->shader.version_set_debug_name(version, _shader_debug_name(path, code));
+	}
 	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 
 	ubo_size = gen_code.uniform_total_size;

@@ -265,6 +265,14 @@ RID ShaderRD::version_create(bool p_embedded) {
 	return rid;
 }
 
+void ShaderRD::version_set_debug_name(RID p_version, const String &p_name) {
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL(version);
+
+	MutexLock lock(*version->mutex);
+	version->debug_name = p_name;
+}
+
 void ShaderRD::_initialize_version(Version *p_version) {
 	_clear_version(p_version);
 
@@ -680,7 +688,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 
 	if (f.is_null()) {
 		const String &sha1 = _version_get_sha1(p_version);
-		print_verbose(vformat("Shader cache miss for %s", name.path_join(group_sha256[p_group]).path_join(sha1)));
+		print_verbose(vformat("Shader cache miss for %s (group %d)%s", name.path_join(group_sha256[p_group]).path_join(sha1), p_group, p_version->debug_name.is_empty() ? String() : ", from " + p_version->debug_name));
 		return false;
 	}
 
@@ -706,7 +714,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 		}
 		if (variant_size == 0) {
 			// A new variant has been requested, failing the entire load will generate it
-			print_verbose(vformat("Shader cache miss for %s due to missing variant %d", name.path_join(group_sha256[p_group]).path_join(_version_get_sha1(p_version)), variant_id));
+			print_verbose(vformat("Shader cache miss for %s due to missing variant %d (group %d)%s", name.path_join(group_sha256[p_group]).path_join(_version_get_sha1(p_version)), variant_id, p_group, p_version->debug_name.is_empty() ? String() : ", from " + p_version->debug_name));
 			return false;
 		}
 		Vector<uint8_t> variant_bytes;
