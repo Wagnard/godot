@@ -105,7 +105,9 @@ layout(set = 3, binding = 5, std430) restrict readonly buffer BlasPositions {
 }
 blas_positions;
 
-// Per job: the vertices a refit job kept as the BLAS has them; any makes the CPU rebuild that BLAS a few frames later.
+// Per job, two words (RenderRaytracing::DISPLACE_GUARD_WORDS): the vertices a refit job kept as the BLAS has them (any
+// makes the CPU rebuild that BLAS a few frames later), then 1 if vertex() removed a point (the CPU then builds that
+// surface, never refits it, for a while: RenderRaytracing::_displace_guard_arrived()).
 layout(set = 3, binding = 6, std430) restrict buffer GuardCounts {
 	uint v[];
 }
@@ -347,8 +349,14 @@ void main() {
 		vec3 built = vec3(uintBitsToFloat(blas_positions.v[index * 3u]), uintBitsToFloat(blas_positions.v[index * 3u + 1u]), uintBitsToFloat(blas_positions.v[index * 3u + 2u]));
 		if (isnan(built.x) != isnan(displaced.x)) {
 			displaced = built;
-			atomicAdd(guard_counts.v[params.job_index], 1u);
+			atomicAdd(guard_counts.v[params.job_index * 2u], 1u);
 		}
+	}
+	// A surface whose vertex() removes points is built, not refit, at its next updates: the guard above stays for the
+	// first point a refit surface removes. Tested on the bits: the D3D12 DXIL is fast-math, which may fold isnan() of a
+	// computed value.
+	if ((floatBitsToUint(displaced.x) & 0x7fffffffu) > 0x7f800000u) {
+		atomicOr(guard_counts.v[params.job_index * 2u + 1u], 1u);
 	}
 
 	uint vertex_count = geom.vertex_count;

@@ -31,7 +31,8 @@ layout(set = RT_CAPTURE_UNIFORM_SET, binding = 2, std430) restrict readonly buff
 }
 rt_capture_blas_positions;
 
-// Per request: the vertices a refit kept as the BLAS has them; any makes the CPU build that BLAS again.
+// Per request, two words: the vertices a refit kept as the BLAS has them (any makes the CPU build that BLAS again), then
+// 1 if vertex() removed a point (raytracing_displace.glsl, RenderRaytracing::_displace_guard_arrived()).
 layout(set = RT_CAPTURE_UNIFORM_SET, binding = 3, std430) restrict buffer RTCaptureGuardCounts {
 	uint data[];
 }
@@ -77,8 +78,13 @@ void rt_capture_store(vec3 p_vertex, vec3 p_rest_vertex, vec3 p_rest_normal, vec
 		vec3 built = vec3(uintBitsToFloat(rt_capture_blas_positions.data[index * 3u]), uintBitsToFloat(rt_capture_blas_positions.data[index * 3u + 1u]), uintBitsToFloat(rt_capture_blas_positions.data[index * 3u + 2u]));
 		if (isnan(built.x) != isnan(displaced.x)) {
 			displaced = built;
-			atomicAdd(rt_capture_guard_counts.data[draw.guard_index], 1u);
+			atomicAdd(rt_capture_guard_counts.data[draw.guard_index * 2u], 1u);
 		}
+	}
+	// A surface whose vertex() removes points is built, not refit, at its next updates. Tested on the bits: the D3D12
+	// DXIL is fast-math, which may fold isnan() of a computed value.
+	if ((floatBitsToUint(displaced.x) & 0x7fffffffu) > 0x7f800000u) {
+		atomicOr(rt_capture_guard_counts.data[draw.guard_index * 2u + 1u], 1u);
 	}
 
 	uint vertex_count = draw.vertex_count;

@@ -2149,9 +2149,8 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// rt_vertex_frozen: only what changes the surface or its shader evaluates it again.
 			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset;
 			// The instance moved (Terrain3D's clipmap and a sea that follow the camera: vertex() reads the world position):
-			// evaluated again and refit, as for its other inputs, the triangles' active state kept by the refit and a hole
-			// that moves built again a frame later by the guard (below). Built again at every move, Terrain3D's clipmap took
-			// about two builds a frame while walking in godot3d's Mir.
+			// evaluated again and refit, as for its other inputs, unless vertex() removes points there (has_inactive, below).
+			// Built again at every move, Terrain3D's clipmap took about two builds a frame while walking in godot3d's Mir.
 			const bool moved = !frozen && entry->displaced_transform != inst->transform;
 			// A refit kept vertices vertex() turned on or off: built again now, even if nothing else moves.
 			bool evaluate = reshaped || moved || entry->displaced_guard_rebuild || refit_switched;
@@ -2195,9 +2194,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// moved, TIME, the camera, a material parameter, an instance uniform or a global shader parameter set every frame:
 			// Terrain3D's _camera_pos) it is refit, as NVIDIA's RTX best practices advise for moderate deformation, and every
 			// DISPLACED_REBUILD_PERIOD refits built again, as the BVH of a refit keeps the topology of its build.
-			// The refit keeps the triangles' state (raytracing_displace.glsl); a vertex turning on or off sets the guard,
-			// which builds the BLAS again a frame later (DXR and Vulkan: an update cannot change a primitive's active
-			// state). rendering/pathtracing/displaced_refit off builds again every time. GeometryInstance3D.rt_blas_update (or
+			// DXR and Vulkan: an update cannot change a primitive's active state. A surface with removed points is never
+			// refit (has_inactive); on the others, the refit keeps the triangles' state (raytracing_displace.glsl) and a
+			// vertex turning on or off sets the guard, which builds the BLAS again a few frames later and counts as removed
+			// points. rendering/pathtracing/displaced_refit off builds again every time. GeometryInstance3D.rt_blas_update (or
 			// the shader's rt_blas render mode): REBUILD builds again every time, REFIT leaves out the periodic builds.
 			const RSE::RTBlasUpdate blas_update = _rt_blas_update(inst, surf->shader);
 			const bool periodic_rebuild = blas_update != RSE::RT_BLAS_UPDATE_REFIT && entry->displaced_refits >= DISPLACED_REBUILD_PERIOD;
@@ -2205,7 +2205,15 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			const bool required_rebuild = refit_switched || reshaped || entry->displaced_guard_rebuild ||
 					!entry->ptr || !rd->acceleration_structure_is_valid(entry->ptr->blas) || !entry->blas_built_once ||
 					!entry->owned_vb_full.is_valid() || entry->cached_vertex_count != vertex_count || entry->omm_micromap != entry->built_omm_micromap;
-			const bool rebuild_only = !displaced_refit || blas_update == RSE::RT_BLAS_UPDATE_REBUILD;
+			// A surface whose vertex() removes points (NaN: Terrain3D's holes and the clipmap beyond its regions) can turn
+			// triangles on or off at any evaluation, which only a build may do: it is built at every update while it has
+			// removed points, and DISPLACED_INACTIVE_HOLD frames after (_displace_guard_arrived()). A new surface is built
+			// until its first evaluation is read back.
+			if (first) {
+				entry->displaced_inactive_unknown = true;
+			}
+			const bool has_inactive = entry->displaced_inactive_unknown || int32_t(entry->displaced_inactive_until - current_frame) > 0;
+			const bool rebuild_only = !displaced_refit || blas_update == RSE::RT_BLAS_UPDATE_REBUILD || has_inactive;
 			const bool rebuild = required_rebuild || rebuild_only || periodic_rebuild;
 			entry->displaced_frame = current_frame;
 			entry->displaced_rebuild = evaluate && rebuild;
@@ -2287,6 +2295,9 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// The surfaces built together (a level loaded) take their periodic rebuilds in turns.
 			entry->displaced_refits = evaluation.first ? uint32_t(surf->rt_deformed_handle.get_id() % DISPLACED_REBUILD_PERIOD) : 0;
 			entry->displaced_guard_rebuild = false;
+			if (!evaluation.first && int32_t(entry->displaced_inactive_until - current_frame) > 0) {
+				displaced_inactive_builds++;
+			}
 		} else {
 			entry->displaced_refits++;
 			displaced_refitted++;
@@ -2400,7 +2411,8 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			rd->set_resource_name(vertex_capture_params_buffer, "RT vertex capture params");
 		}
 		rd->buffer_update(vertex_capture_params_buffer, 0, capture_draws.size() * sizeof(RT_VertexCaptureDraw), capture_draws.ptr());
-		const uint32_t capture_guard_size = captures.size() * sizeof(uint32_t);
+		// Per request: the guard count, then whether vertex() removed points (_displace_guard_arrived()).
+		const uint32_t capture_guard_size = captures.size() * DISPLACE_GUARD_WORDS * sizeof(uint32_t);
 		if (vertex_capture_guard_capacity < capture_guard_size) {
 			if (vertex_capture_guard_buffer.is_valid()) {
 				rd->free_rid(vertex_capture_guard_buffer);
@@ -2419,10 +2431,9 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			Job &job = jobs[i];
 			job.entry->displaced_captured = job.capture != UINT32_MAX && captures[job.capture].recorded;
 			if (job.entry->displaced_captured) {
-				if (job.blas_positions.is_valid()) {
-					capture_guard_handles.resize(captures.size());
-					capture_guard_handles[job.capture] = job.handle;
-				}
+				// Every capture is read back, built or refit: a build tells whether vertex() removed points.
+				capture_guard_handles.resize(captures.size());
+				capture_guard_handles[job.capture] = job.handle;
 				continue;
 			}
 			if (!job.pipeline.is_valid()) {
@@ -2472,20 +2483,15 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			rd->free_rid(displace_guard_buffer);
 		}
 		displace_guard_capacity = displace_job_capacity;
-		displace_guard_buffer = rd->storage_buffer_create(displace_guard_capacity * sizeof(uint32_t), {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
+		displace_guard_buffer = rd->storage_buffer_create(displace_guard_capacity * DISPLACE_GUARD_WORDS * sizeof(uint32_t), {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 		rd->set_resource_name(displace_guard_buffer, "RT displace guard counts");
 	}
-	const uint32_t guard_size = jobs.size() * sizeof(uint32_t);
+	// Per job: the guard count, then whether vertex() removed points. Every job is read back, built or refit: a build
+	// tells whether the surface has removed points (_displace_guard_arrived()).
+	const uint32_t guard_size = jobs.size() * DISPLACE_GUARD_WORDS * sizeof(uint32_t);
 	LocalVector<RID> guard_handles;
-	for (const Job &job : jobs) {
-		if (job.blas_positions.is_valid()) {
-			guard_handles.resize(jobs.size());
-			break;
-		}
-	}
-	if (!guard_handles.is_empty()) {
-		rd->buffer_clear(displace_guard_buffer, 0, guard_size);
-	}
+	guard_handles.resize(jobs.size());
+	rd->buffer_clear(displace_guard_buffer, 0, guard_size);
 
 	const LocalVector<RD::Uniform> frame_uniforms = _displace_frame_uniforms(displace_job_buffer);
 
@@ -2519,9 +2525,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		// freed). Created and freed each frame, the sets cost the render thread ~2 ms at godot3d's Mir (D3D12).
 		const RID job_set = _displace_job_uniform_set(job.entry->displace_set, job.entry->displace_set_key, job.shader, buffers);
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
-		if (job.blas_positions.is_valid()) {
-			guard_handles[i] = job.handle;
-		}
+		guard_handles[i] = job.handle;
 
 		const uint32_t push_constant[4] = { i, 0, 0, 0 };
 		rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
@@ -2548,17 +2552,33 @@ void RenderRaytracing::_displace_guard_arrived(const Vector<uint8_t> &p_data, ui
 	if (!handles) {
 		return;
 	}
-	const uint32_t *counts = reinterpret_cast<const uint32_t *>(p_data.ptr());
-	const uint32_t count = MIN(handles->size(), uint32_t(p_data.size() / sizeof(uint32_t)));
+	// Per job: [guard count, removed points flag] (raytracing_displace.glsl, rt_capture_inc.glsl).
+	const uint32_t *words = reinterpret_cast<const uint32_t *>(p_data.ptr());
+	const uint32_t count = MIN(handles->size(), uint32_t(p_data.size() / (DISPLACE_GUARD_WORDS * sizeof(uint32_t))));
+	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
 	for (uint32_t i = 0; i < count; i++) {
-		if (counts[i] == 0 || !(*handles)[i].is_valid()) {
+		if (!(*handles)[i].is_valid()) {
 			continue;
 		}
 		RTDeformedCacheEntry *entry = deformed_pool.get_or_null((*handles)[i]);
-		if (entry) {
+		if (!entry) {
+			continue;
+		}
+		entry->displaced_inactive_unknown = false;
+		const uint32_t guard_count = words[i * DISPLACE_GUARD_WORDS];
+		const bool removed_points = words[i * DISPLACE_GUARD_WORDS + 1] != 0;
+		if (guard_count == 0 && !removed_points) {
+			continue;
+		}
+		if (guard_count != 0) {
+			// A refit kept vertices vertex() turned on or off: built again at the next update, and never refit while it
+			// keeps removing points.
 			entry->displaced_guard_rebuild = true;
 			displaced_guard_rebuilds++;
 		}
+		// Built, not refit, at every update until DISPLACED_INACTIVE_HOLD frames after the last removed point: a surface
+		// at the edge of a removed area (Terrain3D's clipmap at a region border) does not swing between the two modes.
+		entry->displaced_inactive_until = current_frame + DISPLACED_INACTIVE_HOLD;
 	}
 	displace_guard_pending.erase(p_serial);
 }
@@ -6619,8 +6639,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		print_line(vformat("RTCACHES out of view: %d BLAS updates waiting for their turn | budget-limited %d | oldest held update since the previous log: %d frames",
 				out_of_view_deferred, render_info_counters.budget_limited, held_max_age));
 		held_max_age = 0;
-		print_line(vformat("RTCACHES displaced: %d refit, %d guard rebuilds since the previous log", displaced_refitted, displaced_guard_rebuilds));
+		print_line(vformat("RTCACHES displaced: %d refit, %d guard rebuilds and %d updates built for removed points since the previous log", displaced_refitted, displaced_guard_rebuilds, displaced_inactive_builds));
 		displaced_guard_rebuilds = 0;
+		displaced_inactive_builds = 0;
 		uint32_t omm_baked = 0;
 		for (const KeyValue<RTOmmKey, RTOmmEntry> &E : omm_entries) {
 			omm_baked += E.value.micromap.is_valid() ? 1 : 0;

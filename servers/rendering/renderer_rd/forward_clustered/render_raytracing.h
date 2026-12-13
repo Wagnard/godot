@@ -755,6 +755,9 @@ struct RTDeformedCacheEntry {
 	bool displaced_rebuild = false; // Evaluated this frame and the BLAS is to be built again, not refit (_displace_surfaces()).
 	uint32_t displaced_refits = 0; // Since the last rebuild.
 	bool displaced_guard_rebuild = false; // A refit kept vertices vertex() turned on or off (raytracing_displace.glsl).
+	// Until this frame, vertex() is known to remove points here: every update builds the BLAS.
+	uint32_t displaced_inactive_until = 0;
+	bool displaced_inactive_unknown = false; // No evaluation read back yet: every update builds the BLAS.
 	uint32_t displaced_slot = 0;
 	uint32_t displaced_prev_offset = 0; // Bytes to the previous frame's positions in displaced_vb.
 	uint64_t displaced_vertex_inputs = 0; // RTMaterialData::vertex_inputs_key vertex() was evaluated with.
@@ -1108,6 +1111,7 @@ class RenderRaytracing {
 	uint64_t displaced_vertices = 0;
 	uint32_t displaced_refitted = 0; // Of displaced_evaluated, refit instead of built again.
 	uint32_t displaced_guard_rebuilds = 0; // BLASes the NaN guard asked to build again, since the previous log.
+	uint32_t displaced_inactive_builds = 0; // Updates built, not refit, as vertex() removes points there, since the previous log.
 	// The frame's BLAS updates of deforming geometry waiting for their turn out of view (out_of_view_update_distance), or
 	// held by the dynamic BLAS budgets.
 	uint32_t out_of_view_deferred = 0;
@@ -1306,12 +1310,17 @@ private:
 	Projection displace_camera_projection;
 	void _displace_surfaces(const RenderDataRD *p_render_data, const UpdateTurns &p_turns);
 	bool displaced_refit_used = true; // rendering/pathtracing/displaced_refit in the previous frame.
-	// The refit jobs' NaN guard counts (raytracing_displace.glsl), one per job, read back without waiting: the surfaces of
-	// the jobs that kept vertices are built again once they arrive.
+	// Per job (raytracing_displace.glsl, rt_capture_inc.glsl), read back without waiting: the refit's NaN guard count (the
+	// surfaces of the jobs that kept vertices are built again once they arrive), then whether vertex() removed points (such
+	// a surface is built, never refit, until DISPLACED_INACTIVE_HOLD frames after: DXR and Vulkan "Inactive Primitives and
+	// Instances", an update cannot turn a triangle on or off; refit with the guard, Solfarer's Terrain3D clipmap, whose
+	// points beyond the regions are removed, traced strips a frame or three out of date at each camera move).
+	static constexpr uint32_t DISPLACE_GUARD_WORDS = 2;
+	static constexpr uint32_t DISPLACED_INACTIVE_HOLD = 300;
 	RID displace_guard_buffer;
-	uint32_t displace_guard_capacity = 0;
+	uint32_t displace_guard_capacity = 0; // Jobs.
 	uint64_t displace_guard_serial = 0;
-	HashMap<uint64_t, LocalVector<RID>> displace_guard_pending; // Per readback, the deformed handle of each job (RID() if not a refit).
+	HashMap<uint64_t, LocalVector<RID>> displace_guard_pending; // Per readback, the deformed handle of each job.
 	static RenderRaytracing *displace_guard_target;
 	static void _displace_guard_arrived_static(const Vector<uint8_t> &p_data, uint64_t p_serial);
 	void _displace_guard_arrived(const Vector<uint8_t> &p_data, uint64_t p_serial);
