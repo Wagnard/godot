@@ -221,8 +221,10 @@ vec3 displace_vertex(DisplaceJob p_job, vec3 p_rest_position, TBNResult p_tbn, u
 	vec3 displaced = vertex;
 #endif
 	// A point vertex() removed (NaN) makes its triangles inactive in the BLAS, which needs a NaN x. An infinite one too
-	// (an effect dividing by a zero duration): raster clips it, but a BLAS built from it is invalid.
-	if (any(isnan(displaced)) || any(isinf(displaced))) {
+	// (an effect dividing by a zero duration): raster clips it, but a BLAS built from it is invalid. Tested on the bits
+	// (exponent all ones: NaN or infinite), as every NaN test of this pass: the D3D12 DXIL is fast-math, which may fold
+	// isnan() / isinf() of a computed value.
+	if (any(greaterThanEqual(floatBitsToUint(displaced) & 0x7fffffffu, uvec3(0x7f800000u)))) {
 		displaced = vec3(uintBitsToFloat(0x7fc00000u));
 	}
 	return displaced;
@@ -288,9 +290,9 @@ void main() {
 		vec3 mm_previous_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, true);
 		vec3 mm_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, false);
 		// A removed point (NaN) collapses onto the instance's origin instead: the BLAS is refit every frame, and a
-		// refit cannot turn triangles on or off.
-		mm_previous_position = any(isnan(mm_previous_position)) ? vec3(0.0) : mm_previous_position;
-		mm_position = any(isnan(mm_position)) ? vec3(0.0) : mm_position;
+		// refit cannot turn triangles on or off. displace_vertex() returns a removed point all NaN.
+		mm_previous_position = (floatBitsToUint(mm_previous_position.x) & 0x7fffffffu) > 0x7f800000u ? vec3(0.0) : mm_previous_position;
+		mm_position = (floatBitsToUint(mm_position.x) & 0x7fffffffu) > 0x7f800000u ? vec3(0.0) : mm_position;
 		mm_previous_position = (instance_transform * vec4(mm_previous_position, 1.0)).xyz;
 		mm_position = (instance_transform * vec4(mm_position, 1.0)).xyz;
 
@@ -347,7 +349,7 @@ void main() {
 	// the CPU rebuild the BLAS, from vertex()'s output, a few frames later (_displace_guard_arrived()).
 	if (job.refit_guard != 0u) {
 		vec3 built = vec3(uintBitsToFloat(blas_positions.v[index * 3u]), uintBitsToFloat(blas_positions.v[index * 3u + 1u]), uintBitsToFloat(blas_positions.v[index * 3u + 2u]));
-		if (isnan(built.x) != isnan(displaced.x)) {
+		if (((floatBitsToUint(built.x) & 0x7fffffffu) > 0x7f800000u) != ((floatBitsToUint(displaced.x) & 0x7fffffffu) > 0x7f800000u)) {
 			displaced = built;
 			atomicAdd(guard_counts.v[params.job_index * 2u], 1u);
 		}

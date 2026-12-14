@@ -69,14 +69,15 @@ void rt_capture_store(vec3 p_vertex, vec3 p_rest_vertex, vec3 p_rest_normal, vec
 	vec4 v = vec4(p_vertex, 1.0);
 	vec3 displaced = vec3(dot(draw.view_to_local[0], v), dot(draw.view_to_local[1], v), dot(draw.view_to_local[2], v));
 	// A point vertex() removed (NaN) makes its triangles inactive in the BLAS, which needs a NaN x; an infinite one too.
-	if (any(isnan(displaced)) || any(isinf(displaced))) {
+	// Tested on the bits, as every NaN test here (raytracing_displace.glsl): the D3D12 DXIL is fast-math.
+	if (any(greaterThanEqual(floatBitsToUint(displaced) & 0x7fffffffu, uvec3(0x7f800000u)))) {
 		displaced = vec3(uintBitsToFloat(0x7fc00000u));
 	}
 	// A refit may not turn a triangle on or off (raytracing_displace.glsl): a vertex that would change its state stays as
 	// the BLAS has it, and the count makes the CPU build the BLAS again.
 	if (bool(draw.flags & RT_CAPTURE_FLAG_REFIT_GUARD)) {
 		vec3 built = vec3(uintBitsToFloat(rt_capture_blas_positions.data[index * 3u]), uintBitsToFloat(rt_capture_blas_positions.data[index * 3u + 1u]), uintBitsToFloat(rt_capture_blas_positions.data[index * 3u + 2u]));
-		if (isnan(built.x) != isnan(displaced.x)) {
+		if (((floatBitsToUint(built.x) & 0x7fffffffu) > 0x7f800000u) != ((floatBitsToUint(displaced.x) & 0x7fffffffu) > 0x7f800000u)) {
 			displaced = built;
 			atomicAdd(rt_capture_guard_counts.data[draw.guard_index * 2u], 1u);
 		}

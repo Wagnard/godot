@@ -157,7 +157,8 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 
 		/* RT_CUSTOM_VERTEX_CALL */
 
-		rt_removed = rt_removed || any(isnan(vertex));
+		// Tested on the bits, as raytracing_displace.glsl: the D3D12 DXIL is fast-math, which may fold isnan().
+		rt_removed = rt_removed || any(greaterThan(floatBitsToUint(vertex) & 0x7fffffffu, uvec3(0x7f800000u)));
 		const float rt_w0 = rt_corner == 0 ? rt_p0_bary.x : (rt_corner == 1 ? rt_p0_bary.y : rt_p0_bary.z);
 #if RT_INTERP_POINTS > 1
 		const float rt_w1 = rt_corner == 0 ? rt_p1_bary.x : (rt_corner == 1 ? rt_p1_bary.y : rt_p1_bary.z);
@@ -237,7 +238,7 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 } else {
 	// Procedural geometry has no vertices: vertex() runs once at the hit, without screen derivatives.
 	/* RT_CUSTOM_VERTEX_CALL */
-	if (any(isnan(vertex))) {
+	if (any(greaterThan(floatBitsToUint(vertex) & 0x7fffffffu, uvec3(0x7f800000u)))) { // NaN, on the bits (fast-math DXIL).
 		RT_CUSTOM_REMOVED_POINT
 	}
 #if defined(SKIP_TRANSFORM_USED)
