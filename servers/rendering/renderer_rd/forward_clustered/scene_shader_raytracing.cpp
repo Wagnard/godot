@@ -1832,14 +1832,8 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 		p_build->error = "shader_create_from_bytecode failed";
 		return;
 	}
-	auto free_programs = [p_build]() {
-		for (RID *program : { &p_build->shader, &p_build->shadow_shader, &p_build->front_layer_shader }) {
-			if (program->is_valid()) {
-				RD::get_singleton()->free_rid(*program);
-				*program = RID();
-			}
-		}
-	};
+	// On failure the programs made so far stay in p_build: this runs on a compilation thread, and RenderingDevice frees
+	// on the render thread only; _finish_base_build() frees them.
 	// A program of its own through the binary cache: the shadow hit group's closest hit (a few milliseconds: its ray
 	// generation and miss are the layout stub), the front layer pass's ray generation.
 	auto build_program = [this](const Vector<String> &p_sources, const String &p_key, const String &p_name) -> RID {
@@ -1858,7 +1852,6 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 	if (!p_build->shadow_sources.is_empty()) {
 		p_build->shadow_shader = build_program(p_build->shadow_sources, p_build->shadow_sources_key, "RT_shadow_hg");
 		if (p_build->shadow_shader.is_null()) {
-			free_programs();
 			p_build->error = "the shadow hit group's closest hit failed to compile";
 			return;
 		}
@@ -1866,7 +1859,6 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 	if (!p_build->front_layer_sources.is_empty()) {
 		p_build->front_layer_shader = build_program(p_build->front_layer_sources, p_build->front_layer_sources_key, "RT_front_layer");
 		if (p_build->front_layer_shader.is_null()) {
-			free_programs();
 			p_build->error = "the front layer pass's ray generation failed to compile";
 			return;
 		}
@@ -1877,7 +1869,6 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 	p_build->pipeline = _create_initial_pipeline(p_build->shader, p_build->rt_flags, p_build->shadow_shader, p_build->front_layer_shader);
 	p_build->pipeline_usec = OS::get_singleton()->get_ticks_usec() - pipeline_begin;
 	if (p_build->pipeline.is_null()) {
-		free_programs();
 		p_build->error = "raytracing_pipeline_create failed";
 	}
 }
@@ -1986,6 +1977,14 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 				double(p_build->done_usec - p_build->queued_usec) / 1000.0, double(p_build->program_usec) / 1000.0, p_build->from_cache ? String(" from the shader cache") : String(),
 				double(p_build->pipeline_usec) / 1000.0, double(now - p_build->queued_usec) / 1000.0, double(render_thread_usec) / 1000.0, sync ? String(" (synchronous)") : String()));
 	} else {
+		if (p_build->pipeline.is_null()) {
+			// The programs the worker made before failing (it frees nothing itself). With a pipeline, the bundle has them.
+			for (const RID &program : { p_build->shader, p_build->shadow_shader, p_build->front_layer_shader }) {
+				if (program.is_valid()) {
+					RD::get_singleton()->free_rid(program);
+				}
+			}
+		}
 		WARN_PRINT(vformat("RT: the base ray tracing pipeline of variant 0x%x could not be built (%s); views that need it are rasterized.", flags, p_build->error));
 		failed_base_variants.insert(flags);
 	}
@@ -2716,20 +2715,9 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	p_task->new_per_hg_shaders.resize(n);
 	p_task->new_ready_mask.resize(n);
 
-	LocalVector<RID> created_here;
-	auto cleanup_created = [&]() {
-		for (const RID &r : created_here) {
-			if (r.is_valid()) {
-				RD::get_singleton()->free_rid(r);
-			}
-		}
-		created_here.clear();
-		for (uint32_t i = 0; i < n; i++) {
-			if (p_task->slots[i].existing_per_hg_shader.is_null()) {
-				p_task->new_per_hg_shaders[i] = RID();
-			}
-		}
-	};
+	// Nothing is freed here: RenderingDevice frees on the render thread only (free_rid() refuses elsewhere, and the
+	// shaders leaked). A failed or aborted task leaves the hit group shaders it created in new_per_hg_shaders, which
+	// the render thread frees after waiting for it (_free_unused_build_outputs()).
 
 	if (n > 0) {
 		p_task->new_per_hg_shaders[0] = RID();
@@ -2822,11 +2810,9 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 		RD::get_singleton()->set_resource_name(rid, vformat("RT hit group %d: %s", i, si.name.is_empty() ? String("no path") : si.name));
 		p_task->new_per_hg_shaders[i] = rid;
 		p_task->new_ready_mask[i] = true;
-		created_here.push_back(rid);
 	}
 
 	if (check_abort()) {
-		cleanup_created();
 		p_task->failed = true;
 		finish();
 		return;
@@ -2934,7 +2920,6 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 			p_task->rt_flags, p_task->compile_indices.size(), int(base_usec / 1000), int(hit_groups_usec / 1000), hit_groups.size(),
 			int((batch_end - pipeline_begin) / 1000), int((batch_end - batch_begin) / 1000)));
 	if (new_pipeline.is_null()) {
-		cleanup_created();
 		p_task->failed = true;
 		p_task->error = "raytracing_pipeline_create returned null";
 		finish();
@@ -2956,6 +2941,8 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 	if (p_task->failed) {
 		WARN_PRINT(vformat("RT: pipeline rebuild failed for variant 0x%x: %s",
 				p_task->rt_flags, p_task->error));
+		// The hit group shaders the worker created before failing (it frees nothing itself).
+		_free_unused_build_outputs(p_task);
 		return;
 	}
 
@@ -3166,7 +3153,7 @@ uint32_t SceneShaderRaytracing::get_pending_hit_group_count() const {
 	const PipelineBundle *last = _get_last_traced_bundle();
 	// Every variant traced in the newest traced frame, not only one of them: two views trace with different variants in
 	// the same frame (godot3d's main view with DLSS-RR while another view falls back to NRD), and the one found first
-	// could be complete while the other still waits for hit groups the driver is adding (a grey fallback on screen).
+	// could be complete while the other still waits for hit groups the driver is adding (a gray fallback on screen).
 	// The largest count of them: each variant waits for the same materials' hit groups.
 	uint32_t pending = 0;
 	// And every variant a view asked for lately without tracing with it since (its base building, the view rasterized
