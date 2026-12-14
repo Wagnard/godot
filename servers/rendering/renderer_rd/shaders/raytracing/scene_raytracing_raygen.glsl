@@ -252,7 +252,7 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 		}
 	} else
 #endif
-	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(p_origin, p_direction, max(opaque_t, 0.001))) {
+			if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(p_origin, p_direction, max(opaque_t, 0.001))) {
 		payload.packed_bounces_flags = set_front_layer_ray(0u);
 		payload.hit_t = opaque_t;
 		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, p_origin, 0.001, p_direction, max(opaque_t, 0.001), 0);
@@ -1098,11 +1098,11 @@ void main() {
 	bool rt_front_face = h.is_front_face;
 
 	// A point vertex() removed (NaN position) lets the ray pass through, as raster draws nothing there.
-#define RT_CUSTOM_REMOVED_POINT                                                                    \
-	{                                                                                              \
-		payload.hit_t = gl_HitTEXT;                                                                \
+#define RT_CUSTOM_REMOVED_POINT \
+	{ \
+		payload.hit_t = gl_HitTEXT; \
 		payload_write_pass_through(payload, h.geometry_normal, hit_spawn_offset(h.geometry_normal)); \
-		return;                                                                                    \
+		return; \
 	}
 #include "raytracing_custom_fragment_inc.glsl"
 
@@ -1132,7 +1132,7 @@ void main() {
 	m.specular_disabled = false;
 #endif
 	m.normal = normalize(mat3(inv_view_matrix) * normal); // view space -> world space
-	if (any(isnan(m.normal))) {
+	if (!rt_vec3_is_finite(m.normal)) {
 		m.normal = h.geometry_normal; // Material code can leave NaN normals (screen derivatives are zero here).
 	}
 	vec3 rt_geo_normal = m.normal; // Raster's: the fragment's NORMAL, before NORMAL_MAP.
@@ -1145,7 +1145,7 @@ void main() {
 		ts_normal.z = sqrt(max(0.0, 1.0 - dot(ts_normal.xy, ts_normal.xy)));
 		vec3 mapped = normalize(mix(normal, tangent * ts_normal.x + binormal * ts_normal.y + normal * ts_normal.z, normal_map_depth));
 		m.normal = normalize(mat3(inv_view_matrix) * mapped);
-		if (any(isnan(m.normal))) {
+		if (!rt_vec3_is_finite(m.normal)) {
 			m.normal = h.geometry_normal;
 		}
 	}
@@ -1565,18 +1565,18 @@ void main() {
 
 // Write all attributes and report the intersection. Transparently delta-compresses
 // PREV_POSITION into spare .w bytes of packed_normal/tangent + prev_pos_delta_yz.
-#define report_intersection(t_hit, kind)                                                      \
-	{                                                                                         \
-		vec3 _obj_hit = gl_ObjectRayOriginEXT + gl_ObjectRayDirectionEXT * (t_hit);           \
+#define report_intersection(t_hit, kind) \
+	{ \
+		vec3 _obj_hit = gl_ObjectRayOriginEXT + gl_ObjectRayDirectionEXT * (t_hit); \
 		vec3 _delta = any(isnan(m_PREV_POSITION)) ? vec3(0.0) : (m_PREV_POSITION - _obj_hit); \
-		uint _n4 = packSnorm4x8(vec4(m_HIT_NORMAL, 0.0));                                     \
-		uint _t4 = packSnorm4x8(vec4(m_HIT_TANGENT, 0.0));                                    \
-		uint _dx = packHalf2x16(vec2(_delta.x, 0.0));                                         \
-		hit_attribs.bary_or_uv = m_HIT_UV;                                                    \
-		hit_attribs.packed_normal = (_n4 & 0x00FFFFFFu) | ((_dx & 0xFFu) << 24u);             \
-		hit_attribs.packed_tangent = (_t4 & 0x00FFFFFFu) | (((_dx >> 8u) & 0xFFu) << 24u);    \
-		hit_attribs.prev_pos_delta_yz = packHalf2x16(vec2(_delta.y, _delta.z));               \
-		reportIntersectionEXT(t_hit, kind);                                                   \
+		uint _n4 = packSnorm4x8(vec4(m_HIT_NORMAL, 0.0)); \
+		uint _t4 = packSnorm4x8(vec4(m_HIT_TANGENT, 0.0)); \
+		uint _dx = packHalf2x16(vec2(_delta.x, 0.0)); \
+		hit_attribs.bary_or_uv = m_HIT_UV; \
+		hit_attribs.packed_normal = (_n4 & 0x00FFFFFFu) | ((_dx & 0xFFu) << 24u); \
+		hit_attribs.packed_tangent = (_t4 & 0x00FFFFFFu) | (((_dx >> 8u) & 0xFFu) << 24u); \
+		hit_attribs.prev_pos_delta_yz = packHalf2x16(vec2(_delta.y, _delta.z)); \
+		reportIntersectionEXT(t_hit, kind); \
 	}
 
 #ifdef RT_CUSTOM_HIT_GROUP

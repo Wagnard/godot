@@ -50,9 +50,17 @@ void main() {
 	// MIS compensation (Karlik et al. 2019, "MIS Compensation: Optimizing Sampling Techniques in Multiple Importance
 	// Sampling"; PBRT v4's ImageInfiniteLight compensatedDistribution): BRDF sampling already finds the sky's average,
 	// so next event estimation samples only what is brighter than it. A uniform sky keeps its plain distribution.
+	// A sky shader's NaN or infinity would break the whole distribution. Tested here, on the luminance loaded back from
+	// the buffer: the D3D12 DXIL is fast-math, and a test of the luminance MODE_LUMINANCE computed may be folded away
+	// (PT-DISPLACE-NAN-BITS-FIXES.md). Each invocation cleans its own row before any reader.
 	float sum = 0.0;
 	for (uint x = 0u; x < RT_SKY_SAMPLING_SIZE; x++) {
-		sum += sky_sampling[RT_SKY_SAMPLING_FUNC + row + x];
+		float func = sky_sampling[RT_SKY_SAMPLING_FUNC + row + x];
+		if ((floatBitsToUint(func) & 0x7F800000u) == 0x7F800000u) {
+			func = 0.0;
+			sky_sampling[RT_SKY_SAMPLING_FUNC + row + x] = func;
+		}
+		sum += func;
 	}
 	row_sums[y] = sum;
 	barrier();
@@ -114,7 +122,8 @@ void main() {
 		}
 	}
 	luminance /= float(SUBSAMPLES * SUBSAMPLES);
-	// A sky shader's NaN or negative values would break the distribution, not just one direction.
+	// A sky shader's NaN or negative values would break the distribution, not just one direction. Negative values are
+	// cleared here; NaN and infinity are also tested where MODE_CDF loads them back, the reliable place.
 	if (!(luminance > 0.0) || isinf(luminance)) {
 		luminance = 0.0;
 	}
