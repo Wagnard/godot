@@ -1539,8 +1539,8 @@ private:
 			RTSurfaceData *r_surf_data);
 	void update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list);
 	// Fails when the view has no TLAS of this frame: it must not be traced.
-	Error build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list);
-	void finalize_buffers(RTViewportState *p_state);
+	Error build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list, Error p_records_err);
+	Error finalize_buffers(RTViewportState *p_state);
 	void prepare_frame();
 
 public:

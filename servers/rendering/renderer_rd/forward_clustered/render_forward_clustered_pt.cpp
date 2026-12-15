@@ -145,19 +145,26 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			rb_data->pt_background_only = true;
 			RenderForwardClustered::_render_scene(p_render_data, p_default_bg_color);
 			p_render_data->instances = instances;
+			rb_data->pt_image_complete = true;
 			return;
 		}
 		if (rb_data.is_valid()) {
 			rb_data->pt_view_drawn = true;
 			rb_data->pt_background_only = false;
+			rb_data->pt_frame_skipped = false;
 		}
 		RenderForwardClustered::_render_scene(p_render_data, p_default_bg_color);
+		if (rb_data.is_valid()) {
+			rb_data->pt_image_complete = true;
+		}
 		return;
 	}
 
 	// The temporal histories hold the background-only frames drawn while the base built: dropped on this first traced frame
 	// (viewport_reset_temporal_history()'s camera cut: TAA, the upscalers, NRD, the volumetric fog, frame generation), not
-	// reprojected into the traced image. For this frame only, as RendererViewport sets it around one render.
+	// reprojected into the traced image. So are they after a frame that could not be traced (_render_last_image()): they end
+	// one frame before the one this frame's motion vectors start from, and may have missed a camera cut. For this frame only,
+	// as RendererViewport sets it around one render.
 	struct TemporalResetScope {
 		Ref<RenderSceneBuffersRD> rb;
 		bool reset = false;
@@ -169,8 +176,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	} temporal_reset_scope;
 	if (rb_data.is_valid()) {
 		rb_data->pt_view_drawn = true;
-		if (rb_data->pt_background_only) {
+		if (rb_data->pt_background_only || rb_data->pt_frame_skipped) {
 			rb_data->pt_background_only = false;
+			rb_data->pt_frame_skipped = false;
 			if (!rb->get_temporal_history_reset()) {
 				rb->set_temporal_history_reset(true);
 				temporal_reset_scope.rb = rb;
@@ -515,6 +523,17 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// Recompile pipelines if any of the requirements changed this frame.
 	_update_dirty_geometry_pipelines();
 
+	// Without this frame's acceleration structures or a pipeline, nothing is traced. The passes below would draw over the last
+	// image again (the cards, the sky, the transparent surfaces), and the temporal effects would take it for a new one.
+	const RID rt_pipeline = rt_state ? raytracing->get_shader()->get_raytracing_pipeline(rt_flags) : RID();
+	if (!rt_pipeline.is_valid()) {
+		if (rt_state) {
+			ERR_PRINT_ONCE_ED("Failed to get raytracing pipeline: no ray is traced until there is one.");
+		}
+		_render_last_image(p_render_data, rb_data, p_default_bg_color);
+		return;
+	}
+
 	RID radiance_texture;
 	bool draw_sky = false;
 	bool draw_sky_fog_only = false;
@@ -638,7 +657,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 
 	// The trace's uniform set is made last, with its output textures: the sky setup above can create the radiance texture,
 	// and freeing the previous one freed a set made with it ("uniform_set is null" on the first frames).
-	if (rt_state) {
+	{
 		raytracing->rt_ensure_textures(rb.ptr());
 		// Where raster doesn't draw the sky it clears to clear_color: the camera rays that miss show it (black for
 		// BG_SKY in a transparent viewport and for BG_CAMERA_FEED; unused where the background is kept).
@@ -646,21 +665,22 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		rt_uniform_set = raytracing->update_uniform_set(rt_state, p_render_data, rt_flags, background_is_color, clear_color, background_is_color && reflection_from_background);
 	}
 
-	// Execute raytracing (replaces the opaque + motion vector pass). Without a uniform set this frame (the pipeline was
-	// being rebuilt for a new material), nothing is traced: RenderingDevice only validates sets in debug builds.
-	if (rb_data.is_valid() && raytracing && raytracing->get_shader() && rt_uniform_set.is_valid()) {
+	// Without a uniform set (a buffer it needs could not be made), nothing is traced either: RenderingDevice only validates
+	// sets in debug builds.
+	if (!rt_uniform_set.is_valid()) {
+		_render_last_image(p_render_data, rb_data, p_default_bg_color);
+		return;
+	}
+
+	// Execute raytracing (replaces the opaque + motion vector pass).
+	{
 		RD::get_singleton()->draw_command_begin_label("Raytracing");
 		RENDER_TIMESTAMP("TLAS Build");
 
 		RENDER_TIMESTAMP("Pathtracer");
 
 		// rt_flags was computed at TLAS-build time above and matches what
-		// update_uniform_set used, so pipeline + uniform set stay in sync.
-		RID rt_pipeline = raytracing->get_shader()->get_raytracing_pipeline(rt_flags);
-		if (!rt_pipeline.is_valid()) {
-			ERR_PRINT_ONCE_ED("Failed to get raytracing pipeline. Aborting render.");
-			return;
-		}
+		// update_uniform_set and rt_pipeline used, so pipeline + uniform set stay in sync.
 		// One list per dependent dispatch: the render graph orders lists by the resources they use (here the front layer
 		// pass reads what the camera's dispatch wrote), not the dispatches inside one list.
 		auto begin_raytracing_list = [&]() -> RD::RaytracingListID {
@@ -1160,6 +1180,33 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				texture_storage->render_target_is_using_hdr(render_target));
 	}
 
+	_render_buffers_debug_draw(p_render_data);
+	rb_data->pt_image_complete = true;
+}
+
+void RenderForwardClusteredPT::_render_last_image(const RenderDataRD *p_render_data, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Color &p_default_bg_color) {
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	p_rb_data->pt_frame_skipped = true;
+
+	if (!p_rb_data->pt_image_complete) {
+		// No image since the buffers were made: their content is undefined. The post-processing reads the internal color as
+		// long as the upscaler has no output.
+		const Color clear_color = p_render_data->transparent_bg ? Color(0, 0, 0, 0) : p_default_bg_color.srgb_to_linear();
+		RD::get_singleton()->draw_list_begin(p_rb_data->get_color_only_fb(), RD::DRAW_CLEAR_COLOR_0, Vector<Color>({ clear_color }));
+		RD::get_singleton()->draw_list_end();
+		rb->set_upscaler_ready(false);
+	}
+
+	// No frame is generated between two showings of one image. AMD's FSR frame generation skips a frame nothing was prepared
+	// for by itself (FSRFrameGenerationD3D12::before_present()).
+	if (dlss_effect && p_rb_data->get_dlss_context()) {
+		dlss_effect->pause_frame_generation(p_rb_data->get_dlss_context());
+	}
+
+	RENDER_TIMESTAMP("Tonemap");
+
+	after_temporal_resolve.pending = false; // The image has those surfaces.
+	_render_buffers_post_process_and_tonemap(p_render_data, false, true);
 	_render_buffers_debug_draw(p_render_data);
 }
 

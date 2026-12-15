@@ -197,6 +197,9 @@ public:
 	sl::ViewportHandle dlssg_viewport;
 	int dlssg_delay = 0;
 	bool dlssg_active() const { return (uint32_t)dlssg_viewport != UINT_MAX; }
+	// Off with its resources kept, for frames that show an image again (DLSSEffect::pause_frame_generation()): dlssg_viewport
+	// stays its viewport.
+	bool dlssg_paused = false;
 	// Last reported DLSSGStatus bitmask, used to only log status changes. Reset by dlssg_disable() on other threads.
 	std::atomic<uint32_t> dlssg_last_status{ 0 };
 	void dlssg_report_status(const sl::ViewportHandle &p_viewport);

@@ -30,10 +30,10 @@
 
 #pragma once
 
-#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/effects/finite_layer.h"
 #include "servers/rendering/renderer_rd/effects/nrd_denoiser.h"
 #include "servers/rendering/renderer_rd/effects/pt_rasterized_guides.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing_fog_shadows.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing_raster_shadows.h"
@@ -62,6 +62,9 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	// A view that cannot trace yet and was never drawn (RenderBufferDataForwardClustered::pt_view_drawn) draws its
 	// background only (Unreal's skip-draw), rather than rasterizing what a path traced scene never compiled for raster.
 	bool _view_draws_background_only(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	// A traced view's frame that cannot be traced (no acceleration structure, pipeline or uniform set): its last complete
+	// image again, through the post-processing alone.
+	void _render_last_image(const RenderDataRD *p_render_data, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Color &p_default_bg_color);
 
 	// Hit groups compiled when their instances are created rather than first traced (rt_precache_materials).
 	static bool _rt_precaches_hit_groups();

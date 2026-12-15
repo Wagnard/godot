@@ -103,6 +103,9 @@ public:
 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
 	void upscale(const DLSSContext::Parameters &p_params);
 	bool is_ready(DLSSContext *context);
+	// A frame of this context's view that shows its last image again: DLSS-G generates none from it, and goes on with the next
+	// upscale(). Render thread.
+	void pause_frame_generation(DLSSContext *p_context);
 
 	// Frame generation's HUD-less color, captured by the compositor after the 3D pass. Render thread only;
 	// frame_generation_wants_hudless() consumes the DLSS pass's request, so it is asked once per frame.
@@ -120,6 +123,7 @@ public:
 private:
 	void _upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPayload &p_payload);
 	static void _upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
+	static void _pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
 };
 
 } // namespace RendererRD

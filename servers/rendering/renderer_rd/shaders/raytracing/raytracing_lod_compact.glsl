@@ -60,7 +60,8 @@ uint read_index(uint p_position) {
 }
 
 void main() {
-	uint i = gl_GlobalInvocationID.x;
+	// _rt_dispatch_linear(): the groups beyond the device's X limit go on Y.
+	uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
 
 	if (params.never != 0u) {
 		kept.v[0] = counter.count;
@@ -72,7 +73,7 @@ void main() {
 	if (i < params.index_count) {
 		uint src = read_index(i);
 		if (src < params.vertex_count) {
-			kept.v[src] = 1u;
+			atomicOr(kept.v[src], 1u); // Triangles share vertices: several threads write it.
 		}
 	}
 #endif

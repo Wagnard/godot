@@ -155,10 +155,12 @@ mat4 multimesh_transform(MultiMeshBuffer p_mm, uint p_float_offset) {
 }
 
 void main() {
-	if (gl_GlobalInvocationID.x >= params.instance_count) {
+	// _rt_dispatch_linear(): the groups beyond the device's X limit go on Y.
+	const uint instance = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+	if (instance >= params.instance_count) {
 		return;
 	}
-	const uint slot = params.first_slot + gl_GlobalInvocationID.x;
+	const uint slot = params.first_slot + instance;
 
 	// The job holding this slot: the last one starting at or before it.
 	uint lo = 0u;

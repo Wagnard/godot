@@ -583,6 +583,26 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_upscale_internal_graph_callback, payload, VectorView<RD::CallbackResource>(res, num_resources));
 }
 
+void DLSSEffect::pause_frame_generation(DLSSContext *p_context) {
+	// In a driver callback, as DLSS-G's other options: after those of the frames recorded before.
+	const uintptr_t viewport = (uint32_t)((DLSSContextInner *)p_context)->viewport;
+	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_pause_frame_generation_graph_callback, (void *)viewport, VectorView<RD::CallbackResource>());
+}
+
+void DLSSEffect::_pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	if (sl_ctx.slDLSSGSetOptions == nullptr || !sl_ctx.dlssg_loaded || sl_ctx.dlssg_paused || (uint32_t)sl_ctx.dlssg_viewport != (uint32_t)(uintptr_t)p_userdata) {
+		return;
+	}
+	// DLSS-G guide, section 6.4: off while no game frame is rendered, its resources kept for a short pause.
+	sl::DLSSGOptions options{};
+	options.mode = sl::DLSSGMode::eOff;
+	options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+	sl::Result result = sl_ctx.slDLSSGSetOptions(sl_ctx.dlssg_viewport, options);
+	ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSGSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
+	sl_ctx.dlssg_paused = true;
+}
+
 void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPayload &p_payload) {
 	const DLSSContext::Parameters &p_params = p_payload.params;
 	DLSSContextInner *context = p_payload.context;
@@ -863,9 +883,12 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 			canActivateDLSSG = false; // Re-enabled after dlssg_disable()'s delay, not in this frame.
 		}
 
-		// A multiplier change while DLSS-G is on re-sets the options on the same viewport.
-		if (wantActivateDLSSG && StreamlineContext::get().dlssg_viewport == context->viewport && StreamlineContext::get().dlssg_frames != wantFrames) {
-			WARN_PRINT("DLSS-G on viewport " + itos((unsigned int)context->viewport) + ": " + itos(wantFrames + 1) + "x");
+		// A multiplier change while DLSS-G is on re-sets the options on the same viewport, and so does the end of a pause
+		// (pause_frame_generation()).
+		if (wantActivateDLSSG && StreamlineContext::get().dlssg_viewport == context->viewport && (StreamlineContext::get().dlssg_frames != wantFrames || StreamlineContext::get().dlssg_paused)) {
+			if (StreamlineContext::get().dlssg_frames != wantFrames) {
+				WARN_PRINT("DLSS-G on viewport " + itos((unsigned int)context->viewport) + ": " + itos(wantFrames + 1) + "x");
+			}
 			dlssGOptions.mode = sl::DLSSGMode::eOn;
 			dlssGOptions.numFramesToGenerate = wantFrames;
 			dlssGOptions.bReserved16 = wantUiRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse; // enableUserInterfaceRecomposition
@@ -875,6 +898,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 			}
 			StreamlineContext::get().dlssg_frames = wantFrames;
 			StreamlineContext::get().dlssg_ui_recomposition = wantUiRecomposition;
+			StreamlineContext::get().dlssg_paused = false;
 		}
 
 		// Disable previous DLSS-G context if needed
@@ -887,6 +911,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 			}
 
 			StreamlineContext::get().dlssg_viewport = sl::ViewportHandle(-1);
+			StreamlineContext::get().dlssg_paused = false;
 			StreamlineContext::get().dlssg_last_status = 0;
 		}
 
@@ -1100,6 +1125,8 @@ DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_
 	return nullptr;
 }
 void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {}
+void DLSSEffect::pause_frame_generation(DLSSContext *p_context) {}
+void DLSSEffect::_pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
 bool DLSSEffect::is_ready(DLSSContext *p_context) {
 	return false;
 }

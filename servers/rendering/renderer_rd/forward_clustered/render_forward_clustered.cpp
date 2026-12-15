@@ -240,6 +240,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::configure(RenderS
 
 	render_buffers = p_render_buffers;
 	ERR_FAIL_NULL(render_buffers);
+	pt_image_complete = false;
 
 	if (cluster_builder == nullptr) {
 		cluster_builder = memnew(ClusterBuilderRD);
@@ -1243,7 +1244,7 @@ uint64_t RenderForwardClustered::_parallel_run(uint32_t p_part_count, uint32_t p
 	parallel_part_count.set(p_part_count);
 	parallel_parts_done.set(0);
 	parallel_run_workers.store(worker_count, std::memory_order_relaxed);
-	parallel_run_joined.set(0);
+	parallel_run_joined.store(generation_bits, std::memory_order_relaxed);
 	parallel_claim.store(generation_bits, std::memory_order_release);
 
 	// Wake only the helpers missing; the render thread takes parts too while they come, and doesn't wait for helpers
@@ -1259,7 +1260,7 @@ uint64_t RenderForwardClustered::_parallel_run(uint32_t p_part_count, uint32_t p
 		}
 	}
 	const uint64_t begin_usec = OS::get_singleton()->get_ticks_usec();
-	_parallel_run_claimed(true);
+	_parallel_run_claimed(parallel_generation, true);
 
 	const uint64_t wait_begin_usec = OS::get_singleton()->get_ticks_usec();
 	while (parallel_parts_done.get() < p_part_count) {
@@ -1288,6 +1289,18 @@ static _FORCE_INLINE_ void _parallel_spin_pause() {
 	}
 }
 
+// Takes one of the run's helper places, if it has one left. A helper held up since it read the generation must not take a
+// place in a later run: it would be counted twice there.
+bool RenderForwardClustered::_parallel_join_run(uint32_t p_generation) {
+	uint64_t joined = parallel_run_joined.load(std::memory_order_relaxed);
+	while (uint32_t(joined >> 32) == p_generation && uint32_t(joined) < parallel_run_workers.load(std::memory_order_relaxed)) {
+		if (parallel_run_joined.compare_exchange_weak(joined, joined + 1, std::memory_order_relaxed)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void RenderForwardClustered::_parallel_helper_task(uint32_t p_index, uint32_t p_epoch) {
 	uint32_t generation = 0xFFFFFFFF; // The last run this helper looked at.
 	bool joined = false;
@@ -1298,10 +1311,10 @@ void RenderForwardClustered::_parallel_helper_task(uint32_t p_index, uint32_t p_
 			// A run with parts left: join it if it still wants helpers. Time spent beside a run isn't idle.
 			if (uint32_t(claim >> 32) != generation) {
 				generation = uint32_t(claim >> 32);
-				joined = parallel_run_joined.increment() <= parallel_run_workers.load(std::memory_order_relaxed);
+				joined = _parallel_join_run(generation);
 			}
 			if (joined) {
-				_parallel_run_claimed(false);
+				_parallel_run_claimed(generation, false);
 			}
 			idle_begin_usec = 0;
 		} else {
@@ -1317,10 +1330,12 @@ void RenderForwardClustered::_parallel_helper_task(uint32_t p_index, uint32_t p_
 	parallel_helpers.decrement();
 }
 
-bool RenderForwardClustered::_parallel_run_claimed(bool p_caller) {
+bool RenderForwardClustered::_parallel_run_claimed(uint32_t p_generation, bool p_caller) {
 	bool ran = false;
 	uint64_t claim = parallel_claim.load(std::memory_order_acquire);
-	while (uint32_t(claim) < parallel_part_count.get()) {
+	// This run's parts only: a helper takes the next run's after it joined that one, which counts its helpers
+	// (_parallel_helper_task()).
+	while (uint32_t(claim >> 32) == p_generation && uint32_t(claim) < parallel_part_count.get()) {
 		if (!parallel_claim.compare_exchange_weak(claim, claim + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
 			continue;
 		}

@@ -135,6 +135,12 @@ public:
 		bool pt_view_drawn = false;
 		// Its last frame drew the background only: the next traced frame drops the temporal histories, as a camera cut.
 		bool pt_background_only = false;
+		// The color buffers hold a complete image, rasterized or path traced, since they were made: what a frame that cannot
+		// be traced shows.
+		bool pt_image_complete = false;
+		// Its last frame showed that image again: the next traced frame drops the temporal histories too, whose image is not
+		// the one its motion vectors start from.
+		bool pt_frame_skipped = false;
 
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -401,7 +407,7 @@ protected:
 	uint32_t parallel_generation = 0;
 	ParallelPart parallel_part = nullptr;
 	std::atomic<uint32_t> parallel_run_workers = { 0 }; // Helpers allowed in the current run.
-	SafeNumeric<uint32_t> parallel_run_joined; // Helpers that joined it.
+	std::atomic<uint64_t> parallel_run_joined = { 0 }; // Helpers that joined it (low 32 bits), with its generation as the claim.
 	SafeNumeric<uint32_t> parallel_helpers; // Helper tasks running or about to.
 	SafeFlag parallel_helpers_stop;
 	SafeNumeric<uint32_t> parallel_epoch; // Helpers woken in an older epoch leave once idle.
@@ -841,7 +847,8 @@ protected:
 
 	uint64_t _parallel_run(uint32_t p_part_count, uint32_t p_thread_count, ParallelPart p_part);
 	void _parallel_helper_task(uint32_t p_index, uint32_t p_epoch);
-	bool _parallel_run_claimed(bool p_caller);
+	bool _parallel_join_run(uint32_t p_generation);
+	bool _parallel_run_claimed(uint32_t p_generation, bool p_caller);
 	void _parallel_release_groups(bool p_wait);
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 	// render_mode transparent_motion_vectors: after the transparent pass, the motion vectors of the elements

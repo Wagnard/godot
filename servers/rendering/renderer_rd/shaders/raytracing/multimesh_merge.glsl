@@ -132,7 +132,8 @@ uint pack_oct(vec2 oct) {
 }
 
 void main() {
-	uint idx = gl_GlobalInvocationID.x;
+	// _rt_dispatch_linear(): the groups beyond the device's X limit go on Y.
+	uint idx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
 	uint total_v = push.vertex_count * push.instance_count;
 
 	// --- Per-vertex section: bake position, replicate attributes, rotate TBN ---

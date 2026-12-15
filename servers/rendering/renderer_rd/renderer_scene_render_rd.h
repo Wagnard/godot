@@ -114,7 +114,9 @@ protected:
 	void _render_buffers_copy_screen_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_ensure_depth_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false);
-	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false);
+	// p_last_image: the color is the image of an earlier frame, shown again. What that frame's post-processing wrote in it
+	// (the depth of field) is not applied twice, and the auto exposure does not adapt to it.
+	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false, bool p_last_image = false);
 	// Called by _render_buffers_post_process_and_tonemap() after the temporal resolve (TAA or a temporal upscaler) and
 	// the depth of field, before the auto exposure, glow and tonemap, with the HDR color they read, at its size
 	// (output resolution under an upscaler). Forward+ draws the surfaces of render_mode draw_after_upscaler there.
