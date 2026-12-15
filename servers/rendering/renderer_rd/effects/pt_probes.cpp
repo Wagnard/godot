@@ -131,7 +131,9 @@ uint32_t PTProbes::update(const LocalVector<Request> &p_requests, uint64_t p_fra
 		positions[i * 4 + 2] = slot.position.z;
 		positions[i * 4 + 3] = used ? float(slot.generation) : -1.0f;
 	}
-	RD::get_singleton()->buffer_update(get_rays_buffer(), 0, positions.size() * sizeof(float), positions.ptr());
+	if (RD::get_singleton()->buffer_update(get_rays_buffer(), 0, positions.size() * sizeof(float), positions.ptr()) != OK) {
+		dispatch_count = 0; // The buffer holds an earlier frame's probes: none is traced, they keep their light.
+	}
 	return dispatch_count;
 }
 

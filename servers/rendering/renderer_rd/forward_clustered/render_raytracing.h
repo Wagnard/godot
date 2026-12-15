@@ -1084,6 +1084,8 @@ class RenderRaytracing {
 	// The BLASes whose last build or refit failed (no memory left for its scratch buffer): the TLAS leaves them out, as one
 	// BLAS that was not built has it refused, and the next build_acceleration_structures() builds them again.
 	HashSet<RID> unbuilt_blases;
+	// Whether this build's materials all uploaded their uniforms (process_material()): nothing is traced otherwise.
+	Error material_uniforms_err = OK;
 	// p_blas, or none (an inactive instance) when it is not built.
 	RID _built_blas(const RID &p_blas) const { return unbuilt_blases.is_empty() || !unbuilt_blases.has(p_blas) ? p_blas : RID(); }
 
@@ -1402,7 +1404,7 @@ private:
 	void mat_ubo_pool_ensure_initialized();
 	uint32_t mat_ubo_pool_allocate(); // Returns slot index or UINT32_MAX if pool is exhausted.
 	void mat_ubo_pool_release(uint32_t p_slot);
-	void mat_ubo_pool_update(uint32_t p_slot, const void *p_data, uint32_t p_size);
+	Error mat_ubo_pool_update(uint32_t p_slot, const void *p_data, uint32_t p_size);
 	uint64_t mat_ubo_pool_get_address(uint32_t p_slot) const;
 
 	// Cache helpers.
@@ -1537,7 +1539,8 @@ private:
 			LocalVector<RID> &r_dirty_blas_list,
 			LocalVector<RID> &r_dirty_blas_update_list,
 			RTSurfaceData *r_surf_data);
-	void update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list);
+	// Fails when the AABBs could not be uploaded: to be called again.
+	Error update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list);
 	// Fails when the view has no TLAS of this frame: it must not be traced.
 	Error build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list, Error p_records_err);
 	Error finalize_buffers(RTViewportState *p_state);
@@ -1568,8 +1571,9 @@ public:
 	static bool is_base_material(RID p_material, const Variant &p_albedo);
 	// p_shadow_groups: the last TLAS's, which give each light its shadow rays' mask (RT_LightData::shadow_ray_masks).
 	uint32_t gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, RT_LightData *r_light_data, uint32_t p_max_lights);
-	// A hashed grid of the lights in world space for the choice of light at each hit; uploads it to p_state's buffer.
-	void build_light_grid(RTViewportState *p_state, const RT_LightData *p_lights, uint32_t p_count);
+	// A hashed grid of the lights in world space for the choice of light at each hit; uploads it to p_state's buffer. Not
+	// uploaded (an error is returned), nothing may be traced.
+	Error build_light_grid(RTViewportState *p_state, const RT_LightData *p_lights, uint32_t p_count);
 	// The RD texture of the directional light projector gather_lights() found (binding 38), or invalid.
 	RID rt_directional_projector;
 	// The decals around the camera, in world space, and a hashed grid of them for the hit shaders; uploads them to

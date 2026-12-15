@@ -707,26 +707,31 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// Raytracing dispatches at internal (pre-upscale) size
 		Size2i rt_size = rb->get_internal_size();
 		RD::RaytracingListID raytracing_list = begin_raytracing_list();
-		RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, rt_size.width, rt_size.height, 1);
+		bool traced = RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, rt_size.width, rt_size.height, 1) == OK;
 		// The rasterized instances' probes: one ray per x, one probe per y; the depth of 2 tells the raygen.
-		if (probe_dispatch_count > 0) {
-			RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 2);
-		}
+		const bool probes_traced = traced && probe_dispatch_count > 0 && RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 2) == OK;
 		RD::get_singleton()->raytracing_list_end();
 		// The front layer pass, from where the camera rays stopped (scene_raytracing_raygen.glsl, RT_FRONT_LAYER_PASS): the
 		// camera's dispatch writes the front layer itself where it does not run (RT_PARAM_FRONT_LAYER_COUNT, the same count).
-		if (SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) {
+		if (traced && SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) {
 			RD::get_singleton()->draw_command_begin_label("Front Layer");
 			raytracing_list = begin_raytracing_list();
-			RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_FRONT_LAYER, hit_sbt, rt_size.width, rt_size.height, 1);
+			traced = RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_FRONT_LAYER, hit_sbt, rt_size.width, rt_size.height, 1) == OK;
 			RD::get_singleton()->raytracing_list_end();
 			RD::get_singleton()->draw_command_end_label();
 		}
-		if (probe_dispatch_count > 0) {
+		if (probes_traced) {
 			pt_probes->reduce(probe_dispatch_count);
 		}
 
 		RD::get_singleton()->draw_command_end_label();
+
+		// A refused dispatch wrote nothing: its images hold an earlier frame's, or nothing yet.
+		if (!traced) {
+			ERR_PRINT_ONCE("The path tracer's rays were refused: no ray is traced until they are accepted.");
+			_render_last_image(p_render_data, rb_data, p_default_bg_color);
+			return;
+		}
 
 		// Copy RT depth (R32F storage image) to D32F depth buffer after tracing.
 		if (rb_data.is_valid() && raytracing->rt_has_depth_texture(rb.ptr())) {

@@ -597,12 +597,12 @@ void RenderRaytracing::mat_ubo_pool_release(uint32_t p_slot) {
 	++mat_ubo_pool_free_count;
 }
 
-void RenderRaytracing::mat_ubo_pool_update(uint32_t p_slot, const void *p_data, uint32_t p_size) {
+Error RenderRaytracing::mat_ubo_pool_update(uint32_t p_slot, const void *p_data, uint32_t p_size) {
 	if (!mat_ubo_pool_buffer.is_valid() || p_slot >= MAT_UBO_POOL_CAPACITY) {
-		return;
+		return ERR_INVALID_PARAMETER;
 	}
 	uint32_t size = MIN(p_size, MAT_UBO_POOL_SLOT_SIZE);
-	RD::get_singleton()->buffer_update(mat_ubo_pool_buffer, uint64_t(p_slot) * MAT_UBO_POOL_SLOT_SIZE, size, p_data);
+	return RD::get_singleton()->buffer_update(mat_ubo_pool_buffer, uint64_t(p_slot) * MAT_UBO_POOL_SLOT_SIZE, size, p_data);
 }
 
 uint64_t RenderRaytracing::mat_ubo_pool_get_address(uint32_t p_slot) const {
@@ -2462,7 +2462,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			}
 			rd->set_resource_name(vertex_capture_params_buffer, "RT vertex capture params");
 		}
-		rd->buffer_update(vertex_capture_params_buffer, 0, capture_draws.size() * sizeof(RT_VertexCaptureDraw), capture_draws.ptr());
+		if (rd->buffer_update(vertex_capture_params_buffer, 0, capture_draws.size() * sizeof(RT_VertexCaptureDraw), capture_draws.ptr()) != OK) {
+			retry_next_frame(jobs);
+			ERR_FAIL_MSG("RT: the vertex captures' parameters could not be uploaded.");
+		}
 		// Per request: the guard count, then whether vertex() removed points (_displace_guard_arrived()).
 		const uint32_t capture_guard_size = captures.size() * DISPLACE_GUARD_WORDS * sizeof(uint32_t);
 		if (!vertex_capture_guard_buffer.is_valid() || vertex_capture_guard_capacity < capture_guard_size) {
@@ -2535,7 +2538,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		}
 		rd->set_resource_name(displace_job_buffer, "RT displace jobs");
 	}
-	rd->buffer_update(displace_job_buffer, 0, job_data.size() * sizeof(RT_DisplaceJob), job_data.ptr());
+	if (rd->buffer_update(displace_job_buffer, 0, job_data.size() * sizeof(RT_DisplaceJob), job_data.ptr()) != OK) {
+		retry_next_frame(jobs);
+		ERR_FAIL_MSG("RT: the displacement pass' jobs could not be uploaded.");
+	}
 	if (!displace_guard_buffer.is_valid() || displace_guard_capacity < displace_job_capacity) {
 		if (displace_guard_buffer.is_valid()) {
 			rd->free_rid(displace_guard_buffer);
@@ -3035,7 +3041,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 			rd->buffer_clear(work[i].entry->data_buffer, 0, work[i].entry->data_size);
 		}
 	}
-	rd->buffer_update(omm_job_buffer, 0, job_data.size() * sizeof(RT_OmmBakeJob), job_data.ptr());
+	ERR_FAIL_COND_MSG(rd->buffer_update(omm_job_buffer, 0, job_data.size() * sizeof(RT_OmmBakeJob), job_data.ptr()) != OK, "RT: the opacity micromap bakes' jobs could not be uploaded."); // Still queued.
 
 	const LocalVector<RD::Uniform> frame_uniforms = _displace_frame_uniforms(omm_job_buffer);
 
@@ -3250,7 +3256,10 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		}
 		rd->set_resource_name(mm_displace_job_buffer, "RT MultiMesh displace jobs");
 	}
-	rd->buffer_update(mm_displace_job_buffer, 0, job_data.size() * sizeof(RT_DisplaceJob), job_data.ptr());
+	if (rd->buffer_update(mm_displace_job_buffer, 0, job_data.size() * sizeof(RT_DisplaceJob), job_data.ptr()) != OK) {
+		retry_next_frame();
+		ERR_FAIL_MSG("RT: the MultiMesh displacement's jobs could not be uploaded.");
+	}
 	const LocalVector<RD::Uniform> frame_uniforms = _displace_frame_uniforms(mm_displace_job_buffer);
 
 	rd->draw_command_begin_label("RT Displace MultiMeshes");
@@ -3299,7 +3308,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 // Procedural geometry processing
 // ---------------------------------------------------------------------------
 
-void RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list) {
+Error RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list) {
 	// Pack AABB data into a byte buffer.
 	Vector<uint8_t> aabb_bytes;
 	uint32_t aabb_count = 1;
@@ -3337,12 +3346,13 @@ void RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalV
 		needs_new_blas = true;
 	} else {
 		// Buffer is large enough -- just update contents.
-		RD::get_singleton()->buffer_update(p_state->gpu_buffer, 0, required_bytes, aabb_bytes.ptr());
+		const Error err = RD::get_singleton()->buffer_update(p_state->gpu_buffer, 0, required_bytes, aabb_bytes.ptr());
+		ERR_FAIL_COND_V_MSG(err != OK, err, "RT: the procedural geometry's AABBs could not be uploaded."); // Its BLAS keeps the previous ones.
 		needs_new_blas = !p_state->blas.is_valid();
 	}
 
 	if (needs_new_blas) {
-		ERR_FAIL_COND(!p_state->gpu_buffer.is_valid());
+		ERR_FAIL_COND_V(!p_state->gpu_buffer.is_valid(), ERR_CANT_CREATE);
 
 		RD::AccelerationStructureGeometry geom;
 		geom.type = RD::AccelerationStructureGeometry::TYPE_AABBS;
@@ -3362,6 +3372,7 @@ void RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalV
 	if (p_state->blas.is_valid()) {
 		r_dirty_blas_list.push_back(p_state->blas);
 	}
+	return OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -3693,6 +3704,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	};
 	// What vertex() reads (RTMaterialData::vertex_inputs_key), the same way.
 	uint64_t vertex_values_key = 0;
+	bool uniforms_uploaded = true;
 	mat_data->vertex_input_textures.clear();
 
 	// Initialize defaults
@@ -4007,7 +4019,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 						RD::get_singleton()->free_rid(mat_data->uniform_buffer);
 						mat_data->uniform_buffer = RID();
 					}
-					mat_ubo_pool_update(mat_data->uniform_pool_slot, ubo_data.ptr(), cse->uniform_total_size);
+					uniforms_uploaded = mat_ubo_pool_update(mat_data->uniform_pool_slot, ubo_data.ptr(), cse->uniform_total_size) == OK;
 					mat.uniform_address = mat_ubo_pool_get_address(mat_data->uniform_pool_slot);
 					used_pool = true;
 				}
@@ -4022,7 +4034,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					mat_data->uniform_pool_slot = UINT32_MAX;
 				}
 				if (mat_data->uniform_buffer.is_valid() && mat_data->uniform_buffer_size == cse->uniform_total_size) {
-					RD::get_singleton()->buffer_update(mat_data->uniform_buffer, 0, cse->uniform_total_size, ubo_data.ptr());
+					uniforms_uploaded = RD::get_singleton()->buffer_update(mat_data->uniform_buffer, 0, cse->uniform_total_size, ubo_data.ptr()) == OK;
 				} else {
 					if (mat_data->uniform_buffer.is_valid()) {
 						mat_ubo_dedicated_buffers.erase(mat_data->uniform_buffer);
@@ -4033,10 +4045,20 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 							mat_data->rt_sbt_offset, cse->uniform_total_size, MAT_UBO_POOL_SLOT_SIZE));
 					mat_data->uniform_buffer = RD::get_singleton()->storage_buffer_create(cse->uniform_total_size, ubo_data, 0, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 					mat_data->uniform_buffer_size = cse->uniform_total_size;
-					mat_ubo_dedicated_buffers.insert(mat_data->uniform_buffer);
-					RD::get_singleton()->set_resource_name(mat_data->uniform_buffer, String("RT Material UBO [sbt=") + itos(mat_data->rt_sbt_offset) + "]");
+					uniforms_uploaded = mat_data->uniform_buffer.is_valid();
+					if (uniforms_uploaded) {
+						mat_ubo_dedicated_buffers.insert(mat_data->uniform_buffer);
+						RD::get_singleton()->set_resource_name(mat_data->uniform_buffer, String("RT Material UBO [sbt=") + itos(mat_data->rt_sbt_offset) + "]");
+					}
 				}
-				mat.uniform_address = _buffer_address(mat_data->uniform_buffer);
+				if (mat_data->uniform_buffer.is_valid()) {
+					mat.uniform_address = _buffer_address(mat_data->uniform_buffer);
+				} else {
+					// No ray reads it (material_uniforms_err), but this frame's displacement and micromap bakes may: the pool's
+					// memory, never address 0.
+					mat_ubo_pool_ensure_initialized();
+					mat.uniform_address = mat_ubo_pool_bda;
+				}
 			}
 		}
 	}
@@ -4204,6 +4226,14 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		}
 		alpha_key_add(mat.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO);
 	}
+	if (!uniforms_uploaded) {
+		// The GPU holds other values than these: nothing is traced with them, and what the displacement and the micromap bakes
+		// make of them this frame gets keys of its own, so that the next frame, which uploads them again, makes it again.
+		ERR_PRINT_ONCE("RT: a material's uniforms could not be uploaded: no ray is traced until they are.");
+		material_uniforms_err = ERR_CANT_CREATE;
+		alpha_key_add(UINT64_MAX);
+		vertex_values_key = hash64_murmur3_64(UINT64_MAX, vertex_values_key);
+	}
 	mat_data->omm_alpha_values_key = alpha_key;
 	mat_data->update_omm_alpha_key();
 	mat_data->vertex_input_values_key = vertex_values_key;
@@ -4211,7 +4241,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 
 	// Update cache entry
 	entry->cached_counter = p_material_invalidation_counter;
-	entry->cached_rid_version = mat_version;
+	entry->cached_rid_version = uniforms_uploaded ? mat_version : ~mat_version; // Never the material's: built again.
 	entry->last_used_frame = current_frame;
 
 	return mat_data;
@@ -4338,7 +4368,8 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 	if (cpu_count > 0) {
 		err = rd->tlas_instances_encode(p_instances, encoded.ptr());
 		ERR_FAIL_COND_V(err != OK, err);
-		rd->buffer_update(p_state->tlas_instance_buffer, 0, cpu_count * instance_size, encoded.ptr());
+		err = rd->buffer_update(p_state->tlas_instance_buffer, 0, cpu_count * instance_size, encoded.ptr());
+		ERR_FAIL_COND_V(err != OK, err);
 	}
 
 	// The jobs and their records' templates.
@@ -4370,9 +4401,13 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 		rd->set_resource_name(tlas_expand_geometry_template_buffer, "RT TLAS expand geometry templates");
 		rd->set_resource_name(tlas_expand_material_template_buffer, "RT TLAS expand material templates");
 	}
-	rd->buffer_update(tlas_expand_job_buffer, 0, job_count * sizeof(RT_TlasExpandJob), job_data.ptr());
-	rd->buffer_update(tlas_expand_geometry_template_buffer, 0, template_count * sizeof(RT_GeometryData), tlas_expand_geometry_templates.ptr());
-	rd->buffer_update(tlas_expand_material_template_buffer, 0, template_count * sizeof(RT_MaterialData), tlas_expand_material_templates.ptr());
+	// The pass writes BLAS and buffer addresses from these: with an earlier frame's, the GPU would read freed memory.
+	err = rd->buffer_update(tlas_expand_job_buffer, 0, job_count * sizeof(RT_TlasExpandJob), job_data.ptr());
+	ERR_FAIL_COND_V(err != OK, err);
+	err = rd->buffer_update(tlas_expand_geometry_template_buffer, 0, template_count * sizeof(RT_GeometryData), tlas_expand_geometry_templates.ptr());
+	ERR_FAIL_COND_V(err != OK, err);
+	err = rd->buffer_update(tlas_expand_material_template_buffer, 0, template_count * sizeof(RT_MaterialData), tlas_expand_material_templates.ptr());
+	ERR_FAIL_COND_V(err != OK, err);
 
 	LocalVector<RD::Uniform> uniforms = {
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, tlas_expand_job_buffer),
@@ -4411,7 +4446,8 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 			ERR_FAIL_COND_V(!tlas_expand_particles_buffer.is_valid(), ERR_CANT_CREATE);
 			rd->set_resource_name(tlas_expand_particles_buffer, "RT TLAS expand particles");
 		}
-		rd->buffer_update(tlas_expand_particles_buffer, 0, job_count * sizeof(RT_TlasExpandParticles), particles_data.ptr());
+		err = rd->buffer_update(tlas_expand_particles_buffer, 0, job_count * sizeof(RT_TlasExpandParticles), particles_data.ptr());
+		ERR_FAIL_COND_V(err != OK, err);
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, tlas_expand_particles_buffer));
 		expand_shader = tlas_expand_shader.particles_version_shader;
 		expand_pipeline = tlas_expand_shader.particles_pipeline;
@@ -4484,7 +4520,10 @@ Error RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
 			}
 		}
 		if (p_size > 0) {
-			RD::get_singleton()->buffer_update(p_buffer, 0, p_size, p_data);
+			const Error update_err = RD::get_singleton()->buffer_update(p_buffer, 0, p_size, p_data);
+			if (update_err != OK) {
+				err = update_err;
+			}
 		}
 	};
 
@@ -5333,6 +5372,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 	render_info_counters = RenderInfoCounters();
 	merged_displaced_records.clear();
+	material_uniforms_err = OK;
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
 
 	// Out of view, geometry that keeps deforming (skinning, blend shapes, the wind on merged MultiMeshes) is updated, and
@@ -5528,8 +5568,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 			if (ps->dirty) {
 				uint32_t pre_proc_build_size = dirty_blas_list.size();
-				update_procedural_blas(ps, dirty_blas_list);
-				ps->dirty = false;
+				ps->dirty = update_procedural_blas(ps, dirty_blas_list) != OK;
 				if (collect_render_info) {
 					rt_blas_builds += dirty_blas_list.size() - pre_proc_build_size;
 				}
@@ -6800,7 +6839,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	}
 
 	// The records first: the instances written on the GPU add theirs after these.
-	const Error records_err = finalize_buffers(state);
+	Error records_err = finalize_buffers(state);
+	if (records_err == OK) {
+		records_err = material_uniforms_err;
+	}
 	// The cut-outs baked into opacity micromaps and the micromaps built, before the BLASes that use them.
 	_omm_dispatch_bakes();
 	const Error err = build_acceleration_structures(state, dirty_blas_list, dirty_blas_update_list, records_err);
@@ -7269,17 +7311,17 @@ static void _rt_store_rect(const Rect2 &p_rect, float *r_rect) {
 	r_rect[3] = p_rect.size.y;
 }
 
-// Uploads p_data when it differs from what r_uploaded holds, growing the buffer as needed. Without memory for it, r_buffer is
-// invalid and the next call tries again.
+// Uploads p_data when it differs from what r_uploaded holds, growing the buffer as needed. On an error r_buffer does not hold
+// p_data (it may be invalid), and the next call tries again.
 template <typename T>
-static void _rt_upload_if_changed(RID &r_buffer, uint32_t &r_capacity, LocalVector<T> &r_uploaded, const LocalVector<T> &p_data, const char *p_name) {
+static Error _rt_upload_if_changed(RID &r_buffer, uint32_t &r_capacity, LocalVector<T> &r_uploaded, const LocalVector<T> &p_data, const char *p_name) {
 	const uint32_t size = p_data.size() * sizeof(T);
 	if (r_buffer.is_valid() && r_uploaded.size() == p_data.size() && memcmp(r_uploaded.ptr(), p_data.ptr(), size) == 0) {
-		return;
+		return OK;
 	}
 	if (size == 0) {
 		r_uploaded.clear();
-		return;
+		return OK;
 	}
 	if (!r_buffer.is_valid() || r_capacity < size) {
 		if (r_buffer.is_valid()) {
@@ -7288,11 +7330,16 @@ static void _rt_upload_if_changed(RID &r_buffer, uint32_t &r_capacity, LocalVect
 		r_capacity = Math::next_power_of_2(size);
 		// The view's state, freed when path tracing stops: in the ray tracing memory pool.
 		r_buffer = RD::get_singleton()->storage_buffer_create(r_capacity, {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
-		ERR_FAIL_COND(!r_buffer.is_valid());
+		ERR_FAIL_COND_V(!r_buffer.is_valid(), ERR_CANT_CREATE);
 		RD::get_singleton()->set_resource_name(r_buffer, p_name);
 	}
-	RD::get_singleton()->buffer_update(r_buffer, 0, size, p_data.ptr());
+	const Error err = RD::get_singleton()->buffer_update(r_buffer, 0, size, p_data.ptr());
+	if (err != OK) {
+		r_uploaded.clear(); // Part of p_data may be written.
+		return err;
+	}
 	r_uploaded = p_data;
+	return OK;
 }
 
 uint32_t RenderRaytracing::gather_decals(RTViewportState *p_state, const RenderDataRD *p_render_data) {
@@ -7523,9 +7570,9 @@ uint32_t RenderRaytracing::gather_decals(RTViewportState *p_state, const RenderD
 		}
 	}
 
-	_rt_upload_if_changed(p_state->decal_buffer, p_state->decal_buffer_capacity, p_state->uploaded_decals, decal_data, "RT Decal Buffer");
-	_rt_upload_if_changed(p_state->decal_grid_buffer, p_state->decal_grid_buffer_capacity, p_state->uploaded_decal_grid, decal_grid, "RT Decal Grid Buffer");
-	return p_state->decal_buffer.is_valid() && p_state->decal_grid_buffer.is_valid() ? count : 0;
+	const Error decals_err = _rt_upload_if_changed(p_state->decal_buffer, p_state->decal_buffer_capacity, p_state->uploaded_decals, decal_data, "RT Decal Buffer");
+	const Error grid_err = _rt_upload_if_changed(p_state->decal_grid_buffer, p_state->decal_grid_buffer_capacity, p_state->uploaded_decal_grid, decal_grid, "RT Decal Grid Buffer");
+	return decals_err == OK && grid_err == OK ? count : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -7540,7 +7587,7 @@ uint32_t RenderRaytracing::gather_decals(RTViewportState *p_state, const RenderD
 // light of another cell sharing it, which weighs 0 there: the choice is the same as over every light.
 // [0] 1 / cell size (float bits), [1] buckets - 1, [2] G, the global lights, [3] unused; [4, 4 + G) those lights;
 // [4 + G, 4 + G + buckets] the first entry of each bucket in this buffer (the last one ends the previous), then the entries.
-void RenderRaytracing::build_light_grid(RTViewportState *p_state, const RT_LightData *p_lights, uint32_t p_count) {
+Error RenderRaytracing::build_light_grid(RTViewportState *p_state, const RT_LightData *p_lights, uint32_t p_count) {
 	light_grid.clear();
 
 	LocalVector<float> ranges;
@@ -7670,7 +7717,7 @@ void RenderRaytracing::build_light_grid(RTViewportState *p_state, const RT_Light
 		}
 	}
 
-	_rt_upload_if_changed(p_state->light_grid_buffer, p_state->light_grid_buffer_capacity, p_state->uploaded_light_grid, light_grid, "RT Light Grid Buffer");
+	return _rt_upload_if_changed(p_state->light_grid_buffer, p_state->light_grid_buffer_capacity, p_state->uploaded_light_grid, light_grid, "RT Light Grid Buffer");
 }
 
 // ---------------------------------------------------------------------------
@@ -7936,8 +7983,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		memset(rt_light_data.ptr(), 0, RT_LIGHTS_MAX * sizeof(RT_LightData));
 
 		rt_light_count = gather_lights(p_render_data, p_state->shadow_groups, rt_light_data.ptr(), RT_LIGHTS_MAX);
-		build_light_grid(p_state, rt_light_data.ptr(), rt_light_count);
-		ERR_FAIL_COND_V(!light_grid.is_empty() && !p_state->light_grid_buffer.is_valid(), RID()); // Nothing is traced.
+		ERR_FAIL_COND_V(build_light_grid(p_state, rt_light_data.ptr(), rt_light_count) != OK, RID()); // Nothing is traced.
 
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_LIGHT_COUNT] = float(rt_light_count);
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_DECAL_COUNT] = float(gather_decals(p_state, p_render_data));
@@ -7973,7 +8019,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 				ERR_FAIL_COND_V(!p_state->light_buffer.is_valid(), RID());
 				RD::get_singleton()->set_resource_name(p_state->light_buffer, "RT Light Buffer");
 			}
-			RD::get_singleton()->buffer_update(p_state->light_buffer, 0, buf_size, rt_light_data.ptr());
+			ERR_FAIL_COND_V(RD::get_singleton()->buffer_update(p_state->light_buffer, 0, buf_size, rt_light_data.ptr()) != OK, RID());
 		}
 
 		if (!p_state->params_buffer.is_valid()) {
@@ -7981,7 +8027,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			ERR_FAIL_COND_V(!p_state->params_buffer.is_valid(), RID());
 			RD::get_singleton()->set_resource_name(p_state->params_buffer, "RT Params Buffer");
 		}
-		RD::get_singleton()->buffer_update(p_state->params_buffer, 0, sizeof(rt_ubo), &rt_ubo);
+		ERR_FAIL_COND_V(RD::get_singleton()->buffer_update(p_state->params_buffer, 0, sizeof(rt_ubo), &rt_ubo) != OK, RID());
 
 		RD::Uniform u;
 		u.binding = 6;

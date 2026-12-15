@@ -160,10 +160,13 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	const RID view_z = ensure_texture(RB_RASTER_RT_SHADOW_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, input_size, 1);
 	const RID motion_vectors = ensure_texture(RB_RASTER_RT_SHADOW_MOTION, RD::DATA_FORMAT_R16G16_SFLOAT, input_size, 1);
 
-	if (bindless_set.is_null()) {
+	auto fill_lit = [&]() -> RID {
 		RD::get_singleton()->texture_clear(mask, Color(1, 1, 1, 1), 0, 1, 0, rb->get_texture_format(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK).array_layers);
 		r_lit = true;
 		return mask;
+	};
+	if (bindless_set.is_null()) {
+		return fill_lit();
 	}
 
 	if (p_state->raster_shadows_params_buffer.is_null()) {
@@ -267,8 +270,10 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	buffer_dependencies.clear();
 	p_raytracing->get_buffers_read_by_address(buffer_dependencies);
 
-	auto trace = [&]() {
-		RD::get_singleton()->buffer_update(p_state->raster_shadows_params_buffer, 0, sizeof(ParamsUBO), &params);
+	auto trace = [&]() -> bool {
+		if (RD::get_singleton()->buffer_update(p_state->raster_shadows_params_buffer, 0, sizeof(ParamsUBO), &params) != OK) {
+			return false; // The buffer holds an earlier trace's camera and lights.
+		}
 		RD::get_singleton()->draw_command_begin_label("Ray Traced Shadows");
 		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline.get_rid());
@@ -281,8 +286,11 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
 		RD::get_singleton()->compute_list_end();
 		RD::get_singleton()->draw_command_end_label();
+		return true;
 	};
-	trace();
+	if (!trace()) {
+		return fill_lit();
+	}
 
 	if (denoise) {
 		RD::get_singleton()->draw_command_begin_label("Denoise Ray Traced Shadows");
@@ -315,7 +323,9 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 					params.light_directions[i][3] = 0.0f;
 				}
 			}
-			trace();
+			if (!trace()) {
+				return fill_lit();
+			}
 		}
 	}
 

@@ -8134,35 +8134,35 @@ void RenderingDevice::raytracing_list_add_buffer_dependency(RaytracingListID p_l
 	_check_transfer_worker_buffer(buffer);
 }
 
-void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32_t p_raygen_shader_index, RID p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
-	ERR_RENDER_THREAD_GUARD();
+Error RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32_t p_raygen_shader_index, RID p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
-	ERR_FAIL_COND(p_list != ID_TYPE_RAYTRACING_LIST);
-	ERR_FAIL_COND(!raytracing_list.active);
+	ERR_FAIL_COND_V(p_list != ID_TYPE_RAYTRACING_LIST, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(!raytracing_list.active, ERR_INVALID_PARAMETER);
 
 	const uint64_t max_width = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X);
 	const uint64_t max_height = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y);
 	const uint64_t max_depth = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z);
-	ERR_FAIL_COND_MSG(p_width > max_width || p_height > max_height || p_depth > max_depth,
+	ERR_FAIL_COND_V_MSG(p_width > max_width || p_height > max_height || p_depth > max_depth, ERR_INVALID_PARAMETER,
 			vformat("The size of the ray dispatch (%d x %d x %d) is larger than the device limit (%d x %d x %d).", p_width, p_height, p_depth, max_width, max_height, max_depth));
 	// The product of two dimensions fits in 64 bits, that of three may not.
 	const uint64_t max_invocations = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS);
 	const uint64_t layer_invocations = (uint64_t)p_width * p_height;
-	ERR_FAIL_COND_MSG(p_depth != 0 && layer_invocations > max_invocations / p_depth,
+	ERR_FAIL_COND_V_MSG(p_depth != 0 && layer_invocations > max_invocations / p_depth, ERR_INVALID_PARAMETER,
 			vformat("The ray dispatch (%d x %d x %d) launches more rays than the device limit (%d).", p_width, p_height, p_depth, max_invocations));
 
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_NULL_MSG(shader_owner.get_or_null(raytracing_list.state.layout_defining_shader), "No shader was set before attempting to trace rays.");
-	ERR_FAIL_NULL_MSG(raytracing_pipeline_owner.get_or_null(raytracing_list.state.pipeline), "No raytracing pipeline was set before attempting to trace rays.");
+	ERR_FAIL_NULL_V_MSG(shader_owner.get_or_null(raytracing_list.state.layout_defining_shader), ERR_INVALID_PARAMETER, "No shader was set before attempting to trace rays.");
+	ERR_FAIL_NULL_V_MSG(raytracing_pipeline_owner.get_or_null(raytracing_list.state.pipeline), ERR_INVALID_PARAMETER, "No raytracing pipeline was set before attempting to trace rays.");
 #endif
 
 #ifdef DEBUG_ENABLED
 
-	ERR_FAIL_COND_MSG(!raytracing_list.validation.pipeline_active, "No raytracing pipeline was set before attempting to draw.");
+	ERR_FAIL_COND_V_MSG(!raytracing_list.validation.pipeline_active, ERR_INVALID_PARAMETER, "No raytracing pipeline was set before attempting to draw.");
 
 	if (raytracing_list.validation.pipeline_push_constant_size > 0) {
 		// Using push constants, check that they were supplied.
-		ERR_FAIL_COND_MSG(!raytracing_list.validation.pipeline_push_constant_supplied,
+		ERR_FAIL_COND_V_MSG(!raytracing_list.validation.pipeline_push_constant_supplied, ERR_INVALID_PARAMETER,
 				"The shader in this pipeline requires a push constant to be set before drawing, but it's not present.");
 	}
 
@@ -8177,12 +8177,12 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 
 		if (raytracing_list.state.sets[i].pipeline_expected_format != raytracing_list.state.sets[i].uniform_set_format) {
 			if (raytracing_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG("Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
+				ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
 			} else if (uniform_set_owner.owns(raytracing_list.state.sets[i].uniform_set)) {
 				UniformSet *us = uniform_set_owner.get_or_null(raytracing_list.state.sets[i].uniform_set);
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(raytracing_list.state.layout_defining_shader));
+				ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(raytracing_list.state.layout_defining_shader));
 			} else {
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(raytracing_list.state.layout_defining_shader));
+				ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(raytracing_list.state.layout_defining_shader));
 			}
 		}
 	}
@@ -8194,7 +8194,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 		if (raytracing_list.state.sets[i].pipeline_expected_format == 0) {
 			continue;
 		}
-		ERR_FAIL_COND_MSG(raytracing_list.state.sets[i].pipeline_expected_format != raytracing_list.state.sets[i].uniform_set_format || !uniform_set_owner.owns(raytracing_list.state.sets[i].uniform_set),
+		ERR_FAIL_COND_V_MSG(raytracing_list.state.sets[i].pipeline_expected_format != raytracing_list.state.sets[i].uniform_set_format || !uniform_set_owner.owns(raytracing_list.state.sets[i].uniform_set), ERR_INVALID_PARAMETER,
 				"Uniform set (" + itos(i) + ") missing, freed or of another format: the rays were not traced.");
 	}
 
@@ -8239,7 +8239,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 	uint32_t shader_group_stride = STEPIFY(shader_group_handle_size, shader_group_handle_alignment);
 	uint32_t raygen_shader_group_stride = STEPIFY(shader_group_stride, shader_group_base_alignment);
 
-	ERR_FAIL_COND(p_raygen_shader_index >= raytracing_list.state.raygen_shader_count);
+	ERR_FAIL_COND_V(p_raygen_shader_index >= raytracing_list.state.raygen_shader_count, ERR_INVALID_PARAMETER);
 
 	RDD::ShaderBindingTable raygen_sbt;
 	raygen_sbt.buffer = raytracing_list.state.sbt_buffer;
@@ -8254,12 +8254,12 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 	miss_sbt.size = raytracing_list.state.miss_shader_count * shader_group_stride;
 
 	HitShaderBindingTable *hit_sbt = hit_sbt_owner.get_or_null(p_hit_sbt);
-	ERR_FAIL_NULL(hit_sbt);
-	ERR_FAIL_COND(hit_sbt->raytracing_pipeline != raytracing_list.state.pipeline_driver_id);
+	ERR_FAIL_NULL_V(hit_sbt, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(hit_sbt->raytracing_pipeline != raytracing_list.state.pipeline_driver_id, ERR_INVALID_PARAMETER);
 
 	RDD::ShaderBindingTable rdd_hit_sbt;
 	Error err = _hit_sbt_buffer_update(hit_sbt, p_hit_sbt, rdd_hit_sbt);
-	ERR_FAIL_COND(err != OK);
+	ERR_FAIL_COND_V(err != OK, err);
 
 	if (hit_sbt->draw_tracker != nullptr) {
 		draw_graph->add_raytracing_list_usage(hit_sbt->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
@@ -8267,6 +8267,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 
 	draw_graph->add_raytracing_list_trace_rays(raygen_sbt, miss_sbt, rdd_hit_sbt, p_width, p_height, p_depth);
 	raytracing_list.state.trace_count++;
+	return OK;
 }
 
 void RenderingDevice::raytracing_list_end() {
@@ -11517,7 +11518,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("raytracing_list_bind_raytracing_pipeline", "raytracing_list", "raytracing_pipeline"), &RenderingDevice::raytracing_list_bind_raytracing_pipeline);
 	ClassDB::bind_method(D_METHOD("raytracing_list_set_push_constant", "raytracing_list", "buffer", "size_bytes"), &RenderingDevice::_raytracing_list_set_push_constant);
 	ClassDB::bind_method(D_METHOD("raytracing_list_bind_uniform_set", "raytracing_list", "uniform_set", "set_index"), &RenderingDevice::raytracing_list_bind_uniform_set);
-	ClassDB::bind_method(D_METHOD("raytracing_list_trace_rays", "raytracing_list", "raygen_shader_index", "hit_sbt", "width", "height", "depth"), &RenderingDevice::raytracing_list_trace_rays);
+	ClassDB::bind_method(D_METHOD("raytracing_list_trace_rays", "raytracing_list", "raygen_shader_index", "hit_sbt", "width", "height", "depth"), &RenderingDevice::_raytracing_list_trace_rays_bind);
 	ClassDB::bind_method(D_METHOD("raytracing_list_end"), &RenderingDevice::raytracing_list_end);
 
 	ClassDB::bind_method(D_METHOD("free_rid", "rid"), &RenderingDevice::free_rid);
@@ -12609,6 +12610,10 @@ void RenderingDevice::_compute_list_set_push_constant(ComputeListID p_list, cons
 void RenderingDevice::_raytracing_list_set_push_constant(RaytracingListID p_list, const Vector<uint8_t> &p_data, uint32_t p_data_size) {
 	ERR_FAIL_COND(p_data_size > (uint32_t)p_data.size());
 	raytracing_list_set_push_constant(p_list, p_data.ptr(), p_data_size);
+}
+
+void RenderingDevice::_raytracing_list_trace_rays_bind(RaytracingListID p_list, uint32_t p_raygen_shader_index, RID p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
+	raytracing_list_trace_rays(p_list, p_raygen_shader_index, p_hit_sbt, p_width, p_height, p_depth);
 }
 
 static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_NONE, RDG::RESOURCE_USAGE_NONE));

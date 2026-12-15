@@ -108,6 +108,15 @@ private:
 		compilations_condition.notify_all();
 	}
 
+	// Waits for a task whose ID was taken. The pool refuses (ERR_BUSY) when the caller is one of its own threads and runs a
+	// newer task: the ID goes back to those _add_new_pipelines_to_map() frees once their task is over.
+	void _wait_for_task(WorkerThreadPool::TaskID p_task_id) {
+		if (RenderingCompilationPool::get()->wait_for_task_completion(p_task_id) != OK) {
+			MutexLock local_lock(local_mutex);
+			published_tasks.push_back(p_task_id);
+		}
+	}
+
 	// Compiles a submitted pipeline here if its task hasn't started yet, else waits for the running compilation.
 	// Without a key, a task not started yet is waited for instead. Returns false if the pipeline was never submitted.
 	bool _wait_for_compilation(uint32_t p_key_hash, const Key *p_key) {
@@ -140,7 +149,7 @@ private:
 		if (p_key != nullptr) {
 			_compile_and_finish(*p_key, p_key_hash);
 		} else if (task_id_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
-			RenderingCompilationPool::get()->wait_for_task_completion(task_id_to_wait);
+			_wait_for_task(task_id_to_wait);
 		}
 		return true;
 	}
@@ -214,7 +223,7 @@ private:
 		}
 
 		for (WorkerThreadPool::TaskID task_id : tasks_to_wait) {
-			RenderingCompilationPool::get()->wait_for_task_completion(task_id);
+			_wait_for_task(task_id);
 		}
 
 		// The tasks other threads took the ID of (wait_for_pipeline()) and the compilations that run in other threads.
