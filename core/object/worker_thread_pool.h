@@ -117,7 +117,10 @@ private:
 		uint32_t index = 0;
 		Thread thread;
 		bool signaled : 1;
-		bool pre_exited_languages : 1;
+		// Waiting on cond_var with nothing to do, whether between tasks or in a task that awaits another or yields. Set by the
+		// thread, and cleared, under task_mutex, as soon as its wait is over: by whoever ends it (_process_task(),
+		// notify_yield_over()), as the thread may only wake up later.
+		bool idle : 1;
 		bool exited_languages : 1;
 		bool has_pump_task : 1; // A pump task runs on this thread (one at most), under any nested task: it takes no other queued task.
 		Task *current_task = nullptr;
@@ -127,7 +130,7 @@ private:
 
 		ThreadData() :
 				signaled(false),
-				pre_exited_languages(false),
+				idle(false),
 				exited_languages(false),
 				has_pump_task(false) {}
 	};
@@ -135,18 +138,11 @@ private:
 	TightLocalVector<ThreadData> threads;
 	enum Runlevel {
 		RUNLEVEL_NORMAL,
-		RUNLEVEL_PRE_EXIT_LANGUAGES, // Block adding new tasks
-		RUNLEVEL_EXIT_LANGUAGES, // All threads detach from scripting threads.
+		RUNLEVEL_PRE_EXIT_LANGUAGES, // Until every task is over, those the running ones post included.
+		RUNLEVEL_EXIT_LANGUAGES, // All threads detach from scripting threads. A new task waits for the next runlevel.
 		RUNLEVEL_EXIT,
 	} runlevel = RUNLEVEL_NORMAL;
-	union { // Cleared on every runlevel change.
-		struct {
-			uint32_t num_idle_threads;
-		} pre_exit_languages;
-		struct {
-			uint32_t num_exited_threads;
-		} exit_languages;
-	} runlevel_data;
+	uint32_t num_exited_languages_threads = 0; // During RUNLEVEL_EXIT_LANGUAGES.
 	ConditionVariable control_cond_var;
 
 	// The calling thread's data, if it is a thread of a pool (of this one or of another): set by the thread itself before it
@@ -231,6 +227,8 @@ private:
 
 	void _wait_collaboratively(ThreadData *p_caller_pool_thread, Task *p_task);
 
+	void _wait_idle(ThreadData *p_thread_data, MutexLock<BinaryMutex> &p_lock);
+	bool _is_idle() const;
 	void _switch_runlevel(Runlevel p_runlevel);
 	bool _handle_runlevel(ThreadData *p_thread_data, MutexLock<BinaryMutex> &p_lock);
 

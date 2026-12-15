@@ -1363,7 +1363,8 @@ private:
 	RID_Owner<RenderPipeline, true> render_pipeline_owner;
 
 	bool pipeline_cache_enabled = false;
-	size_t pipeline_cache_size = 0;
+	size_t pipeline_cache_save_size = 0; // Of the last save started, even if it failed: the next one waits for another chunk.
+	size_t pipeline_cache_saved_size = 0; // Of the cache on disk. Set by the save, and read once it is over (update_pipeline_cache()).
 	size_t pipeline_cache_max_size = 0; // Bytes; from rendering/rendering_device/pipeline_cache/max_size_mb.
 	bool pipeline_cache_full = false; // Set once the cache outgrows pipeline_cache_max_size; saving stops.
 	String pipeline_cache_file_path;
@@ -1371,6 +1372,7 @@ private:
 
 	Vector<uint8_t> _load_pipeline_cache();
 	static void _save_pipeline_cache(void *p_data);
+	bool _write_pipeline_cache(const Vector<uint8_t> &p_data) const;
 
 	struct ComputePipeline {
 		RID shader;

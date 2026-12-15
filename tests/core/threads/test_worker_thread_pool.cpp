@@ -250,4 +250,234 @@ TEST_CASE("[WorkerThreadPool] A thread outside the pool waits for a group task w
 	}
 }
 
+#ifdef THREADS_ENABLED
+
+// A pool of its own for the tests that end one: exit_languages_threads() must come back, and run every task posted by
+// the tasks that still ran when it was called.
+struct ExitingPool {
+	// Long enough for the threads that have nothing left to do to sleep, and for exit_languages_threads() to go on if it
+	// wrongly takes the pool for idle.
+	static const uint32_t SETTLE_USEC = 50000;
+	static const uint64_t TIMEOUT_MSEC = 10000;
+
+	WorkerThreadPool *pool = nullptr;
+	Thread exit_thread;
+	SafeFlag exited;
+	SafeFlag first_started; // The first task the test posts.
+	SafeFlag second_started;
+	SafeFlag last_run;
+	WorkerThreadPool::TaskID first_task = WorkerThreadPool::INVALID_TASK_ID;
+
+	static void exit_thread_function(void *p_self) {
+		ExitingPool *self = static_cast<ExitingPool *>(p_self);
+		self->pool->exit_languages_threads();
+		self->exited.set();
+	}
+
+	static void last_task(void *p_self) {
+		static_cast<ExitingPool *>(p_self)->last_run.set();
+	}
+
+	static void wait_for_flag(const SafeFlag &p_flag) {
+		while (!p_flag.is_set()) {
+			OS::get_singleton()->delay_usec(100);
+		}
+	}
+
+	// From a task: until exit_languages_threads() waits for the pool to be idle, and the idle threads sleep.
+	void wait_for_exit_started() {
+		while (pool->is_accepting_tasks()) {
+			OS::get_singleton()->delay_usec(100);
+		}
+		OS::get_singleton()->delay_usec(SETTLE_USEC);
+	}
+
+	void post_last_task_late() {
+		OS::get_singleton()->delay_usec(SETTLE_USEC);
+		pool->add_native_task(&last_task, this, true);
+	}
+
+	explicit ExitingPool(int p_threads) {
+		pool = memnew(WorkerThreadPool(false));
+		pool->init(p_threads);
+	}
+
+	// Returns false if exit_languages_threads() hangs. The pool's threads are stuck then: the test ends and leaks everything.
+	bool exit_languages() {
+		exit_thread.start(&exit_thread_function, this);
+		const uint64_t start = OS::get_singleton()->get_ticks_msec();
+		while (!exited.is_set()) {
+			if (OS::get_singleton()->get_ticks_msec() - start > TIMEOUT_MSEC) {
+				FAIL_CHECK("exit_languages_threads() should not hang.");
+				return false;
+			}
+			OS::get_singleton()->delay_usec(100);
+		}
+		exit_thread.wait_to_finish();
+		return true;
+	}
+
+	void finish() {
+		memdelete(pool);
+		pool = nullptr;
+	}
+};
+
+static void static_exit_second_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	ep->second_started.set();
+	ep->post_last_task_late();
+}
+
+static void static_exit_first_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	ep->wait_for_exit_started();
+	ep->pool->add_native_task(&static_exit_second_task, ep, true);
+	ExitingPool::wait_for_flag(ep->second_started); // On the other thread, which had nothing left to do.
+}
+
+TEST_CASE("[WorkerThreadPool] Exiting the languages waits for the tasks that running tasks post") {
+	ExitingPool *ep = memnew(ExitingPool(2));
+	ep->pool->add_native_task(&static_exit_first_task, ep, true);
+	if (!ep->exit_languages()) {
+		return;
+	}
+	CHECK_MESSAGE(ep->last_run.is_set(), "The last task should have run before the languages exited.");
+	ep->finish();
+	memdelete(ep);
+}
+
+static void static_exit_yielding_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	ep->first_started.set();
+	ep->pool->yield();
+	ep->post_last_task_late();
+}
+
+static void static_exit_notifying_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	ep->wait_for_exit_started();
+	ep->pool->notify_yield_over(ep->first_task);
+}
+
+TEST_CASE("[WorkerThreadPool] Exiting the languages waits for a task whose yield is over") {
+	ExitingPool *ep = memnew(ExitingPool(2));
+	ep->first_task = ep->pool->add_native_task(&static_exit_yielding_task, ep, true);
+	ExitingPool::wait_for_flag(ep->first_started);
+	ep->pool->add_native_task(&static_exit_notifying_task, ep, true);
+	if (!ep->exit_languages()) {
+		return;
+	}
+	CHECK_MESSAGE(ep->last_run.is_set(), "The last task should have run before the languages exited.");
+	ep->finish();
+	memdelete(ep);
+}
+
+static void static_exit_awaited_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	ep->second_started.set();
+	ep->wait_for_exit_started();
+}
+
+static void static_exit_awaiting_task(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	WorkerThreadPool::TaskID awaited = ep->pool->add_native_task(&static_exit_awaited_task, ep, true);
+	ExitingPool::wait_for_flag(ep->second_started); // On the other thread: this one does not run it while it waits.
+	ep->pool->wait_for_task_completion(awaited);
+	ep->post_last_task_late();
+}
+
+TEST_CASE("[WorkerThreadPool] Exiting the languages waits for a task whose awaited task is over") {
+	ExitingPool *ep = memnew(ExitingPool(2));
+	ep->pool->add_native_task(&static_exit_awaiting_task, ep, true);
+	if (!ep->exit_languages()) {
+		return;
+	}
+	CHECK_MESSAGE(ep->last_run.is_set(), "The last task should have run before the languages exited.");
+	ep->finish();
+	memdelete(ep);
+}
+
+static ExitingPool *pump_exiting_pool = nullptr; // Pump tasks are only posted as callables.
+
+static void static_exit_pump_task() {
+	pump_exiting_pool->first_started.set();
+	pump_exiting_pool->pool->yield();
+}
+
+TEST_CASE("[WorkerThreadPool] Exiting the languages does not wait for a task that yields with nothing to do") {
+	ExitingPool *ep = memnew(ExitingPool(2));
+	pump_exiting_pool = ep;
+	ep->first_task = ep->pool->add_task(callable_mp_static(&static_exit_pump_task), true, "Pump", true);
+	ExitingPool::wait_for_flag(ep->first_started);
+	if (!ep->exit_languages()) {
+		return;
+	}
+	ep->pool->notify_yield_over(ep->first_task);
+	ep->pool->wait_for_task_completion(ep->first_task);
+	ep->finish();
+	memdelete(ep);
+}
+
+static void static_exit_posting_chain(void *p_arg) {
+	ExitingPool *ep = static_cast<ExitingPool *>(p_arg);
+	// Around the moment exit_languages_threads() looks at the pool: no delay here.
+	if (counter[0].increment() < 200) {
+		ep->pool->add_native_task(&static_exit_posting_chain, ep, true);
+	}
+}
+
+TEST_CASE("[WorkerThreadPool] Exiting the languages while tasks post one another") {
+	bool all_run = true;
+	for (int iterations = 0; iterations < 200; iterations++) {
+		counter.clear();
+		counter.resize(1);
+		ExitingPool *ep = memnew(ExitingPool(2 + iterations % 4));
+		ep->pool->add_native_task(&static_exit_posting_chain, ep, true);
+		if (!ep->exit_languages()) {
+			return;
+		}
+		all_run &= counter[0].get() == 200;
+		ep->finish();
+		memdelete(ep);
+	}
+	CHECK_MESSAGE(all_run, "Every task should have run before the languages exited.");
+}
+
+static void static_thread_index_task(void *p_arg) {
+	WorkerThreadPool *pool = static_cast<WorkerThreadPool *>(p_arg);
+	const int index = pool->get_thread_index();
+	if (index >= 0 && index < pool->get_thread_count() && WorkerThreadPool::get_singleton()->get_thread_index() == -1) {
+		counter[0].increment();
+	}
+}
+
+static void static_thread_index_pump_task() {
+	static_thread_index_task(pump_exiting_pool->pool);
+}
+
+TEST_CASE("[WorkerThreadPool] A pool's threads know their index in this pool only") {
+	// Posted while the pool starts its threads, and while a pump task makes it start another one.
+	const int tasks = 100;
+	counter.clear();
+	counter.resize(1);
+	ExitingPool *ep = memnew(ExitingPool(2));
+	pump_exiting_pool = ep;
+	for (int i = 0; i < tasks; i++) {
+		ep->pool->add_native_task(&static_thread_index_task, ep->pool, true);
+	}
+	for (int i = 0; i < 2; i++) {
+		ep->pool->add_task(callable_mp_static(&static_thread_index_pump_task), true, "Pump", true);
+	}
+	CHECK_MESSAGE(ep->pool->get_thread_index() == -1, "The test's thread is not one of the pool's.");
+	if (!ep->exit_languages()) {
+		return;
+	}
+	CHECK(counter[0].get() == tasks + 2);
+	ep->finish();
+	memdelete(ep);
+}
+
+#endif // THREADS_ENABLED
+
 } // namespace TestWorkerThreadPool
