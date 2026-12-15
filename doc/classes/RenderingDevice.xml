@@ -906,6 +906,7 @@
 				Initializes a raytracing dispatch for [param raytracing_list], launching [param width] × [param height] × [param depth] rays.
 				[param raygen_shader_index] selects the ray generation shader from the pipeline bound with [method raytracing_list_bind_raytracing_pipeline].
 				[param hit_sbt] must use the same pipeline bound to [param raytracing_list].
+				The size of the dispatch is limited by the device, see [constant LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X], [constant LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y], [constant LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z] and [constant LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS].
 			</description>
 		</method>
 		<method name="raytracing_pipeline_create" experimental="">
@@ -922,6 +923,7 @@
 				- [param raygen_shaders] is indexed in [method raytracing_list_trace_rays].
 				- [param miss_shaders] is indexed in [code]traceRayEXT[/code].
 				- [param hit_groups] is indexed in [method hit_sbt_range_update].
+				[param max_trace_recursion_depth] can't be larger than [constant LIMIT_MAX_RAYTRACING_RECURSION_DEPTH], which differs between devices.
 			</description>
 		</method>
 		<method name="raytracing_pipeline_is_valid" experimental="">
@@ -2998,6 +3000,21 @@
 		<constant name="LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE" value="47" enum="Limit">
 			Returns the largest value for [member ProjectSettings.rendering/scaling_3d/scale] when using the MetalFX temporal upscaler.
 			[b]Note:[/b] The returned value is multiplied by a factor of [code]1000000[/code] to preserve 6 digits of precision. It must be divided by [code]1000000.0[/code] to convert the value to a floating point number.
+		</constant>
+		<constant name="LIMIT_MAX_RAYTRACING_RECURSION_DEPTH" value="49" enum="Limit">
+			Maximum trace recursion depth of a raytracing pipeline (see [method raytracing_pipeline_create]).
+		</constant>
+		<constant name="LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X" value="50" enum="Limit">
+			Maximum width of a ray dispatch (see [method raytracing_list_trace_rays]).
+		</constant>
+		<constant name="LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y" value="51" enum="Limit">
+			Maximum height of a ray dispatch (see [method raytracing_list_trace_rays]).
+		</constant>
+		<constant name="LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z" value="52" enum="Limit">
+			Maximum depth of a ray dispatch (see [method raytracing_list_trace_rays]).
+		</constant>
+		<constant name="LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS" value="53" enum="Limit">
+			Maximum number of rays launched by a ray dispatch, that is its width × height × depth (see [method raytracing_list_trace_rays]).
 		</constant>
 		<constant name="MEMORY_TEXTURES" value="0" enum="MemoryType">
 			Memory taken by textures.

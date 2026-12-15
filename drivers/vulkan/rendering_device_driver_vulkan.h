@@ -110,6 +110,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		uint32_t shader_group_handle_size_aligned = 0;
 		uint32_t shader_group_base_alignment = 0;
 		uint32_t max_hit_attribute_size = 0;
+		uint32_t max_recursion_depth = 0;
+		uint32_t max_dispatch_invocations = 0;
 		bool validation = false;
 		// VK_KHR_pipeline_library: ray tracing pipelines linked from libraries, to which hit groups can be added.
 		bool pipeline_library_support = false;

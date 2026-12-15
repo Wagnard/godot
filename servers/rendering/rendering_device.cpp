@@ -6273,6 +6273,9 @@ Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPip
 
 RID RenderingDevice::raytracing_pipeline_create(Span<PipelineShader> p_raygen_shaders, Span<PipelineShader> p_miss_shaders, Span<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth) {
 	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE) && !has_feature(SUPPORTS_RAY_QUERY), RID(), "The current rendering device has neither raytracing pipeline nor ray query support.");
+	const uint64_t max_recursion_depth = driver->limit_get(LIMIT_MAX_RAYTRACING_RECURSION_DEPTH);
+	ERR_FAIL_COND_V_MSG(p_max_trace_recursion_depth > max_recursion_depth, RID(),
+			vformat("The maximum trace recursion depth (%d) is larger than the device limit (%d).", p_max_trace_recursion_depth, max_recursion_depth));
 
 	struct PipelineShaderKey : PipelineShader {
 		ShaderStage shader_stage = {};
@@ -8125,6 +8128,17 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 
 	ERR_FAIL_COND(p_list != ID_TYPE_RAYTRACING_LIST);
 	ERR_FAIL_COND(!raytracing_list.active);
+
+	const uint64_t max_width = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X);
+	const uint64_t max_height = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y);
+	const uint64_t max_depth = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z);
+	ERR_FAIL_COND_MSG(p_width > max_width || p_height > max_height || p_depth > max_depth,
+			vformat("The size of the ray dispatch (%d x %d x %d) is larger than the device limit (%d x %d x %d).", p_width, p_height, p_depth, max_width, max_height, max_depth));
+	// The product of two dimensions fits in 64 bits, that of three may not.
+	const uint64_t max_invocations = driver->limit_get(LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS);
+	const uint64_t layer_invocations = (uint64_t)p_width * p_height;
+	ERR_FAIL_COND_MSG(p_depth != 0 && layer_invocations > max_invocations / p_depth,
+			vformat("The ray dispatch (%d x %d x %d) launches more rays than the device limit (%d).", p_width, p_height, p_depth, max_invocations));
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_NULL_MSG(shader_owner.get_or_null(raytracing_list.state.layout_defining_shader), "No shader was set before attempting to trace rays.");
@@ -12109,6 +12123,11 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(LIMIT_MAX_VIEWPORT_DIMENSIONS_Y);
 	BIND_ENUM_CONSTANT(LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE);
 	BIND_ENUM_CONSTANT(LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_RAYTRACING_RECURSION_DEPTH);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z);
+	BIND_ENUM_CONSTANT(LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS);
 
 	BIND_ENUM_CONSTANT(MEMORY_TEXTURES);
 	BIND_ENUM_CONSTANT(MEMORY_BUFFERS);

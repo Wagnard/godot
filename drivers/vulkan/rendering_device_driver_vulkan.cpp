@@ -1435,6 +1435,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			raytracing_capabilities.shader_group_handle_size_aligned = _align_up(raytracing_capabilities.shader_group_handle_size, raytracing_capabilities.shader_group_handle_alignment);
 			raytracing_capabilities.shader_group_base_alignment = raytracing_properties.shaderGroupBaseAlignment;
 			raytracing_capabilities.max_hit_attribute_size = raytracing_properties.maxRayHitAttributeSize;
+			raytracing_capabilities.max_recursion_depth = raytracing_properties.maxRayRecursionDepth;
+			raytracing_capabilities.max_dispatch_invocations = raytracing_properties.maxRayDispatchInvocationCount;
 
 			print_verbose("- Vulkan Raytracing supported");
 			print_verbose("  pipeline libraries: " + String(raytracing_capabilities.pipeline_library_support ? "yes" : "no"));
@@ -8963,6 +8965,19 @@ uint64_t RenderingDeviceDriverVulkan::limit_get(Limit p_limit) {
 			// The Vulkan spec states that built in varyings like gl_FragCoord should count against this, but in
 			// practice, that doesn't seem to be the case. The validation layers don't even complain.
 			return MIN(limits.maxVertexOutputComponents / 4, limits.maxFragmentInputComponents / 4);
+		case LIMIT_MAX_RAYTRACING_RECURSION_DEPTH:
+			// VUID-VkRayTracingPipelineCreateInfoKHR-maxPipelineRayRecursionDepth-03589.
+			return raytracing_capabilities.max_recursion_depth;
+		case LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_X:
+			// VUID-vkCmdTraceRaysKHR-width-03638, -height-03639 and -depth-03640: compute's limits, in invocations.
+			return (uint64_t)limits.maxComputeWorkGroupCount[0] * limits.maxComputeWorkGroupSize[0];
+		case LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Y:
+			return (uint64_t)limits.maxComputeWorkGroupCount[1] * limits.maxComputeWorkGroupSize[1];
+		case LIMIT_MAX_RAYTRACING_DISPATCH_SIZE_Z:
+			return (uint64_t)limits.maxComputeWorkGroupCount[2] * limits.maxComputeWorkGroupSize[2];
+		case LIMIT_MAX_RAYTRACING_DISPATCH_INVOCATIONS:
+			// VUID-vkCmdTraceRaysKHR-width-03641.
+			return raytracing_capabilities.max_dispatch_invocations;
 		default: {
 #ifdef DEV_ENABLED
 			WARN_PRINT("Returning maximum value for unknown limit " + itos(p_limit) + ".");
