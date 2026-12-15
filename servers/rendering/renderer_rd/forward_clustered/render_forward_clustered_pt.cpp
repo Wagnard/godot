@@ -1466,6 +1466,7 @@ bool RenderForwardClusteredPT::setup_raytracing_for_shader_baker() {
 	}
 	if (_transparent_pass_traces_shadows()) {
 		scene_shader.enable_rt_shadows_shader_group(true);
+		scene_shader.enable_rt_shadows_separate_specular_shader_group(true);
 	}
 	// The effects made at their first use under the path tracer: their ShaderRD versions exist only once made, and the
 	// baker bakes the versions that exist. NRD's passes are SPIR-V of its own, not ShaderRD: the baker takes them from

@@ -70,6 +70,10 @@ public:
 		SHADER_GROUP_ADVANCED_VOXEL_GI, // The depth pre-pass writing VoxelGI's buffers.
 		SHADER_GROUP_ADVANCED_MATERIAL, // The material pass (GI / lightmap bakes, the path tracer's cards' RR guides). On demand.
 		SHADER_GROUP_ADVANCED_SDF, // SDFGI's voxelization pass.
+		// RT_SHADOWS with separate specular: only raster's opaque pass draws it, for the materials that write LIGHT_VERTEX
+		// (ShaderData::traces_opaque_shadows()). Compiled and baked for those only.
+		SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR,
+		SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR_OPACITY_MICROMAPS,
 	};
 
 	// The features of the advanced passes, each compiled for every material once a view uses it (upstream's model, "Reducing
@@ -155,7 +159,9 @@ public:
 		PIPELINE_COLOR_PASS_FLAG_LIGHTMAP = 1 << 2,
 		PIPELINE_COLOR_PASS_FLAG_MULTIVIEW = 1 << 3,
 		PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS = 1 << 4,
-		PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS = 1 << 5, // Transparent pass only: never with SEPARATE_SPECULAR or MULTIVIEW. MOTION_VECTORS: the rasterized cards.
+		// Never with MULTIVIEW. The transparent pass (MOTION_VECTORS: the rasterized cards), and raster's opaque pass for the
+		// materials that write LIGHT_VERTEX (ShaderData::traces_opaque_shadows()), the only ones with SEPARATE_SPECULAR.
+		PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS = 1 << 5,
 		PIPELINE_COLOR_PASS_FLAG_OIT = 1 << 6, // Only combines with TRANSPARENT (+ LIGHTMAP/MULTIVIEW).
 		PIPELINE_COLOR_PASS_FLAG_OPTIONS = 7,
 		PIPELINE_COLOR_PASS_FLAG_COMBINATIONS = 1 << PIPELINE_COLOR_PASS_FLAG_OPTIONS,
@@ -383,6 +389,7 @@ public:
 		SpecularMode specular_mode = SPECULAR_SCHLICK_GGX;
 		bool uses_vertex = false;
 		bool uses_position = false;
+		bool uses_light_vertex = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;
 		bool uses_screen_texture = false;
@@ -608,6 +615,11 @@ public:
 		// A surface of this material can be drawn by the path tracer's transparent pass: its on-demand RT shadow group is
 		// compiled (now if a view traces already, else once one does). Never waits. True the first time.
 		bool request_rt_shadows_groups();
+		// Viewport.ray_traced_shadows traces the opaque surfaces' shadows from the depth buffer, so from the drawn point: a
+		// material that lights another one (LIGHT_VERTEX) traces its own in the opaque pass, as the transparent surfaces do.
+		_FORCE_INLINE_ bool traces_opaque_shadows() const {
+			return uses_light_vertex && !unshaded;
+		}
 		// Its surfaces can be drawn with a lightmap / by the material pass: those on-demand advanced groups are compiled for
 		// it (now if enabled, else once they are). Never waits.
 		void request_advanced_groups(bool p_lightmap, bool p_material);
@@ -696,6 +708,8 @@ public:
 	// p_for_baking: the shader baker's, both groups (with and without opacity micromaps), whatever this device has.
 	void enable_rt_shadows_shader_group(bool p_for_baking = false);
 	bool is_rt_shadows_shader_group_enabled() const;
+	// The same with separate specular, for raster's opaque pass (ShaderData::traces_opaque_shadows()).
+	void enable_rt_shadows_separate_specular_shader_group(bool p_for_baking = false);
 	// The path tracer's vertex capture: compiled for every material once it is on. Needs vertex pipeline stores.
 	void enable_rt_capture_shader_group();
 	bool is_rt_capture_shader_group_enabled() const;

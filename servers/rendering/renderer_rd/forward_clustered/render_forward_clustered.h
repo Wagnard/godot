@@ -284,7 +284,9 @@ protected:
 		COLOR_PASS_FLAG_SEPARATE_SPECULAR = 1 << 1,
 		COLOR_PASS_FLAG_MULTIVIEW = 1 << 2,
 		COLOR_PASS_FLAG_MOTION_VECTORS = 1 << 3,
-		COLOR_PASS_FLAG_RT_SHADOWS = 1 << 4, // The path tracer's transparent pass, with rt_shadow_tlas.
+		// With rt_shadow_tlas: the transparent pass of a view that traces, and raster's opaque pass for the surfaces of
+		// GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS.
+		COLOR_PASS_FLAG_RT_SHADOWS = 1 << 4,
 		COLOR_PASS_FLAG_OIT = 1 << 5,
 	};
 
@@ -318,6 +320,14 @@ protected:
 		// A view with a temporal resolve: the surfaces of render_mode draw_after_upscaler are left out of this pass, drawn
 		// after the resolve instead (_render_after_temporal_resolve()).
 		bool exclude_after_upscaler = false;
+		// The opaque pass of a view with a traced shadow mask draws the surfaces that trace their own shadows
+		// (GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS) apart, with COLOR_PASS_FLAG_RT_SHADOWS.
+		enum OpaqueShadowTracers {
+			OPAQUE_SHADOW_TRACERS_INCLUDE,
+			OPAQUE_SHADOW_TRACERS_EXCLUDE,
+			OPAQUE_SHADOW_TRACERS_ONLY,
+		};
+		OpaqueShadowTracers opaque_shadow_tracers = OPAQUE_SHADOW_TRACERS_INCLUDE;
 		Vector2 uv_offset;
 		float lod_distance_multiplier = 0.0;
 		float screen_mesh_lod_threshold = 0.0;
@@ -704,6 +714,7 @@ protected:
 		bool used_sss = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+		bool used_opaque_shadow_tracers = false;
 
 		struct ShadowPass {
 			uint32_t element_from;
@@ -778,7 +789,8 @@ protected:
 	// p_normal_roughness: the depth pre-pass' normal and roughness (normal_roughness_buffer).
 	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) { return RID(); }
 	// The transparent pass of a view whose mask was traced this frame traces its shadows through the same TLAS (the
-	// USE_RT_SHADOWS variants, as the path tracer's transparent pass): sets rt_shadow_tlas and its buffers for
+	// USE_RT_SHADOWS variants, as the path tracer's transparent pass), and so do the opaque surfaces the mask is wrong for
+	// (GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS): sets rt_shadow_tlas and its buffers for
 	// _setup_render_pass_uniform_set() and returns the alpha test's texture set (RT_SHADOW_TEXTURES_UNIFORM_SET), or an
 	// invalid RID to read the shadow maps.
 	virtual RID _raster_rt_transparent_shadows_setup(const LocalVector<RID> *&r_buffer_dependencies) {
@@ -868,6 +880,7 @@ protected:
 			USED_DEPTH_TEXTURE = 1 << 3,
 			USED_LIGHTMAP = 1 << 4,
 			USED_OPAQUE_STENCIL = 1 << 5,
+			USED_OPAQUE_SHADOW_TRACERS = 1 << 6,
 		};
 
 		uint32_t from_instance = 0;
@@ -970,6 +983,8 @@ protected:
 			// With FLAG_PASS_ALPHA: ShaderData::uses_alpha_pass_for_alpha_antialiasing_only(). Set only when
 			// rendering/anti_aliasing/quality/material_alpha_antialiasing is not "Always".
 			FLAG_ALPHA_ANTIALIASING_ONLY = 1048576,
+			// ShaderData::traces_opaque_shadows().
+			FLAG_TRACES_OPAQUE_SHADOWS = 2097152,
 		};
 
 		union {

@@ -492,6 +492,13 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			continue;
 		}
 
+		if constexpr (p_pass_mode == PASS_MODE_COLOR) {
+			if (p_params->opaque_shadow_tracers != RenderListParameters::OPAQUE_SHADOW_TRACERS_INCLUDE &&
+					bool(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS) != (p_params->opaque_shadow_tracers == RenderListParameters::OPAQUE_SHADOW_TRACERS_ONLY)) {
+				continue;
+			}
+		}
+
 		if (surf->owner->instance_count == 0) {
 			continue;
 		}
@@ -877,6 +884,11 @@ void RenderForwardClustered::_render_list(RenderingDevice::DrawListID p_draw_lis
 				// The path tracer's rasterized cards, shadowed by rays, with their motion vectors.
 				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_TRANSPARENT | COLOR_PASS_FLAG_MOTION_VECTORS | COLOR_PASS_FLAG_RT_SHADOWS);
 				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_TRANSPARENT | COLOR_PASS_FLAG_OIT);
+				// The opaque surfaces that trace their own shadows (OPAQUE_SHADOW_TRACERS_ONLY).
+				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_RT_SHADOWS);
+				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_RT_SHADOWS | COLOR_PASS_FLAG_MOTION_VECTORS);
+				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_RT_SHADOWS | COLOR_PASS_FLAG_SEPARATE_SPECULAR);
+				VALID_FLAG_COMBINATION(COLOR_PASS_FLAG_RT_SHADOWS | COLOR_PASS_FLAG_SEPARATE_SPECULAR | COLOR_PASS_FLAG_MOTION_VECTORS);
 				default: {
 					ERR_FAIL_MSG("Invalid color pass flag combination " + itos(p_params->color_pass_flags));
 				}
@@ -1932,6 +1944,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		scene_state.used_depth_texture = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
+		scene_state.used_opaque_shadow_tracers = false;
 	}
 
 	Plane near_plane = Plane(-p_render_data->scene_data->cam_transform.basis.get_column(Vector3::AXIS_Z), p_render_data->scene_data->cam_transform.origin);
@@ -2082,6 +2095,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	scene_state.used_depth_texture = scene_state.used_depth_texture || (used & FillRenderListChunk::USED_DEPTH_TEXTURE);
 	scene_state.used_lightmap = scene_state.used_lightmap || (used & FillRenderListChunk::USED_LIGHTMAP);
 	scene_state.used_opaque_stencil = scene_state.used_opaque_stencil || (used & FillRenderListChunk::USED_OPAQUE_STENCIL);
+	scene_state.used_opaque_shadow_tracers = scene_state.used_opaque_shadow_tracers || (used & FillRenderListChunk::USED_OPAQUE_SHADOW_TRACERS);
 
 	if (render_list_split_stats.enabled) {
 		render_list_split_stats.fill_usec += OS::get_singleton()->get_ticks_usec() - begin_usec;
@@ -2451,6 +2465,9 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 				}
 				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL) && !force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
 					p_chunk.used |= FillRenderListChunk::USED_OPAQUE_STENCIL;
+				}
+				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS) && !force_alpha && (pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+					p_chunk.used |= FillRenderListChunk::USED_OPAQUE_SHADOW_TRACERS;
 				}
 			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP || p_pass_mode == PASS_MODE_SHADOW_CUBE) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
@@ -3711,6 +3728,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// transparent materials (ShaderData::request_rt_shadows_groups()) and their pipelines.
 		scene_shader.enable_rt_shadows_shader_group();
 		global_pipeline_data_required.use_rt_shadows = true;
+		if (global_pipeline_data_required.use_separate_specular) {
+			scene_shader.enable_rt_shadows_separate_specular_shader_group();
+		}
 	}
 
 	// Update the compiled pipelines if any of the requirements have changed.
@@ -3928,6 +3948,27 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
+	// The traced shadow mask holds the shadow of the point the depth buffer gives. The surfaces that light another point
+	// (LIGHT_VERTEX) are drawn after the others of their list, with the shadows they trace themselves through the same TLAS, as
+	// the transparent pass below.
+	const LocalVector<RID> *opaque_rt_shadow_buffer_dependencies = nullptr;
+	RID opaque_rt_shadow_texture_set;
+	if (scene_state.used_opaque_shadow_tracers && raster_rt_shadow_mask.is_valid() && !is_multiview) {
+		opaque_rt_shadow_texture_set = _raster_rt_transparent_shadows_setup(opaque_rt_shadow_buffer_dependencies);
+	}
+	const RID opaque_rt_shadow_tlas = rt_shadow_tlas;
+	rt_shadow_tlas = RID(); // Only in the set of those surfaces.
+	auto render_opaque_shadow_tracers = [&](RenderListType p_render_list, RenderListParameters p_params, RID p_framebuffer, const Rect2 &p_region) {
+		rt_shadow_tlas = opaque_rt_shadow_tlas;
+		p_params.render_pass_uniform_set = _setup_render_pass_uniform_set(p_render_list, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
+		rt_shadow_tlas = RID();
+		p_params.color_pass_flags |= COLOR_PASS_FLAG_RT_SHADOWS;
+		p_params.opaque_shadow_tracers = RenderListParameters::OPAQUE_SHADOW_TRACERS_ONLY;
+		p_params.rt_shadow_texture_uniform_set = opaque_rt_shadow_texture_set;
+		p_params.buffer_dependencies = opaque_rt_shadow_buffer_dependencies;
+		_render_list_with_draw_list(&p_params, p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_region);
+	};
+
 	{
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
@@ -3949,7 +3990,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			if (opaque_rt_shadow_texture_set.is_valid()) {
+				render_list_params.opaque_shadow_tracers = RenderListParameters::OPAQUE_SHADOW_TRACERS_EXCLUDE;
+			}
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
+			if (opaque_rt_shadow_texture_set.is_valid()) {
+				render_opaque_shadow_tracers(RENDER_LIST_OPAQUE, render_list_params, opaque_framebuffer, p_render_data->render_region);
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -3975,11 +4022,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
 			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			if (opaque_rt_shadow_texture_set.is_valid()) {
+				render_list_params.opaque_shadow_tracers = RenderListParameters::OPAQUE_SHADOW_TRACERS_EXCLUDE;
+			}
 			_render_list_with_draw_list(&render_list_params, color_framebuffer);
+			if (opaque_rt_shadow_texture_set.is_valid()) {
+				render_opaque_shadow_tracers(RENDER_LIST_MOTION, render_list_params, color_framebuffer, Rect2());
+			}
 
 			RD::get_singleton()->draw_command_end_label();
 		}
 	}
+	rt_shadow_geometry_buffer = RID();
+	rt_shadow_material_buffer = RID();
 
 	{
 		if (ce_post_opaque_resolved_color) {
@@ -6464,8 +6519,8 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(light_cascades);
 	}
 
-	if (p_render_list == RENDER_LIST_ALPHA && rt_shadow_tlas.is_valid()) {
-		// The USE_RT_SHADOWS variants' TLAS, which the other variants do not declare.
+	if (rt_shadow_tlas.is_valid()) {
+		// The USE_RT_SHADOWS variants' TLAS, which the other variants do not declare: set by the caller for their sets only.
 		RD::Uniform u;
 		u.binding = 39;
 		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
@@ -6881,6 +6936,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 
 	if (p_material->shader_data->stencil_enabled) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL;
+	}
+
+	if (p_material->shader_data->traces_opaque_shadows()) {
+		flags |= GeometryInstanceSurfaceDataCache::FLAG_TRACES_OPAQUE_SHADOWS;
 	}
 
 	if (p_material->shader_data->blend_mode == SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT) {
@@ -7696,6 +7755,14 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 				const uint32_t separate_specular_iterations = p_global.use_separate_specular ? 2 : 1;
 				const uint32_t motion_vectors_iterations = p_global.use_motion_vectors ? 2 : 1;
 				uint32_t base_color_pass_flags = pipeline_key.color_pass_flags;
+				// The opaque surfaces that trace their own shadows in a view with a traced shadow mask (OPAQUE_SHADOW_TRACERS_ONLY):
+				// the opaque passes' pipelines once more, with RT shadows.
+				const bool opaque_shadow_tracer = !alpha && !multiview && raster_rt_shadows_enabled && p_surface.shader->traces_opaque_shadows() && p_global.use_rt_shadows && scene_shader.is_rt_shadows_shader_group_enabled();
+				if (opaque_shadow_tracer) {
+					SceneShaderForwardClustered::ShaderData::PipelineKey tracer_key = pipeline_key;
+					tracer_key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS;
+					_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, tracer_key, r_pipeline_pairs);
+				}
 				for (uint32_t separate_specular = 0; separate_specular < separate_specular_iterations; separate_specular++) {
 					for (uint32_t motion_vectors = 0; motion_vectors < motion_vectors_iterations; motion_vectors++) {
 						if (!separate_specular && !motion_vectors) {
@@ -7715,6 +7782,12 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 
 						pipeline_key.framebuffer_format_id = _get_color_framebuffer_format_for_pipeline(buffers_color_format, buffers_can_be_storage, RD::TextureSamples(p_global.texture_samples), separate_specular, motion_vectors, view_count);
 						_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
+
+						if (opaque_shadow_tracer) {
+							SceneShaderForwardClustered::ShaderData::PipelineKey tracer_key = pipeline_key;
+							tracer_key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS;
+							_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, tracer_key, r_pipeline_pairs);
+						}
 					}
 				}
 			}

@@ -68,6 +68,7 @@ private:
 	// permutations only for the passes it can be drawn in (FMaterialShaderType::ShouldCompilePermutation()). Enabling
 	// such a group (enable_group()) compiles it for the versions that asked; a version asking later compiles it then.
 	uint64_t on_demand_groups = 0;
+	uint64_t bake_on_request_groups = 0;
 
 	Vector<RD::PipelineImmutableSampler> immutable_samplers;
 	Vector<uint64_t> dynamic_buffers;
@@ -264,9 +265,12 @@ public:
 	void enable_group(int p_group);
 	bool is_group_enabled(int p_group) const;
 	// An on-demand group is compiled only for the versions that ask for it (version_request_group()), once it is enabled.
-	// Set before any version is created.
-	void set_group_on_demand(int p_group, bool p_on_demand);
+	// Set before any version is created. The shader baker bakes it for every version, which may ask for it only at run time;
+	// with p_bake_on_request, for those that asked only: for a group asked for as soon as the version has its code.
+	void set_group_on_demand(int p_group, bool p_on_demand, bool p_bake_on_request = false);
 	bool is_group_on_demand(int p_group) const;
+	// Whether the shader baker bakes the group for this version.
+	bool version_is_group_baked(RID p_version, int p_group);
 	// The version asks for an on-demand group: compiled now (in the background) if the group is enabled, otherwise when it
 	// is. Never waits. Its variants are placeholders until then. Returns true the first time.
 	bool version_request_group(RID p_version, int p_group);

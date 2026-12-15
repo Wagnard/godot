@@ -1078,12 +1078,21 @@ bool ShaderRD::is_group_enabled(int p_group) const {
 	return group_enabled[p_group];
 }
 
-void ShaderRD::set_group_on_demand(int p_group, bool p_on_demand) {
+void ShaderRD::set_group_on_demand(int p_group, bool p_on_demand, bool p_bake_on_request) {
 	ERR_FAIL_COND(version_owner.get_rid_count() > 0); // Versions exist.
 	ERR_FAIL_INDEX(p_group, group_enabled.size());
 	ERR_FAIL_COND(p_group >= 64);
 	const uint64_t group_bit = uint64_t(1) << p_group;
 	on_demand_groups = p_on_demand ? (on_demand_groups | group_bit) : (on_demand_groups & ~group_bit);
+	bake_on_request_groups = p_on_demand && p_bake_on_request ? (bake_on_request_groups | group_bit) : (bake_on_request_groups & ~group_bit);
+}
+
+bool ShaderRD::version_is_group_baked(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
+	if (bake_on_request_groups & (uint64_t(1) << p_group)) {
+		return version_is_group_enabled(p_version, p_group);
+	}
+	return group_enabled[p_group];
 }
 
 bool ShaderRD::is_group_on_demand(int p_group) const {

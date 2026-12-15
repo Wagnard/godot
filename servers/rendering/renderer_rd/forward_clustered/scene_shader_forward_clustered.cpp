@@ -117,6 +117,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	fog_disabled = false;
 	uses_vertex = false;
 	uses_position = false;
+	uses_light_vertex = false;
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
@@ -211,6 +212,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["SSS_STRENGTH"] = &uses_sss;
 	actions.usage_flag_pointers["SSS_TRANSMITTANCE_DEPTH"] = &uses_transmittance;
 
+	actions.usage_flag_pointers["LIGHT_VERTEX"] = &uses_light_vertex;
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
 	actions.usage_flag_pointers["SCENE_DEPTH"] = &uses_scene_depth;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
@@ -348,6 +350,16 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+
+	if (traces_opaque_shadows() && (!uses_alpha_pass() || uses_alpha_pass_for_alpha_antialiasing_only())) {
+		// Compiled once a raster view traces its shadows. Asked for here, with the code, for the shader baker, which bakes
+		// the separate specular ones for the materials that asked only: both, a player's device may have opacity micromaps
+		// or not.
+		request_rt_shadows_groups();
+		ShaderRD &shader_rd = SceneShaderForwardClustered::singleton->shader;
+		shader_rd.version_request_group(version, SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR);
+		shader_rd.version_request_group(version, SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR_OPACITY_MICROMAPS);
+	}
 
 	// render_mode draw_after_upscaler. After the temporal resolve there is no depth buffer at its resolution (the scene's
 	// is the internal one), nor lights, GI or screen copies at that resolution: only an unshaded surface drawn without
@@ -1068,9 +1080,9 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 				bool oit_valid = !(i & (SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR | SHADER_COLOR_PASS_FLAG_MOTION_VECTORS | SHADER_COLOR_PASS_FLAG_RT_SHADOWS | SHADER_COLOR_PASS_FLAG_RT_OPACITY_MICROMAPS));
 				group = !oit_valid ? SHADER_GROUP_OIT_UNUSED : (multiview_group ? SHADER_GROUP_OIT_MULTIVIEW : SHADER_GROUP_OIT);
 			} else if (i & SHADER_COLOR_PASS_FLAG_RT_OPACITY_MICROMAPS) {
-				group = SHADER_GROUP_RT_SHADOWS_OPACITY_MICROMAPS;
+				group = (i & SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR_OPACITY_MICROMAPS : SHADER_GROUP_RT_SHADOWS_OPACITY_MICROMAPS;
 			} else if (i & SHADER_COLOR_PASS_FLAG_RT_SHADOWS) {
-				group = SHADER_GROUP_RT_SHADOWS;
+				group = (i & SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR : SHADER_GROUP_RT_SHADOWS;
 			} else if (advanced_group && multiview_group) {
 				group = SHADER_GROUP_ADVANCED_MULTIVIEW;
 			} else if (i & SHADER_COLOR_PASS_FLAG_LIGHTMAP) {
@@ -1108,6 +1120,9 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 			shader.set_group_on_demand(SHADER_GROUP_RT_SHADOWS, true);
 			shader.set_group_on_demand(SHADER_GROUP_RT_SHADOWS_OPACITY_MICROMAPS, true);
 		}
+		// ShaderData::traces_opaque_shadows().
+		shader.set_group_on_demand(SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR, true, true);
+		shader.set_group_on_demand(SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR_OPACITY_MICROMAPS, true, true);
 
 		// The lightmap and material pass variants, per material (AdvancedFeature).
 		advanced_groups_split = OS::get_singleton()->get_environment("GODOT_ADVANCED_GROUPS_SPLIT") != "0";
@@ -1116,9 +1131,9 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 			shader.set_group_on_demand(SHADER_GROUP_ADVANCED_MATERIAL, true);
 		}
 
-		// The transparent pass of the path tracer has no separate specular or multiview. Its motion vectors are the rasterized
-		// cards' (pathtracing_rasterized), drawn first.
-		const uint32_t rt_shadows_unused = SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR | SHADER_COLOR_PASS_FLAG_MULTIVIEW;
+		// No multiview view traces its shadows. The path tracer's transparent pass has no separate specular, raster's opaque
+		// pass can; its motion vectors are the rasterized cards' (pathtracing_rasterized), drawn first.
+		const uint32_t rt_shadows_unused = SHADER_COLOR_PASS_FLAG_MULTIVIEW;
 		for (int i = 0; i < SHADER_COLOR_PASS_FLAG_COUNT; i++) {
 			const bool rt_shadows = i & SHADER_COLOR_PASS_FLAG_RT_SHADOWS;
 			if ((rt_shadows && (i & rt_shadows_unused)) || (!rt_shadows && (i & SHADER_COLOR_PASS_FLAG_RT_OPACITY_MICROMAPS))) {
@@ -1549,6 +1564,19 @@ void SceneShaderForwardClustered::enable_rt_shadows_shader_group(bool p_for_baki
 	}
 	shader.enable_group(group);
 	default_shader_rt_shadows_rd = default_material_shader_ptr->get_shader_variant(PIPELINE_VERSION_COLOR_PASS, PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS, false);
+}
+
+void SceneShaderForwardClustered::enable_rt_shadows_separate_specular_shader_group(bool p_for_baking) {
+	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		return;
+	}
+	// As enable_rt_shadows_shader_group().
+	if (rt_shadows_opacity_micromaps || p_for_baking) {
+		shader.enable_group(SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR_OPACITY_MICROMAPS);
+	}
+	if (!rt_shadows_opacity_micromaps || p_for_baking) {
+		shader.enable_group(SHADER_GROUP_RT_SHADOWS_SEPARATE_SPECULAR);
+	}
 }
 
 bool SceneShaderForwardClustered::is_rt_shadows_shader_group_enabled() const {
