@@ -7746,26 +7746,35 @@ bool RenderingDeviceDriverD3D12::raytracing_pipeline_get_shader_group_handles(Ra
 
 // ----- COMMANDS -----
 
-void RenderingDeviceDriverD3D12::command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
+void RenderingDeviceDriverD3D12::_command_build_blas(CommandBufferID p_cmd_buffer, const AccelerationStructureInfo *p_acceleration_structure_info, BufferID p_scratch_buffer, uint64_t p_scratch_offset, bool p_update) {
 	CommandBufferInfo *cmd_buffer_info = (CommandBufferInfo *)p_cmd_buffer.id;
-
-	AccelerationStructureInfo *acceleration_structure_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
 	const BufferInfo *scratch_buffer_info = (const BufferInfo *)p_scratch_buffer.id;
 
+	// A copy: the render graph may record two builds of one structure in a frame, on two threads.
+	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc = p_acceleration_structure_info->build_desc;
 	DEV_ASSERT(p_scratch_offset % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT == 0);
-	acceleration_structure_info->build_desc.ScratchAccelerationStructureData = scratch_buffer_info->gpu_virtual_address + p_scratch_offset;
+	build_desc.ScratchAccelerationStructureData = scratch_buffer_info->gpu_virtual_address + p_scratch_offset;
+	if (p_update) {
+		// A refit in place: the structure is its own source.
+		build_desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+		build_desc.SourceAccelerationStructureData = build_desc.DestAccelerationStructureData;
+	}
 
 	if (!barrier_capabilities.enhanced_barriers_supported) {
-		for (BufferInfo *input_buffer_info : acceleration_structure_info->input_buffer_infos) {
+		for (BufferInfo *input_buffer_info : p_acceleration_structure_info->input_buffer_infos) {
 			_resource_transition_batch(cmd_buffer_info, input_buffer_info, 0, 1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		}
 
-		BufferInfo *acceleration_structure_buffer_info = (BufferInfo *)acceleration_structure_info->buffer.id;
+		BufferInfo *acceleration_structure_buffer_info = (BufferInfo *)p_acceleration_structure_info->buffer.id;
 		_resource_transition_batch(cmd_buffer_info, acceleration_structure_buffer_info, 0, 1, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
 		_resource_transitions_flush(cmd_buffer_info);
 	}
 
-	cmd_buffer_info->cmd_list_4->BuildRaytracingAccelerationStructure(&acceleration_structure_info->build_desc, 0, nullptr);
+	cmd_buffer_info->cmd_list_4->BuildRaytracingAccelerationStructure(&build_desc, 0, nullptr);
+}
+
+void RenderingDeviceDriverD3D12::command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
+	_command_build_blas(p_cmd_buffer, (const AccelerationStructureInfo *)p_acceleration_structure.id, p_scratch_buffer, p_scratch_offset, false);
 }
 
 void RenderingDeviceDriverD3D12::command_build_opacity_micromap(CommandBufferID p_cmd_buffer, AccelerationStructureID p_opacity_micromap, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
@@ -7774,28 +7783,23 @@ void RenderingDeviceDriverD3D12::command_build_opacity_micromap(CommandBufferID 
 }
 
 void RenderingDeviceDriverD3D12::command_update_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
-	AccelerationStructureInfo *acceleration_structure_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
+	const AccelerationStructureInfo *acceleration_structure_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 	ERR_FAIL_COND_MSG(!(acceleration_structure_info->build_desc.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE), "A BLAS can only be refitted if it was created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.");
-
-	// A refit in place: the structure is its own source.
-	acceleration_structure_info->build_desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-	acceleration_structure_info->build_desc.SourceAccelerationStructureData = acceleration_structure_info->build_desc.DestAccelerationStructureData;
-	command_build_blas(p_cmd_buffer, p_acceleration_structure, p_scratch_buffer, p_scratch_offset);
-	acceleration_structure_info->build_desc.Inputs.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-	acceleration_structure_info->build_desc.SourceAccelerationStructureData = 0;
+	_command_build_blas(p_cmd_buffer, acceleration_structure_info, p_scratch_buffer, p_scratch_offset, true);
 }
 
 void RenderingDeviceDriverD3D12::command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) {
 	CommandBufferInfo *cmd_buffer_info = (CommandBufferInfo *)p_cmd_buffer.id;
 
-	AccelerationStructureInfo *acceleration_structure_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
+	const AccelerationStructureInfo *acceleration_structure_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 	const BufferInfo *scratch_buffer_info = (const BufferInfo *)p_scratch_buffer.id;
 	const BufferInfo *instance_buffer_info = (const BufferInfo *)p_instance_buffer.id;
 
-	acceleration_structure_info->build_desc.Inputs.NumDescs = p_instance_count;
-	acceleration_structure_info->build_desc.Inputs.InstanceDescs = instance_buffer_info->gpu_virtual_address + p_instance_offset;
+	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc = acceleration_structure_info->build_desc; // A copy, as in _command_build_blas().
+	build_desc.Inputs.NumDescs = p_instance_count;
+	build_desc.Inputs.InstanceDescs = instance_buffer_info->gpu_virtual_address + p_instance_offset;
 	DEV_ASSERT(p_scratch_offset % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT == 0);
-	acceleration_structure_info->build_desc.ScratchAccelerationStructureData = scratch_buffer_info->gpu_virtual_address + p_scratch_offset;
+	build_desc.ScratchAccelerationStructureData = scratch_buffer_info->gpu_virtual_address + p_scratch_offset;
 
 	if (!barrier_capabilities.enhanced_barriers_supported) {
 		for (uint32_t i = 0; i < p_blases.size(); i++) {
@@ -7811,7 +7815,7 @@ void RenderingDeviceDriverD3D12::command_build_tlas(CommandBufferID p_cmd_buffer
 		_resource_transitions_flush(cmd_buffer_info);
 	}
 
-	cmd_buffer_info->cmd_list_4->BuildRaytracingAccelerationStructure(&acceleration_structure_info->build_desc, 0, nullptr);
+	cmd_buffer_info->cmd_list_4->BuildRaytracingAccelerationStructure(&build_desc, 0, nullptr);
 
 	if (!barrier_capabilities.enhanced_barriers_supported) {
 		// Legacy barriers: the DXR samples' UAV barrier on the TLAS itself (a NULL UAV barrier did not order the next

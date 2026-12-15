@@ -7632,54 +7632,55 @@ VkStridedDeviceAddressRegionKHR RenderingDeviceDriverVulkan::_sbt_to_vk_strided_
 void RenderingDeviceDriverVulkan::command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
 #if VULKAN_RAYTRACING_ENABLED
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
+	const AccelerationStructureInfo *accel_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 
-	VkAccelerationStructureBuildGeometryInfoKHR *build_info = &accel_info->build_info;
-	build_info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	build_info->srcAccelerationStructure = VK_NULL_HANDLE;
-	build_info->dstAccelerationStructure = accel_info->vk_acceleration_structure;
+	// A copy: the render graph may record two builds of one structure in a frame, on two threads.
+	VkAccelerationStructureBuildGeometryInfoKHR build_info = accel_info->build_info;
+	build_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	build_info.srcAccelerationStructure = VK_NULL_HANDLE;
+	build_info.dstAccelerationStructure = accel_info->vk_acceleration_structure;
 	// The scratch size includes the alignment: the address is aligned up within the range given.
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer) + p_scratch_offset;
-	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
+	build_info.scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
 	if (_log_acceleration_structures()) {
 		print_line("RT AS build 0x" + String::num_uint64(accel_info->cached_device_address, 16));
 	}
 
-	vkCmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
+	vkCmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, &build_info, &range_infos);
 #endif
 }
 
 void RenderingDeviceDriverVulkan::command_update_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
 #if VULKAN_RAYTRACING_ENABLED
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
+	const AccelerationStructureInfo *accel_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 
-	VkAccelerationStructureBuildGeometryInfoKHR *build_info = &accel_info->build_info;
-	build_info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+	VkAccelerationStructureBuildGeometryInfoKHR build_info = accel_info->build_info; // A copy, as in command_build_blas().
+	build_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
 	if (_log_acceleration_structures()) {
 		print_line("RT AS refit 0x" + String::num_uint64(accel_info->cached_device_address, 16));
 	}
-	build_info->srcAccelerationStructure = accel_info->vk_acceleration_structure;
-	build_info->dstAccelerationStructure = accel_info->vk_acceleration_structure;
+	build_info.srcAccelerationStructure = accel_info->vk_acceleration_structure;
+	build_info.dstAccelerationStructure = accel_info->vk_acceleration_structure;
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer) + p_scratch_offset;
-	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
+	build_info.scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
 
-	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
+	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, &build_info, &range_infos);
 #endif
 }
 
 void RenderingDeviceDriverVulkan::command_build_opacity_micromap(CommandBufferID p_cmd_buffer, AccelerationStructureID p_opacity_micromap, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {
 #if VULKAN_RAYTRACING_ENABLED
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_opacity_micromap.id;
+	const AccelerationStructureInfo *accel_info = (const AccelerationStructureInfo *)p_opacity_micromap.id;
 
-	VkMicromapBuildInfoEXT *build_info = &accel_info->micromap_build_info;
+	VkMicromapBuildInfoEXT build_info = accel_info->micromap_build_info; // A copy, as in command_build_blas().
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer) + p_scratch_offset;
-	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
+	build_info.scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
 	// The graph's barriers name the acceleration structure build stage and accesses, which do not cover the micromap
 	// build's (VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT, MICROMAP_READ/WRITE: synchronization2 only). All commands
@@ -7690,7 +7691,7 @@ void RenderingDeviceDriverVulkan::command_build_opacity_micromap(CommandBufferID
 	memory_barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 	memory_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
-	device_functions.CmdBuildMicromapsEXT(command_buffer->vk_command_buffer, 1, build_info);
+	device_functions.CmdBuildMicromapsEXT(command_buffer->vk_command_buffer, 1, &build_info);
 	vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
 #endif
 }
@@ -7698,18 +7699,22 @@ void RenderingDeviceDriverVulkan::command_build_opacity_micromap(CommandBufferID
 void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) {
 #if VULKAN_RAYTRACING_ENABLED
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
+	const AccelerationStructureInfo *accel_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 
-	accel_info->geometries[0].geometry.instances.data.deviceAddress = buffer_get_device_address(p_instance_buffer) + p_instance_offset;
-	accel_info->range_infos[0].primitiveCount = p_instance_count;
+	// Copies, as in command_build_blas().
+	VkAccelerationStructureGeometryKHR geometry = accel_info->geometries[0];
+	geometry.geometry.instances.data.deviceAddress = buffer_get_device_address(p_instance_buffer) + p_instance_offset;
+	VkAccelerationStructureBuildRangeInfoKHR range_info = accel_info->range_infos[0];
+	range_info.primitiveCount = p_instance_count;
 
-	VkAccelerationStructureBuildGeometryInfoKHR *build_info = &accel_info->build_info;
+	VkAccelerationStructureBuildGeometryInfoKHR build_info = accel_info->build_info;
+	build_info.pGeometries = &geometry;
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer) + p_scratch_offset;
-	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
+	build_info.scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
-	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
+	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = &range_info;
 
-	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
+	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, &build_info, &range_infos);
 #endif
 }
 

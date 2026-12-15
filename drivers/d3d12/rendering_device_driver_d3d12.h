@@ -1009,6 +1009,7 @@ private:
 	};
 
 	bool _acceleration_structure_create(AccelerationStructureInfo *r_acceleration_structure_info);
+	void _command_build_blas(CommandBufferID p_cmd_buffer, const AccelerationStructureInfo *p_acceleration_structure_info, BufferID p_scratch_buffer, uint64_t p_scratch_offset, bool p_update);
 
 public:
 	virtual AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) override final;
