@@ -149,6 +149,9 @@ static String _raygen_variant_preamble(uint32_t p_variant_mask) {
 } // namespace
 
 void SceneShaderRaytracing::ShaderData::set_code(const String &p_code) {
+	// The pipelines compiling with the previous code read the members changed below.
+	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+
 	code = p_code;
 
 	if (raygen_version.is_null()) {
@@ -195,7 +198,6 @@ void SceneShaderRaytracing::ShaderData::set_code(const String &p_code) {
 	ubo_offsets.clear();
 	texture_uniforms.clear();
 	_clear_vertex_input_mask_cache();
-	pipeline_hash_map.clear_pipelines();
 }
 
 bool SceneShaderRaytracing::ShaderData::is_animated() const {

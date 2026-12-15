@@ -1540,6 +1540,10 @@ void RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pi
 }
 
 void RendererCanvasRenderRD::CanvasShaderData::set_code(const String &p_code) {
+	// The pipelines compiling with the previous code read the members and the version changed below. Before shader.mutex is
+	// locked: they take it too (get_shader()).
+	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+
 	//compile
 
 	code = p_code;
@@ -1591,8 +1595,6 @@ void RendererCanvasRenderRD::CanvasShaderData::set_code(const String &p_code) {
 
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
-
-	pipeline_hash_map.clear_pipelines();
 
 	if (version.is_null()) {
 		version = canvas_singleton->shader.canvas_shader.version_create(false);

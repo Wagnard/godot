@@ -149,7 +149,13 @@ private:
 	} runlevel_data;
 	ConditionVariable control_cond_var;
 
-	HashMap<Thread::ID, int> thread_ids;
+	// The calling thread's data, if it is a thread of a pool (of this one or of another): set by the thread itself before it
+	// runs anything and never moved, so it needs no lock, even while _add_task() starts a thread.
+	static thread_local ThreadData *caller_thread_data;
+	_FORCE_INLINE_ ThreadData *_get_caller_thread_data() const {
+		return (caller_thread_data && caller_thread_data->pool == this) ? caller_thread_data : nullptr;
+	}
+
 	HashMap<
 			TaskID,
 			Task *,

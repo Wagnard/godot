@@ -69,6 +69,9 @@ static String _shader_debug_name(const String &p_path, const String &p_code) {
 }
 
 void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+	// The pipelines compiling with the previous code read the members and the version changed below.
+	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+
 	//compile
 
 	code = p_code;
@@ -327,7 +330,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	print_line("\n**vertex_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX]);
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
-	pipeline_hash_map.clear_pipelines();
 	{
 		// The surfaces were classified with the previous code; the next instances and mesh loads record them again.
 		MutexLock lock(precompiled_surfaces_mutex);

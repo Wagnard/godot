@@ -61,58 +61,67 @@ private:
 	LocalVector<Pair<uint32_t, RID>> compiled_queue;
 	Mutex compiled_queue_mutex;
 	RBSet<uint32_t> compilation_set;
+	// The pool frees a task only when its ID is waited for, and a task may still use this object after it published its
+	// pipeline: an ID stays in one of these two until its task is over (_add_new_pipelines_to_map(), clear_pipelines()) or
+	// wait_for_pipeline() takes it to wait for it. The tasks whose pipeline is in hash_map are in published_tasks.
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
-	// A compilation runs once, in its task or in the first thread that needs the pipeline before the task starts.
+	LocalVector<WorkerThreadPool::TaskID> published_tasks;
+	uint32_t unfinished_tasks = 0; // Those that may still use this object, whoever waits for them.
+	uint32_t invalidations = 0; // While above zero, compile_pipeline() refuses.
+	// A compilation runs once, in its task or in the first thread that needs the pipeline before the task starts (the task
+	// still has to run then, and does nothing).
 	// Threads wait for the running compilation, never for a queued task: blocking several pool threads on a task still
 	// queued could leave no thread to run it.
 	RBSet<uint32_t> started_compilations;
 	RBSet<uint32_t> running_compilations;
-	// Compiled by the thread that needed them: their task still has to run (and do nothing), so clear_pipelines()
-	// waits for it.
-	RBSet<uint32_t> inline_compilations;
-	ConditionVariable running_compilations_condition; // With local_mutex.
+	ConditionVariable compilations_condition; // With local_mutex: running_compilations or unfinished_tasks shrank.
 	BinaryMutex local_mutex;
 
 	void _compile_task(Key p_key) {
 		const uint32_t key_hash = p_key.hash();
+		bool compile = false;
 		{
 			MutexLock local_lock(local_mutex);
-			if (started_compilations.has(key_hash)) {
-				return; // Compiled by the thread that needed it.
+			if (!started_compilations.has(key_hash)) { // Else compiled by the thread that needed it.
+				started_compilations.insert(key_hash);
+				running_compilations.insert(key_hash);
+				compile = true;
 			}
-			started_compilations.insert(key_hash);
-			running_compilations.insert(key_hash);
 		}
-		_compile_and_finish(p_key, key_hash);
+		if (compile) {
+			_compile_and_finish(p_key, key_hash);
+		}
+
+		// The last use of this object: it may be deleted as soon as the lock is released.
+		MutexLock local_lock(local_mutex);
+		unfinished_tasks--;
+		compilations_condition.notify_all();
 	}
 
 	// Runs once per submitted pipeline (in its task or inline), so it ends the compilation counted by compile_pipeline().
 	void _compile_and_finish(const Key &p_key, uint32_t p_key_hash) {
 		(creation_object->*creation_function)(p_key);
-		{
-			MutexLock local_lock(local_mutex);
-			running_compilations.erase(p_key_hash);
-		}
-		running_compilations_condition.notify_all();
 		pipeline_hash_map_rd_compilations_in_flight.decrement();
+
+		MutexLock local_lock(local_mutex);
+		running_compilations.erase(p_key_hash);
+		compilations_condition.notify_all();
 	}
 
 	// Compiles a submitted pipeline here if its task hasn't started yet, else waits for the running compilation.
-	// Without a key, a task not started yet is waited for instead.
-	void _wait_for_compilation(uint32_t p_key_hash, const Key *p_key) {
+	// Without a key, a task not started yet is waited for instead. Returns false if the pipeline was never submitted.
+	bool _wait_for_compilation(uint32_t p_key_hash, const Key *p_key) {
 		WorkerThreadPool::TaskID task_id_to_wait = WorkerThreadPool::INVALID_TASK_ID;
 		{
 			MutexLock local_lock(local_mutex);
 			if (!compilation_set.has(p_key_hash)) {
-				// The pipeline was never submitted, we can't wait for it.
-				return;
+				return false;
 			}
 
 			if (!started_compilations.has(p_key_hash)) {
 				if (p_key != nullptr) {
 					started_compilations.insert(p_key_hash);
 					running_compilations.insert(p_key_hash);
-					inline_compilations.insert(p_key_hash);
 				} else {
 					HashMap<uint32_t, WorkerThreadPool::TaskID>::Iterator task_it = compilation_tasks.find(p_key_hash);
 					if (task_it != compilation_tasks.end()) {
@@ -122,9 +131,9 @@ private:
 				}
 			} else {
 				while (running_compilations.has(p_key_hash)) {
-					running_compilations_condition.wait(local_lock);
+					compilations_condition.wait(local_lock);
 				}
-				return;
+				return true;
 			}
 		}
 
@@ -133,6 +142,7 @@ private:
 		} else if (task_id_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
 			RenderingCompilationPool::get()->wait_for_task_completion(task_id_to_wait);
 		}
+		return true;
 	}
 
 	bool _add_new_pipelines_to_map() {
@@ -157,12 +167,21 @@ private:
 		{
 			MutexLock local_lock(local_mutex);
 			for (uint32_t hash : hashes_added) {
-				if (inline_compilations.has(hash)) {
-					continue;
-				}
 				HashMap<uint32_t, WorkerThreadPool::TaskID>::Iterator task_it = compilation_tasks.find(hash);
 				if (task_it != compilation_tasks.end()) {
+					published_tasks.push_back(task_it->value);
 					compilation_tasks.remove(task_it);
+				}
+			}
+
+			// Waiting for a completed task returns at once and frees it. One that published its pipeline but is not over yet
+			// (or not started, its pipeline compiled by the thread that needed it) is left for the next call: no stall here.
+			for (uint32_t i = 0; i < published_tasks.size();) {
+				if (RenderingCompilationPool::get()->is_task_completed(published_tasks[i])) {
+					RenderingCompilationPool::get()->wait_for_task_completion(published_tasks[i]);
+					published_tasks.remove_at_unordered(i);
+				} else {
+					i++;
 				}
 			}
 		}
@@ -181,33 +200,75 @@ private:
 		return true;
 	}
 
+	// Until no task or thread compiles for this object any more. Called while compile_pipeline() refuses.
 	void _wait_for_all_pipelines() {
-		thread_local LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
-		tasks_to_wait.clear();
+		LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
 		{
 			MutexLock local_lock(local_mutex);
-			for (KeyValue<uint32_t, WorkerThreadPool::TaskID> key_value : compilation_tasks) {
+			tasks_to_wait = published_tasks;
+			published_tasks.clear();
+			for (const KeyValue<uint32_t, WorkerThreadPool::TaskID> &key_value : compilation_tasks) {
 				tasks_to_wait.push_back(key_value.value);
 			}
+			compilation_tasks.clear();
 		}
 
 		for (WorkerThreadPool::TaskID task_id : tasks_to_wait) {
 			RenderingCompilationPool::get()->wait_for_task_completion(task_id);
 		}
+
+		// The tasks other threads took the ID of (wait_for_pipeline()) and the compilations that run in other threads.
+		MutexLock local_lock(local_mutex);
+		while (unfinished_tasks > 0 || !running_compilations.is_empty()) {
+			compilations_condition.wait(local_lock);
+		}
+	}
+
+	void _begin_invalidation() {
+		MutexLock local_lock(local_mutex);
+		invalidations++;
+	}
+
+	void _end_invalidation() {
+		MutexLock local_lock(local_mutex);
+		invalidations--;
 	}
 
 public:
+	// Deletes the pipelines, as clear_pipelines(), then refuses new compilations for its lifetime. For the code that
+	// changes what the creation function reads (a shader's set_code()): hold one from before the first change to after the
+	// last. Meshes loading in other threads ask for pipelines meanwhile: theirs are compiled when they are needed instead.
+	class Invalidation {
+		PipelineHashMapRD &pipelines;
+
+	public:
+		explicit Invalidation(PipelineHashMapRD &p_pipelines) :
+				pipelines(p_pipelines) {
+			pipelines._begin_invalidation();
+			pipelines.clear_pipelines();
+		}
+		~Invalidation() {
+			pipelines._end_invalidation();
+		}
+
+		Invalidation(const Invalidation &) = delete;
+		Invalidation &operator=(const Invalidation &) = delete;
+	};
+
 	void add_compiled_pipeline(uint32_t p_hash, RID p_pipeline) {
 		compiled_queue_mutex.lock();
 		compiled_queue.push_back({ p_hash, p_pipeline });
 		compiled_queue_mutex.unlock();
 	}
 
-	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
+	// Start compilation of a pipeline ahead of time in the background, unless it was already submitted or the pipelines are being invalidated. Source is only used for collecting statistics.
 	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		MutexLock local_lock(local_mutex);
+		if (invalidations > 0) {
+			return;
+		}
 		if (compilation_set.has(p_key_hash)) {
 			// Check if the pipeline was already submitted.
 			return;
@@ -245,6 +306,7 @@ public:
 #endif
 
 		// Queue a background compilation task (its ID is the compilation pool's, as every task of compilation_tasks).
+		unfinished_tasks++;
 		pipeline_hash_map_rd_compilations_in_flight.increment();
 		WorkerThreadPool::TaskID task_id = RenderingCompilationPool::get()->add_template_task(this, &PipelineHashMapRD::_compile_task, p_key, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key_hash, task_id);
@@ -273,7 +335,9 @@ public:
 			return RID();
 		}
 
-		_wait_for_compilation(p_key_hash, &p_key);
+		if (!_wait_for_compilation(p_key_hash, &p_key)) {
+			return RID(); // Refused, not failed: a later call compiles it.
+		}
 		_add_new_pipelines_to_map();
 
 		if (!_find_pipeline(p_key_hash, pipeline)) {
@@ -289,22 +353,28 @@ public:
 
 	// Delete all cached pipelines. Can stall if background compilation is in progress.
 	void clear_pipelines() {
+		// A pipeline submitted from another thread between the wait and the clear would be forgotten with its task running.
+		_begin_invalidation();
+
 		_wait_for_all_pipelines();
 		_add_new_pipelines_to_map();
 
-		RWLockWrite write_lock(hash_map_lock);
-		for (KeyValue<uint32_t, RID> entry : hash_map) {
-			RD::get_singleton()->free_rid(entry.value);
+		{
+			RWLockWrite write_lock(hash_map_lock);
+			for (const KeyValue<uint32_t, RID> &entry : hash_map) {
+				if (entry.value.is_valid()) { // Null if its compilation failed.
+					RD::get_singleton()->free_rid(entry.value);
+				}
+			}
+			hash_map.clear();
 		}
-
-		hash_map.clear();
-		compilation_set.clear();
 		{
 			MutexLock local_lock(local_mutex);
+			compilation_set.clear();
 			started_compilations.clear();
-			inline_compilations.clear();
-			compilation_tasks.clear();
 		}
+
+		_end_invalidation();
 	}
 
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.

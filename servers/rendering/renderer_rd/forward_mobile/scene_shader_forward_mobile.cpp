@@ -42,6 +42,9 @@ using namespace RendererSceneRenderImplementation;
 /* ShaderData */
 
 void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
+	// The pipelines compiling with the previous code read the members and the version changed below.
+	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+
 	//compile
 
 	code = p_code;
@@ -252,8 +255,6 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
-
-	pipeline_hash_map.clear_pipelines();
 
 	// If any form of Alpha Antialiasing is enabled, set the blend mode to alpha to coverage.
 	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {

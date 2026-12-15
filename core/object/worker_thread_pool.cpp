@@ -50,14 +50,15 @@ void WorkerThreadPool::Task::free_template_userdata() {
 
 WorkerThreadPool *WorkerThreadPool::singleton = nullptr;
 
+thread_local WorkerThreadPool::ThreadData *WorkerThreadPool::caller_thread_data = nullptr;
+
 #ifdef THREADS_ENABLED
 thread_local WorkerThreadPool::UnlockableLocks WorkerThreadPool::unlockable_locks[MAX_UNLOCKABLE_LOCKS];
 #endif
 
 void WorkerThreadPool::_process_task(Task *p_task) {
 #ifdef THREADS_ENABLED
-	int pool_thread_index = thread_ids[Thread::get_caller_id()];
-	ThreadData &curr_thread = threads[pool_thread_index];
+	ThreadData &curr_thread = *_get_caller_thread_data();
 	Task *prev_task = nullptr; // In case this is recursively called.
 	bool prev_has_pump_task = false;
 
@@ -76,7 +77,7 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 		ScriptServer::thread_enter();
 
 		task_mutex.lock();
-		p_task->pool_thread_index = pool_thread_index;
+		p_task->pool_thread_index = curr_thread.index;
 		prev_task = curr_thread.current_task;
 		prev_has_pump_task = curr_thread.has_pump_task;
 		curr_thread.current_task = p_task;
@@ -225,6 +226,7 @@ WorkerThreadPool::Task *WorkerThreadPool::_take_queued_group_task(Group *p_group
 
 void WorkerThreadPool::_thread_function(void *p_user) {
 	ThreadData *thread_data = (ThreadData *)p_user;
+	caller_thread_data = thread_data;
 	Thread::set_name(vformat("%s %d", thread_data->pool->thread_name, thread_data->index));
 
 	while (true) {
@@ -284,7 +286,7 @@ void WorkerThreadPool::_post_tasks(Task **p_tasks, uint32_t p_count, bool p_high
 	uint32_t to_process = 0;
 	uint32_t to_promote = 0;
 
-	ThreadData *caller_pool_thread = thread_ids.has(Thread::get_caller_id()) ? &threads[thread_ids[Thread::get_caller_id()]] : nullptr;
+	ThreadData *caller_pool_thread = _get_caller_thread_data();
 
 	for (uint32_t i = 0; i < p_count; i++) {
 		p_tasks[i]->low_priority = !p_high_priority;
@@ -423,7 +425,6 @@ WorkerThreadPool::TaskID WorkerThreadPool::_add_task(const Callable &p_callable,
 			threads[thread_count].index = thread_count;
 			threads[thread_count].pool = this;
 			threads[thread_count].thread.start(&WorkerThreadPool::_thread_function, &threads[thread_count]);
-			thread_ids.insert(threads[thread_count].thread.get_id(), thread_count);
 		}
 	}
 #endif
@@ -478,7 +479,7 @@ Error WorkerThreadPool::wait_for_task_completion(TaskID p_task_id) {
 		return OK;
 	}
 
-	ThreadData *caller_pool_thread = thread_ids.has(Thread::get_caller_id()) ? &threads[thread_ids[Thread::get_caller_id()]] : nullptr;
+	ThreadData *caller_pool_thread = _get_caller_thread_data();
 	if (caller_pool_thread && p_task_id <= caller_pool_thread->current_task->self) {
 		// Deadlock prevention:
 		// When a pool thread wants to wait for an older task, the following situations can happen:
@@ -697,9 +698,9 @@ bool WorkerThreadPool::_handle_runlevel(ThreadData *p_thread_data, MutexLock<Bin
 }
 
 void WorkerThreadPool::yield() {
-	int th_index = get_thread_index();
-	ERR_FAIL_COND_MSG(th_index == -1, "This function can only be called from a worker thread.");
-	_wait_collaboratively(&threads[th_index], ThreadData::YIELDING);
+	ThreadData *caller_pool_thread = _get_caller_thread_data();
+	ERR_FAIL_NULL_MSG(caller_pool_thread, "This function can only be called from a worker thread.");
+	_wait_collaboratively(caller_pool_thread, ThreadData::YIELDING);
 
 	task_mutex.lock();
 	if (runlevel < RUNLEVEL_EXIT_LANGUAGES) {
@@ -832,7 +833,7 @@ void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
 		// resource loading task at once left the groups they waited for in the queue: the loading screen froze).
 		// It only takes work it is blocked on, so no foreign task ever runs nested here.
 		queued_task = _take_queued_group_task(group);
-		caller_is_pool_thread = queued_task && thread_ids.has(Thread::get_caller_id());
+		caller_is_pool_thread = queued_task && _get_caller_thread_data();
 	}
 
 	{
@@ -890,23 +891,23 @@ void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
 }
 
 int WorkerThreadPool::get_thread_index() const {
-	Thread::ID tid = Thread::get_caller_id();
-	return thread_ids.has(tid) ? thread_ids[tid] : -1;
+	const ThreadData *caller_pool_thread = _get_caller_thread_data();
+	return caller_pool_thread ? int(caller_pool_thread->index) : -1;
 }
 
 WorkerThreadPool::TaskID WorkerThreadPool::get_caller_task_id() const {
-	int th_index = get_thread_index();
-	if (th_index != -1 && threads[th_index].current_task) {
-		return threads[th_index].current_task->self;
+	const ThreadData *caller_pool_thread = _get_caller_thread_data();
+	if (caller_pool_thread && caller_pool_thread->current_task) {
+		return caller_pool_thread->current_task->self;
 	} else {
 		return INVALID_TASK_ID;
 	}
 }
 
 WorkerThreadPool::GroupID WorkerThreadPool::get_caller_group_id() const {
-	int th_index = get_thread_index();
-	if (th_index != -1 && threads[th_index].current_task && threads[th_index].current_task->group) {
-		return threads[th_index].current_task->group->self;
+	const ThreadData *caller_pool_thread = _get_caller_thread_data();
+	if (caller_pool_thread && caller_pool_thread->current_task && caller_pool_thread->current_task->group) {
+		return caller_pool_thread->current_task->group->self;
 	} else {
 		return INVALID_TASK_ID;
 	}
@@ -962,7 +963,6 @@ void WorkerThreadPool::init(int p_thread_count, float p_low_priority_task_ratio)
 		threads[i].index = i;
 		threads[i].pool = this;
 		threads[i].thread.start(&WorkerThreadPool::_thread_function, &threads[i]);
-		thread_ids.insert(threads[i].thread.get_id(), i);
 	}
 }
 
