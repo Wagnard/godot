@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
@@ -98,6 +99,11 @@ public:
 
 		static RD::PipelineColorBlendState::Attachment blend_mode_to_blend_attachment(BlendMode p_mode);
 		static bool blend_mode_uses_blend_alpha(BlendMode p_mode);
+
+	private:
+		friend class MaterialStorage;
+
+		uint32_t users = 0; // The ShaderDataUsers that keep it, under shader_data_users_mutex.
 	};
 
 	struct MaterialData {
@@ -305,6 +311,17 @@ private:
 	HashSet<RID> embedded_set;
 	Mutex embedded_set_mutex;
 	Shader *get_shader(RID p_rid) { return shader_owner.get_or_null(p_rid); }
+
+	// The mesh loads use the data of their materials' shaders from their own threads, while the render thread can give a
+	// material another shader or free the shader. The data then stays, reachable by nobody else, until its last user is done,
+	// and the render thread frees it (free_released_shader_data()) without ever waiting for a load. The mutex guards
+	// ShaderData::users, the released data, and the way from a material to the data: Material::shader and shader_type,
+	// Shader::data, and the end of a material. No other lock is taken under it.
+	Mutex shader_data_users_mutex;
+	LocalVector<ShaderData *> released_shader_data;
+	ShaderData *_material_begin_shader_data_use(RID p_material, ShaderType p_shader_type);
+	void _end_shader_data_use(ShaderData *p_data);
+	void _release_shader_data(ShaderData *p_data);
 
 	/* MATERIAL API */
 
@@ -515,6 +532,23 @@ public:
 	virtual Variant shader_get_parameter_default(RID p_shader, const StringName &p_param) const override;
 	void shader_set_data_request_function(ShaderType p_shader_type, ShaderDataRequestFunction p_function);
 	ShaderData *shader_get_data(RID p_shader) const;
+
+	// Shader data that stays valid for this object's lifetime, in a thread other than the render thread.
+	class ShaderDataUsers {
+		LocalVector<ShaderData *> used;
+
+	public:
+		// The data of the material's shader, null if it has none of that type.
+		ShaderData *add(RID p_material, ShaderType p_shader_type);
+
+		ShaderDataUsers() {}
+		~ShaderDataUsers();
+
+		ShaderDataUsers(const ShaderDataUsers &) = delete;
+		ShaderDataUsers &operator=(const ShaderDataUsers &) = delete;
+	};
+	// Frees the data of the shaders gone while a load used it, once it is done. Render thread, every frame.
+	void free_released_shader_data();
 
 	virtual RenderingServerTypes::ShaderNativeSourceCode shader_get_native_source_code(RID p_shader) const override;
 	virtual void shader_embedded_set_lock() override;

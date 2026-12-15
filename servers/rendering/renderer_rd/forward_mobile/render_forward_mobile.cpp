@@ -378,7 +378,6 @@ void RenderForwardMobile::setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_r
 }
 
 void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) {
-	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
 	uint32_t surface_count = 0;
@@ -386,6 +385,7 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 	GlobalPipelineData global_pipeline_data = {};
 	global_pipeline_data.key = global_pipeline_data_published.get();
 	Vector<ShaderPipelinePair> pipeline_pairs;
+	RendererRD::MaterialStorage::ShaderDataUsers shader_users; // Keeps the shaders through the wait at the end.
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
 			continue;
@@ -393,12 +393,11 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
-		SceneShaderForwardMobile::MaterialData *material = static_cast<SceneShaderForwardMobile::MaterialData *>(material_storage->material_get_data(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		if (material == nullptr) {
+		SceneShaderForwardMobile::ShaderData *shader = static_cast<SceneShaderForwardMobile::ShaderData *>(shader_users.add(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
+		if (shader == nullptr) {
 			continue;
 		}
 
-		SceneShaderForwardMobile::ShaderData *shader = material->shader_data;
 		// The shader keeps its code until the surface's pipelines are submitted, not while they are waited for below: set_code()
 		// waits for them itself. The shared shadow material needs no lock, its code is set once, before any mesh.
 		RWLockRead code_read_lock(shader->code_lock);
@@ -408,9 +407,9 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 
 		SceneShaderForwardMobile::ShaderData *shader_shadow = shader;
 		if (shader->uses_shared_shadow_material()) {
-			SceneShaderForwardMobile::MaterialData *material_shadow = static_cast<SceneShaderForwardMobile::MaterialData *>(material_storage->material_get_data(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
-			if (material_shadow != nullptr) {
-				shader_shadow = material_shadow->shader_data;
+			SceneShaderForwardMobile::ShaderData *default_shader = static_cast<SceneShaderForwardMobile::ShaderData *>(shader_users.add(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+			if (default_shader != nullptr) {
+				shader_shadow = default_shader;
 				if (shadow_mesh.is_valid()) {
 					mesh_surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, i);
 				}

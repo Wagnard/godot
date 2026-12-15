@@ -531,6 +531,11 @@ SceneShaderForwardMobile::ShaderData::ShaderData() :
 }
 
 SceneShaderForwardMobile::ShaderData::~ShaderData() {
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex); // Shaders created in other threads join the list under it.
+		shader_list_element.remove_from_list();
+	}
+
 	pipeline_hash_map.clear_pipelines();
 
 	if (version.is_valid()) {
@@ -1046,6 +1051,7 @@ RID SceneShaderForwardMobile::get_default_shader_rd(bool p_is_multiview) {
 
 SceneShaderForwardMobile::~SceneShaderForwardMobile() {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	material_storage->free_released_shader_data(); // Its destructor needs this object.
 
 	RD::get_singleton()->free_rid(default_vec4_xform_buffer);
 	RD::get_singleton()->free_rid(default_material_feedback_buffer);

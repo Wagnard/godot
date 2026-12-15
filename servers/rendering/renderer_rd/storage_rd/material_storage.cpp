@@ -2244,6 +2244,67 @@ void MaterialStorage::shader_initialize(RID p_rid, bool p_embedded) {
 	}
 }
 
+MaterialStorage::ShaderData *MaterialStorage::_material_begin_shader_data_use(RID p_material, ShaderType p_shader_type) {
+	MutexLock lock(shader_data_users_mutex);
+	const Material *material = material_owner.get_or_null(p_material);
+	if (material == nullptr || material->shader_type != p_shader_type || material->shader == nullptr || material->shader->data == nullptr) {
+		return nullptr;
+	}
+	material->shader->data->users++;
+	return material->shader->data;
+}
+
+void MaterialStorage::_end_shader_data_use(ShaderData *p_data) {
+	MutexLock lock(shader_data_users_mutex);
+	p_data->users--; // Never freed here: what it holds is freed in the render thread only.
+}
+
+void MaterialStorage::_release_shader_data(ShaderData *p_data) {
+	if (p_data == nullptr) {
+		return;
+	}
+	{
+		MutexLock lock(shader_data_users_mutex);
+		if (p_data->users > 0) {
+			released_shader_data.push_back(p_data);
+			return;
+		}
+	}
+	memdelete(p_data);
+}
+
+void MaterialStorage::free_released_shader_data() {
+	LocalVector<ShaderData *> unused;
+	{
+		MutexLock lock(shader_data_users_mutex);
+		for (uint32_t i = 0; i < released_shader_data.size();) {
+			if (released_shader_data[i]->users == 0) {
+				unused.push_back(released_shader_data[i]);
+				released_shader_data.remove_at_unordered(i);
+			} else {
+				i++;
+			}
+		}
+	}
+	for (ShaderData *data : unused) {
+		memdelete(data);
+	}
+}
+
+MaterialStorage::ShaderData *MaterialStorage::ShaderDataUsers::add(RID p_material, ShaderType p_shader_type) {
+	ShaderData *data = MaterialStorage::get_singleton()->_material_begin_shader_data_use(p_material, p_shader_type);
+	if (data != nullptr) {
+		used.push_back(data);
+	}
+	return data;
+}
+
+MaterialStorage::ShaderDataUsers::~ShaderDataUsers() {
+	for (ShaderData *data : used) {
+		MaterialStorage::get_singleton()->_end_shader_data_use(data);
+	}
+}
+
 void MaterialStorage::shader_free(RID p_rid) {
 	Shader *shader = shader_owner.get_or_null(p_rid);
 	ERR_FAIL_NULL(shader);
@@ -2257,7 +2318,8 @@ void MaterialStorage::shader_free(RID p_rid) {
 		}
 
 		//clear data if exists
-		memdelete(shader->data);
+		_release_shader_data(shader->data); // No material leads to it any more.
+		shader->data = nullptr;
 	}
 
 	if (shader->embedded) {
@@ -2313,14 +2375,18 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 	}
 
 	if (new_type != shader->type) {
-		if (shader->data) {
-			memdelete(shader->data);
+		ShaderData *previous_data = shader->data;
+		{
+			MutexLock users_lock(shader_data_users_mutex);
 			shader->data = nullptr;
+			for (Material *material : shader->owners) {
+				material->shader_type = new_type;
+			}
 		}
+		_release_shader_data(previous_data);
 
 		for (Material *E : shader->owners) {
 			Material *material = E;
-			material->shader_type = new_type;
 			if (material->data) {
 				memdelete(material->data);
 				material->data = nullptr;
@@ -2330,7 +2396,9 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		shader->type = new_type;
 
 		if (new_type < SHADER_TYPE_MAX && shader_data_request_func[new_type]) {
-			shader->data = shader_data_request_func[new_type]();
+			ShaderData *new_data = shader_data_request_func[new_type]();
+			MutexLock users_lock(shader_data_users_mutex);
+			shader->data = new_data;
 		} else {
 			shader->type = SHADER_TYPE_MAX; //invalid
 		}
@@ -2343,7 +2411,6 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 				material->data->set_next_pass(material->next_pass);
 				material->data->set_render_priority(material->priority);
 			}
-			material->shader_type = new_type;
 		}
 
 		if (shader->data) {
@@ -2607,6 +2674,7 @@ void MaterialStorage::material_free(RID p_rid) {
 		material->update_element.remove_from_list();
 	}
 
+	MutexLock users_lock(shader_data_users_mutex);
 	material_owner.free(p_rid);
 }
 
@@ -2628,6 +2696,7 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 			material->shader->owners.erase(material);
 		}
 
+		MutexLock users_lock(shader_data_users_mutex);
 		material->shader = nullptr;
 		material->shader_type = SHADER_TYPE_MAX;
 	}
@@ -2643,8 +2712,11 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 
 	MutexLock lock(*shader->mutex);
 
-	material->shader = shader;
-	material->shader_type = shader->type;
+	{
+		MutexLock users_lock(shader_data_users_mutex);
+		material->shader = shader;
+		material->shader_type = shader->type;
+	}
 	material->shader_id = p_shader.get_local_index();
 	shader->owners.insert(material);
 
