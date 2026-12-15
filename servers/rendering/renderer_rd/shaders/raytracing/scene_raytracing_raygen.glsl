@@ -1176,6 +1176,20 @@ void main() {
 	}
 #endif // RT_DEBUG_ENABLED
 	hit_pack(h, m);
+#if defined(LIGHT_VERTEX_USED) && !defined(MODE_UNSHADED)
+#ifdef RT_DEBUG_ENABLED
+	// That view lights nothing, and its level in the emission is -1 without mipmaps, which RGB9E5 cannot hold.
+	if (int(get_rt_param(RT_PARAM_VIS_MODE)) != RT_VIS_TEXTURE_MIP)
+#endif
+	{
+		// As raster (scene_forward_clustered.glsl), which lights light_vertex in place of vertex.
+		vec3 light_offset = mat3(inv_view_matrix) * (light_vertex - vertex);
+		if (!rt_vec3_is_finite(light_offset)) {
+			light_offset = vec3(0.0);
+		}
+		payload_write_light_vertex(payload, m.albedo, m.roughness, m.emissive, m.backlight, h.geometry_idx, m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u, light_offset);
+	}
+#endif
 #else
 	// HG0: StandardMaterial3D evaluation.
 	MaterialData mat = materials[h.geometry_idx];

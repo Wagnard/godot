@@ -330,6 +330,21 @@ void path_cone_bounce(inout PathState ps, float p_hit_t, bool p_specular, float 
 }
 #endif
 
+/// Where the rays toward the lights and the sky leave the hit r from, on p_dir's side: rt_spawn_point(), or from the point
+/// the material gave them in LIGHT_VERTEX. Only the next event estimation starts there; the path's next ray leaves the
+/// surface, as Cycles moves only the shadow rays off the surface for its shadow terminator offset. The closest hit's error
+/// bound is the surface's: the moved point takes the one of raster's ray traced shadows (rt_shadow_visibility(),
+/// scene_forward_clustered.glsl; a material often finds the point in the depth buffer), and the fp16 offset's rounding.
+vec3 rt_light_spawn_point(vec3 p_hit_pos, HitRecord r, vec3 p_dir) {
+	if ((r.flags & HIT_FLAG_LIGHT_VERTEX) == 0u) {
+		return rt_spawn_point(p_hit_pos, r, p_dir);
+	}
+	precise vec3 light_pos = p_hit_pos + r.light_offset;
+	const float error = 0.002 + 0.0002 * length(light_pos - rt_camera_origin()) + 0.0005 * length(r.light_offset);
+	const float offset = max(r.spawn_offset, error);
+	return light_pos + r.geometry_normal * (dot(p_dir, r.geometry_normal) < 0.0 ? -offset : offset);
+}
+
 /// Production shading: emissive + NEE direct lighting + BRDF importance sampling + next bounce.
 /// Also handles DLSS-RR G-buffer output on primary ray. False when the path ends here; else the next ray leaves the hit
 /// along r_next_dir, from the hit offset along r_offset_normal.
@@ -456,8 +471,8 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	const uint shadow_ray_flags = rt_performance_ray_flags(ps.packed_bounces_flags);
 	uint rt_light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
 	if (rt_light_count > 0u) {
-		vec3 hit_pos_offset = rt_spawn_point(hit_pos, r, r.geometry_normal);
-		vec3 hit_pos_back = rt_spawn_point(hit_pos, r, -r.geometry_normal);
+		vec3 hit_pos_offset = rt_light_spawn_point(hit_pos, r, r.geometry_normal);
+		vec3 hit_pos_back = rt_light_spawn_point(hit_pos, r, -r.geometry_normal);
 		bool is_indirect = (diffuse_bounces > 0u);
 #ifdef NRD_ENABLED
 		// SIGMA's sun at the primary hit: lit apart, its shadow denoised by SIGMA (lights_evaluate_sigma_sun()), and left out
@@ -533,9 +548,9 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	if (env_sampling.diffuse || env_sampling.specular) {
 #ifdef NRD_ENABLED
 		vec3 env_specular;
-		vec3 env_light = rt_environment_nee(env_sampling, rt_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state, env_specular);
+		vec3 env_light = rt_environment_nee(env_sampling, rt_light_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state, env_specular);
 #else
-		vec3 env_light = rt_environment_nee(env_sampling, rt_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state);
+		vec3 env_light = rt_environment_nee(env_sampling, rt_light_spawn_point(hit_pos, r, r.geometry_normal), r.geometry_normal, N, V, brdf_mat, r.ao, ps.rng_state);
 #endif
 		ps.radiance += ps.throughput * env_light;
 #ifdef NRD_ENABLED
@@ -762,7 +777,7 @@ vec3 debug_directional_shadow_blocker(vec3 p_hit_pos, HitRecord r) {
 		return vec3(0.1);
 	}
 
-	const vec3 origin = rt_spawn_point(p_hit_pos, r, to_sun);
+	const vec3 origin = rt_light_spawn_point(p_hit_pos, r, to_sun);
 	if (!rt_ray_is_finite(origin, to_sun, 10000.0)) {
 		return vec3(0.1); // An untraceable ray (rt_ray_is_finite()): as a surface facing away.
 	}

@@ -282,7 +282,7 @@ float alpha_antialiasing_edge = 0.0;
 vec2 alpha_texture_coordinate = vec2(0.0);
 // Outputs of raster's the path tracer has no use for, declared so that a shader writing them is still traced (it did not
 // compile): premultiplied alpha and depth change raster's blending and depth buffer, the custom radiance and
-// irradiance its ambient light, the transmittance its subsurface scattering, LIGHT_VERTEX the point its lights shade.
+// irradiance its ambient light, the transmittance its subsurface scattering.
 float premul_alpha = 1.0;
 float rt_depth = 0.0;
 vec4 custom_radiance = vec4(0.0);
@@ -293,6 +293,8 @@ float transmittance_depth = 0.0;
 // 32.0 = past the coarsest), and the closest hits' too (below).
 float streaming_lod = 32.0;
 float transmittance_boost = 0.0;
+// LIGHT_VERTEX: the point the lights shade and shadow, in view space. The closest hit returns how far it is from the hit
+// (payload_write_light_vertex()); the ray's hit, its depth and the next ray stay on the surface.
 vec3 light_vertex = vertex;
 
 {

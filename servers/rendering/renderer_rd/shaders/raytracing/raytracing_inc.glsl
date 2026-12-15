@@ -101,24 +101,6 @@ vec3 rt_hit_point(vec3 p_origin, vec3 p_dir, float p_t) {
 #define HIT_FLAG_SPECULAR_DISABLED (1u << 29u)
 #define HIT_FLAG_PASS_THROUGH (1u << 30u) // vertex() removed the point: the ray goes on from the hit, the path unchanged.
 #define HIT_FLAG_DEBUG (1u << 31u) // A debug view: emissive is the pixel's color.
-#define HIT_FLAGS_MASK 0xF0000000u
-
-#ifdef PT_PAYLOAD_COMPACT
-
-struct PathPayload {
-	uint packed_bounces_flags; // [flags:8][environment MIS:16][diffuse:4][total:4]; a miss sets PATH_TERMINATED_FLAG.
-	float hit_t;
-	uint oct_geometry_normal; // World space, flipped for back-face hits.
-	uint oct_normal; // The material's shading normal, world space.
-	uint albedo_rg; // fp16 pair.
-	uint albedo_b_ao_light_affect_flags; // fp16 albedo b, 12-bit AO light affect, HIT_FLAG_* in bits 28-31.
-	uint roughness_metalness_specular_spawn; // unorm 10 / 7 / 7 bits, the spawn offset's 8-bit code.
-	uint emissive; // RGB9E5. A miss: the light it brings, by the multiple importance sampling weight.
-	uint backlight; // RGB9E5.
-	uint geometry_idx_ao; // Bits 0-21: the geometry index; 22-31: AO (unorm10).
-};
-
-#define HIT_GEOMETRY_IDX_MASK 0x003FFFFFu
 
 // The shared exponent format of GL_EXT_texture_shared_exponent (N = 9, B = 15), as the extension's specification encodes it.
 uint pack_rgb9e5(vec3 p_c) {
@@ -136,7 +118,32 @@ vec3 unpack_rgb9e5(uint p_v) {
 	return vec3(uvec3(p_v & 0x1FFu, (p_v >> 9u) & 0x1FFu, (p_v >> 18u) & 0x1FFu)) * exp2(float(int(p_v >> 27u) - 15 - 9));
 }
 
+#ifdef PT_PAYLOAD_COMPACT
+
+#define HIT_FLAGS_MASK 0xF0000000u
+#define HIT_FLAG_LIGHT_VERTEX 0u // No room for it: the lights shade the hit itself.
+
+struct PathPayload {
+	uint packed_bounces_flags; // [flags:8][environment MIS:16][diffuse:4][total:4]; a miss sets PATH_TERMINATED_FLAG.
+	float hit_t;
+	uint oct_geometry_normal; // World space, flipped for back-face hits.
+	uint oct_normal; // The material's shading normal, world space.
+	uint albedo_rg; // fp16 pair.
+	uint albedo_b_ao_light_affect_flags; // fp16 albedo b, 12-bit AO light affect, HIT_FLAG_* in bits 28-31.
+	uint roughness_metalness_specular_spawn; // unorm 10 / 7 / 7 bits, the spawn offset's 8-bit code.
+	uint emissive; // RGB9E5. A miss: the light it brings, by the multiple importance sampling weight.
+	uint backlight; // RGB9E5.
+	uint geometry_idx_ao; // Bits 0-21: the geometry index; 22-31: AO (unorm10).
+};
+
+#define HIT_GEOMETRY_IDX_MASK 0x003FFFFFu
+
 #else
+
+// The material wrote LIGHT_VERTEX: its colors are packed tighter, to make room for the shift of the point its lights shade
+// (payload_write_light_vertex()).
+#define HIT_FLAG_LIGHT_VERTEX (1u << 27u)
+#define HIT_FLAGS_MASK 0xF8000000u
 
 struct PathPayload {
 	uint packed_bounces_flags; // [flags:8][environment MIS:16][diffuse:4][total:4]; a miss sets PATH_TERMINATED_FLAG.
@@ -150,10 +157,10 @@ struct PathPayload {
 	uint backlight_gb;
 	uint metalness_specular_spawn; // unorm12 pair (finer than the 8-bit textures they come from), the spawn offset's 8-bit code.
 	uint ao_ao_light_affect; // RT_RAY_CONES: unorm12 pair, and in bits 24-31 the hit's curvature spread (rt_cone_curvature_pack()).
-	uint geometry_idx_flags; // Bits 0-27: the geometry index; 28-31: HIT_FLAG_*.
+	uint geometry_idx_flags; // Bits 0-26: the geometry index (an instance custom index, 24 bits); 27-31: HIT_FLAG_*.
 };
 
-#define HIT_GEOMETRY_IDX_MASK 0x0FFFFFFFu
+#define HIT_GEOMETRY_IDX_MASK 0x07FFFFFFu
 
 #endif
 
@@ -174,6 +181,8 @@ struct HitRecord {
 	uint flags;
 	// How far along geometry_normal a ray leaving the hit starts from origin + hit_t * direction (rt_spawn_point()).
 	float spawn_offset;
+	// HIT_FLAG_LIGHT_VERTEX: from the hit to the point its lights shade, world space (rt_light_spawn_point()). Else 0.
+	vec3 light_offset;
 #ifdef RT_RAY_CONES
 	float cone_curvature_spread; // What a reflection at the hit adds to the cone's spread (hit_cone_curvature_spread()).
 #endif
@@ -246,6 +255,22 @@ void payload_write_material(inout PathPayload p, vec3 p_geometry_normal, vec3 p_
 #endif
 }
 
+/// After payload_write_material(), for a material that writes LIGHT_VERTEX: the same material and p_light_offset, from the
+/// hit to the point its lights shade, in world space. In the same 48 bytes: the albedo, the emission and the backlight take
+/// the shared exponent format (9-bit mantissas, fp16's range without its negative values), 48 bits fewer, which hold the
+/// offset as fp16 (within 1 / 2048 of each component). Every word is written whole, none read back
+/// (PT-VK-SER-HG0-PAYLOAD-READ-WA.md).
+void payload_write_light_vertex(inout PathPayload p, vec3 p_albedo, float p_roughness, vec3 p_emissive, vec3 p_backlight, uint p_geometry_idx, uint p_flags, vec3 p_light_offset) {
+#ifndef PT_PAYLOAD_COMPACT
+	p.albedo_rg = pack_rgb9e5(p_albedo);
+	p.albedo_b_roughness = pack_half2_clamped(vec2(p_light_offset.x, p_roughness));
+	p.emissive_rg = pack_rgb9e5(p_emissive);
+	p.emissive_b_backlight_r = pack_half2_clamped(p_light_offset.yz);
+	p.backlight_gb = pack_rgb9e5(p_backlight);
+	p.geometry_idx_flags = (p_geometry_idx & HIT_GEOMETRY_IDX_MASK) | p_flags | HIT_FLAG_LIGHT_VERTEX;
+#endif
+}
+
 /// A miss or a debug view: only the light (the color) and the flags.
 void payload_write_light(inout PathPayload p, vec3 p_light, uint p_flags) {
 #ifdef PT_PAYLOAD_COMPACT
@@ -311,17 +336,25 @@ HitRecord hit_unpack(PathPayload p) {
 	r.ao = unpack_unorm_bits(p.geometry_idx_ao >> 22u, 10u);
 	r.geometry_idx = p.geometry_idx_ao & HIT_GEOMETRY_IDX_MASK;
 	r.flags = p.albedo_b_ao_light_affect_flags & HIT_FLAGS_MASK;
+	r.light_offset = vec3(0.0);
 #else
 	r.geometry_normal = oct_to_vec3(unpackUnorm2x16(p.oct_geometry_normal) * 2.0 - 1.0);
 	r.normal = oct_to_vec3(unpackUnorm2x16(p.oct_normal) * 2.0 - 1.0);
-	const vec2 rg = unpackHalf2x16(p.albedo_rg);
 	const vec2 b_roughness = unpackHalf2x16(p.albedo_b_roughness);
-	r.albedo = vec3(rg, b_roughness.x);
-	r.roughness = b_roughness.y;
-	const vec2 e_rg = unpackHalf2x16(p.emissive_rg);
 	const vec2 e_b_bl_r = unpackHalf2x16(p.emissive_b_backlight_r);
-	r.emissive = vec3(e_rg, e_b_bl_r.x);
-	r.backlight = vec3(e_b_bl_r.y, unpackHalf2x16(p.backlight_gb));
+	r.roughness = b_roughness.y;
+	if ((p.geometry_idx_flags & HIT_FLAG_LIGHT_VERTEX) != 0u) {
+		// payload_write_light_vertex().
+		r.albedo = unpack_rgb9e5(p.albedo_rg);
+		r.emissive = unpack_rgb9e5(p.emissive_rg);
+		r.backlight = unpack_rgb9e5(p.backlight_gb);
+		r.light_offset = vec3(b_roughness.x, e_b_bl_r);
+	} else {
+		r.albedo = vec3(unpackHalf2x16(p.albedo_rg), b_roughness.x);
+		r.emissive = vec3(unpackHalf2x16(p.emissive_rg), e_b_bl_r.x);
+		r.backlight = vec3(e_b_bl_r.y, unpackHalf2x16(p.backlight_gb));
+		r.light_offset = vec3(0.0);
+	}
 	r.metalness = unpack_unorm_bits(p.metalness_specular_spawn, 12u);
 	r.specular = unpack_unorm_bits(p.metalness_specular_spawn >> 12u, 12u);
 	r.spawn_offset = rt_spawn_offset_decode(p.metalness_specular_spawn >> 24u);
