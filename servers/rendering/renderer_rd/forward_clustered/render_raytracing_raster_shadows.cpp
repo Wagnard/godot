@@ -102,12 +102,10 @@ RID RTRasterShadows::_update_bindless_uniform_set(RenderRaytracing *p_raytracing
 	return bindless_uniform_set;
 }
 
-RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_state, const RenderDataRD *p_render_data, RID p_normal_roughness, RendererRD::NRDDenoiser *p_denoiser) {
+RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_state, const RenderDataRD *p_render_data, RID p_normal_roughness, RendererRD::NRDDenoiser *p_denoiser, bool &r_lit) {
+	r_lit = false;
 	ERR_FAIL_NULL_V(p_raytracing, RID());
 	ERR_FAIL_NULL_V(p_render_data, RID());
-	if (!is_supported() || !p_state || p_state->tlas.is_null() || p_state->geometry_buffer.is_null() || p_state->material_buffer.is_null()) {
-		return RID();
-	}
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND_V(rb.is_null(), RID());
 
@@ -116,10 +114,8 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 		return RID();
 	}
 
-	const RID bindless_set = _update_bindless_uniform_set(p_raytracing);
-	if (bindless_set.is_null()) {
-		return RID();
-	}
+	const bool can_trace = is_supported() && p_state && p_state->tlas.is_valid() && p_state->geometry_buffer.is_valid() && p_state->material_buffer.is_valid();
+	const RID bindless_set = can_trace ? _update_bindless_uniform_set(p_raytracing) : RID();
 
 	// Soft shadows where SIGMA can denoise them. GODOT_RT_RASTER_SHADOWS_SOFT=0 keeps them hard, for comparisons.
 	static const bool soft_allowed = OS::get_singleton()->get_environment("GODOT_RT_RASTER_SHADOWS_SOFT") != "0";
@@ -150,6 +146,9 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 			tf.array_layers = p_layers;
 			tf.texture_type = p_layers > 1 || p_name == RB_RASTER_RT_SHADOW_MASK || p_name == RB_RASTER_RT_SHADOW_PENUMBRA ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D;
 			tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+			if (p_name == RB_RASTER_RT_SHADOW_MASK) {
+				tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT; // Cleared where nothing can be traced.
+			}
 			rb->create_texture_from_format(RB_SCOPE_RASTER_RT_SHADOWS, p_name, tf);
 		}
 		return rb->get_texture(RB_SCOPE_RASTER_RT_SHADOWS, p_name);
@@ -160,6 +159,12 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	const RID normal_roughness = ensure_texture(RB_RASTER_RT_SHADOW_NORMAL, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, input_size, 1);
 	const RID view_z = ensure_texture(RB_RASTER_RT_SHADOW_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, input_size, 1);
 	const RID motion_vectors = ensure_texture(RB_RASTER_RT_SHADOW_MOTION, RD::DATA_FORMAT_R16G16_SFLOAT, input_size, 1);
+
+	if (bindless_set.is_null()) {
+		RD::get_singleton()->texture_clear(mask, Color(1, 1, 1, 1), 0, 1, 0, rb->get_texture_format(RB_SCOPE_RASTER_RT_SHADOWS, RB_RASTER_RT_SHADOW_MASK).array_layers);
+		r_lit = true;
+		return mask;
+	}
 
 	if (p_state->raster_shadows_params_buffer.is_null()) {
 		// The view's ray tracing state, freed with it: in the ray tracing memory pool.

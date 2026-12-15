@@ -1288,7 +1288,7 @@ RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_rend
 		raster_shadows->initialize();
 	}
 	if (!raster_shadows->is_supported()) {
-		return RID();
+		return raster_shadows->render(raytracing, nullptr, p_render_data, p_normal_roughness, nullptr, raster_rt_shadow_mask_lit);
 	}
 	// SIGMA denoises soft shadows where NRD is installed with their programs (the path tracer's denoiser, made at its
 	// first use).
@@ -1306,9 +1306,9 @@ RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_rend
 	RTViewportState *state = raytracing->build_tlas(p_render_data, SceneShaderRaytracing::RT_FLAG_NONE, true);
 	raytracing->set_displace_scene_data(RID());
 	RENDER_TIMESTAMP("Trace Shadows");
-	const RID mask = raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser);
+	const RID mask = raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser, raster_rt_shadow_mask_lit);
 	// Its transparent pass traces the shadows of the same TLAS (_raster_rt_transparent_shadows_setup()).
-	raster_rt_state = mask.is_valid() ? state : nullptr;
+	raster_rt_state = mask.is_valid() && !raster_rt_shadow_mask_lit ? state : nullptr;
 	return mask;
 }
 

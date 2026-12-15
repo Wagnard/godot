@@ -53,13 +53,14 @@ public:
 	void initialize();
 	bool is_supported() const { return shader_version.is_valid(); }
 
-	// Traces the mask of p_render_data->raster_rt_shadow_lights after its TLAS build; returns it, or an invalid RID when it
-	// cannot run (the opaque pass then reads the shadow maps). With p_denoiser (NRD installed with the ray traced shadows'
+	// Traces the mask of p_render_data->raster_rt_shadow_lights after its TLAS build and returns it. Where it cannot run (no
+	// p_state: the TLAS could not be built), the mask is filled with light and r_lit set: these lights have no shadow map
+	// this frame (RendererSceneCull::_render_scene() leaves them undrawn). With p_denoiser (NRD installed with the ray traced shadows'
 	// programs) and the view's motion vectors, the shadows are soft: one ray per pixel towards a point of each light's disk,
 	// denoised by SIGMA (NRDDenoiser::denoise_shadows()); otherwise hard, towards the light's center. Where SIGMA fails, the
 	// mask is traced again hard (the traced lights have no shadow map to fall back on), and hard from then on.
 	// p_normal_roughness: the depth pre-pass' normal and roughness, the surface normal the rays leave along.
-	RID render(RenderRaytracing *p_raytracing, RTViewportState *p_state, const RenderDataRD *p_render_data, RID p_normal_roughness, RendererRD::NRDDenoiser *p_denoiser);
+	RID render(RenderRaytracing *p_raytracing, RTViewportState *p_state, const RenderDataRD *p_render_data, RID p_normal_roughness, RendererRD::NRDDenoiser *p_denoiser, bool &r_lit);
 
 	~RTRasterShadows();
 

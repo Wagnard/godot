@@ -1487,6 +1487,7 @@ private:
 #endif
 
 		// --- Bottom Level ---
+		bool allow_update = false; // Created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		HashSet<RID> untracked_buffers;
 

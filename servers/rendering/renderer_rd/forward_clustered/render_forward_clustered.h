@@ -786,6 +786,9 @@ protected:
 	bool raster_rt_shadows_forced = false;
 	// This frame's mask, bound to the opaque pass (white for the others, the transparent pass among them).
 	RID raster_rt_shadow_mask;
+	// Nothing could be traced this frame: the mask holds light only, and the transparent pass reads it too (it cannot trace,
+	// and the traced lights have no shadow map).
+	bool raster_rt_shadow_mask_lit = false;
 	// p_normal_roughness: the depth pre-pass' normal and roughness (normal_roughness_buffer).
 	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) { return RID(); }
 	// The transparent pass of a view whose mask was traced this frame traces its shadows through the same TLAS (the

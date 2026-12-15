@@ -3060,11 +3060,15 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 		entry.next_micro = w.first + w.count;
 		if (w.last) {
 			// Its micromap, before the BLAS builds that read it: the next frames' callers get it.
-			rd->opacity_micromap_build(entry.pending_micromap);
-			entry.micromap = entry.pending_micromap;
-			entry.pending_micromap = RID();
+			if (rd->opacity_micromap_build(entry.pending_micromap) == OK) {
+				entry.micromap = entry.pending_micromap;
+				entry.pending_micromap = RID();
+				omm_bakes_done++;
+			} else {
+				// No BLAS may use it: the surface keeps its any-hit tests. Freed with the entry.
+				entry.failed = true;
+			}
 			entry.bake_state = RTOmmEntry::BAKE_NONE;
-			omm_bakes_done++;
 			entry.triangle_cost.reset();
 			rd->free_rid(entry.cost_buffer);
 			entry.cost_buffer = RID();
@@ -4180,20 +4184,41 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 // Acceleration structure building
 // ---------------------------------------------------------------------------
 
-void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list) {
+Error RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list) {
 	RENDER_TIMESTAMP("BLAS Build");
+
+	// Those that failed last time are built again, refits included: their caches do not list them again by themselves.
+	HashSet<RID> retries;
+	SWAP(retries, unbuilt_blases);
+	auto build_blas = [&](const RID &p_blas) {
+		if (RD::get_singleton()->blas_build(p_blas) != OK) {
+			unbuilt_blases.insert(p_blas);
+		}
+	};
 
 	for (const RID &blas_rid : p_dirty_blas_list) {
 		if (blas_rid.is_valid()) {
-			RD::get_singleton()->blas_build(blas_rid);
+			retries.erase(blas_rid);
+			build_blas(blas_rid);
 		}
 	}
 
 	for (const RID &blas_rid : p_dirty_blas_update_list) {
 		if (blas_rid.is_valid()) {
-			RD::get_singleton()->blas_update(blas_rid);
+			if (retries.erase(blas_rid)) {
+				build_blas(blas_rid);
+			} else if (RD::get_singleton()->blas_update(blas_rid) != OK) {
+				unbuilt_blases.insert(blas_rid);
+			}
 		}
 	}
+
+	for (const RID &blas_rid : retries) {
+		if (RD::get_singleton()->acceleration_structure_is_valid(blas_rid)) { // Else freed since.
+			build_blas(blas_rid);
+		}
+	}
+	render_info_counters.pending_surfaces += unbuilt_blases.size();
 
 	RENDER_TIMESTAMP("TLAS Build");
 
@@ -4204,6 +4229,7 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 		}
 		p_state->tlas_max_instances = needed * 2;
 		p_state->tlas = RD::get_singleton()->tlas_create(p_state->tlas_max_instances, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		ERR_FAIL_COND_V(!p_state->tlas.is_valid(), ERR_CANT_CREATE);
 		RD::get_singleton()->set_resource_name(p_state->tlas, "RT TLAS");
 	}
 
@@ -4215,7 +4241,7 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 		RD::AccelerationStructureInstance &inst = instances[i];
 		inst.id = i;
 		inst.transform = blas_transforms[i];
-		inst.blas = blass[i];
+		inst.blas = _built_blas(blass[i]);
 		inst.flags = BitField<RD::AccelerationStructureInstanceFlagBits>(instance_flags[i]);
 		inst.mask = instance_masks[i];
 		uint32_t sbt_off = (i < sbt_offsets.size()) ? sbt_offsets[i] : 0;
@@ -4223,13 +4249,12 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 	}
 
 	if (tlas_expand_instance_count > 0) {
-		_build_tlas_with_expanded_multimeshes(p_state, instances);
-		return;
+		return _build_tlas_with_expanded_multimeshes(p_state, instances);
 	}
-	RD::get_singleton()->tlas_build(p_state->tlas, instances);
+	return RD::get_singleton()->tlas_build(p_state->tlas, instances);
 }
 
-void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_state, LocalVector<RD::AccelerationStructureInstance> &p_instances) {
+Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_state, LocalVector<RD::AccelerationStructureInstance> &p_instances) {
 	RD *rd = RD::get_singleton();
 	DEV_ASSERT(geometry_data.size() == p_instances.size() && motion_indices.size() == p_instances.size());
 	const uint32_t cpu_count = p_instances.size();
@@ -4243,7 +4268,7 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 		p_state->tlas_instance_buffer_capacity = p_state->tlas_max_instances;
 		p_state->tlas_instance_buffer = rd->storage_buffer_create(p_state->tlas_instance_buffer_capacity * instance_size, {}, 0,
 				RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
-		ERR_FAIL_COND(!p_state->tlas_instance_buffer.is_valid());
+		ERR_FAIL_COND_V(!p_state->tlas_instance_buffer.is_valid(), ERR_CANT_CREATE);
 		rd->set_resource_name(p_state->tlas_instance_buffer, "RT TLAS instances");
 	}
 
@@ -4257,18 +4282,20 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 		const TlasExpandJob &job = tlas_expand_jobs[i];
 		RD::AccelerationStructureInstance &inst = templates[i];
 		inst = RD::AccelerationStructureInstance();
-		inst.blas = job.blas;
+		inst.blas = _built_blas(job.blas);
 		inst.mask = job.mask;
 		inst.flags = BitField<RD::AccelerationStructureInstanceFlagBits>(job.flags);
 		inst.hit_sbt_range = RD::HitShaderBindingTableRange((1ULL << 32) | uint64_t(job.sbt_offset * sbt_records_per_slot));
 	}
 	encoded.resize(MAX(cpu_count, job_count) * instance_size);
-	ERR_FAIL_COND(rd->tlas_instances_encode(templates, encoded.ptr()) != OK);
+	Error err = rd->tlas_instances_encode(templates, encoded.ptr());
+	ERR_FAIL_COND_V(err != OK, err);
 	for (uint32_t i = 0; i < job_count; i++) {
 		memcpy(tlas_expand_jobs[i].data.instance_tail, encoded.ptr() + i * instance_size + 48, 16);
 	}
 	if (cpu_count > 0) {
-		ERR_FAIL_COND(rd->tlas_instances_encode(p_instances, encoded.ptr()) != OK);
+		err = rd->tlas_instances_encode(p_instances, encoded.ptr());
+		ERR_FAIL_COND_V(err != OK, err);
 		rd->buffer_update(p_state->tlas_instance_buffer, 0, cpu_count * instance_size, encoded.ptr());
 	}
 
@@ -4382,10 +4409,12 @@ void RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p_
 			tlas_blases.push_back(inst.blas);
 		}
 	}
-	for (const TlasExpandJob &job : tlas_expand_jobs) {
-		tlas_blases.push_back(job.blas);
+	for (const RD::AccelerationStructureInstance &inst : templates) {
+		if (inst.blas.is_valid()) {
+			tlas_blases.push_back(inst.blas);
+		}
 	}
-	rd->tlas_build_from_buffer(p_state->tlas, p_state->tlas_instance_buffer, total, tlas_blases);
+	return rd->tlas_build_from_buffer(p_state->tlas, p_state->tlas_instance_buffer, total, tlas_blases);
 }
 
 void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
@@ -6722,10 +6751,17 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	finalize_buffers(state);
 	// The cut-outs baked into opacity micromaps and the micromaps built, before the BLASes that use them.
 	_omm_dispatch_bakes();
-	build_acceleration_structures(state, dirty_blas_list, dirty_blas_update_list);
+	const Error err = build_acceleration_structures(state, dirty_blas_list, dirty_blas_update_list);
 
 	_record_render_info(p_render_data);
 
+	if (err != OK) {
+		// The view's TLAS is missing, or an earlier frame's: its instances do not match this frame's records, nor its BLASes
+		// the ones still alive. Without a state the callers trace nothing; the next frame builds again.
+		ERR_PRINT_ONCE("The scene's acceleration structure could not be built: no ray is traced until it is.");
+		front_layer_instance_count = 0;
+		return nullptr;
+	}
 	return state;
 }
 

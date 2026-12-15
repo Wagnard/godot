@@ -20,10 +20,10 @@
 			Number of AABBs in [member aabb_buffer]. Active when [member geometry_type] is [constant TYPE_AABBS].
 		</member>
 		<member name="aabb_offset" type="int" setter="set_aabb_offset" getter="get_aabb_offset" default="0">
-			Byte offset of the first AABB in [member aabb_buffer]. Active when [member geometry_type] is [constant TYPE_AABBS].
+			Byte offset of the first AABB in [member aabb_buffer]. Must be a multiple of 8. Active when [member geometry_type] is [constant TYPE_AABBS].
 		</member>
 		<member name="aabb_stride" type="int" setter="set_aabb_stride" getter="get_aabb_stride" default="24">
-			Number of bytes between each AABB entry in [member aabb_buffer]. Active when [member geometry_type] is [constant TYPE_AABBS].
+			Number of bytes between each AABB entry in [member aabb_buffer]. Must be a multiple of 8, and at least 24. Active when [member geometry_type] is [constant TYPE_AABBS].
 		</member>
 		<member name="flags" type="int" setter="set_flags" getter="get_flags" enum="RenderingDevice.AccelerationStructureGeometryFlagBits" is_bitfield="true" default="0">
 			Flags for the geometry.

@@ -596,10 +596,14 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 				ERR_FAIL_COND_V_MSG(a_in.count == 0, RID(), "An AABB geometry must have at least one AABB.");
 				ERR_FAIL_COND_V_MSG(a_in.stride < 24, RID(), "AABB stride must be at least 24 bytes (two float3: min, max).");
+				// VUID-VkAccelerationStructureGeometryAabbsDataKHR-stride-03545 and VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03714;
+				// D3D12_RAYTRACING_AABB_BYTE_ALIGNMENT.
+				ERR_FAIL_COND_V_MSG((a_in.stride % 8) != 0, RID(), "AABB stride must be a multiple of 8 bytes.");
+				ERR_FAIL_COND_V_MSG((a_in.offset % 8) != 0, RID(), "The AABB offset must be 8-byte aligned.");
 
 				Buffer *aabb_buffer = storage_buffer_owner.get_or_null(a_in.buffer);
 				ERR_FAIL_NULL_V_MSG(aabb_buffer, RID(), "The AABB buffer must be a valid storage buffer.");
-				ERR_FAIL_COND_V_MSG((a_in.offset + a_in.count * a_in.stride) > aabb_buffer->size, RID(), "The specified AABB offset/count/stride are outside the range of the AABB buffer.");
+				ERR_FAIL_COND_V_MSG((a_in.offset + uint64_t(a_in.count) * a_in.stride) > aabb_buffer->size, RID(), "The specified AABB offset/count/stride are outside the range of the AABB buffer.");
 
 				rdd_geometry.type = RDD::AccelerationStructureGeometry::TYPE_AABBS;
 				a_out.buffer = aabb_buffer->driver_id;
@@ -620,6 +624,7 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 	AccelerationStructure acceleration_structure;
 	acceleration_structure.type = RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+	acceleration_structure.allow_update = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 	acceleration_structure.driver_id = driver->blas_create(rdd_geometries, p_flags);
 	ERR_FAIL_COND_V_MSG(!acceleration_structure.driver_id, RID(), "Failed to create BLAS.");
 	acceleration_structure.size = driver->acceleration_structure_get_size_bytes(acceleration_structure.driver_id);
@@ -791,6 +796,7 @@ bool RenderingDevice::acceleration_structure_is_valid(RID p_acceleration_structu
 }
 
 static constexpr const char *ACCELERATION_STRUCTURE_BUILD_IN_LIST_ERROR = "Acceleration structures can't be built while a draw, compute or raytracing list is being created.";
+static constexpr const char *BLAS_UPDATE_NOT_ALLOWED_ERROR = "A BLAS can only be updated if it was created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.";
 
 Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
@@ -820,6 +826,7 @@ Error RenderingDevice::blas_update(RID p_blas) {
 
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V_MSG(!blas->allow_update, ERR_INVALID_PARAMETER, BLAS_UPDATE_NOT_ALLOWED_ERROR);
 	// A refit reads the previous build; refitting a BLAS that never built would traverse uninitialized memory.
 	ERR_FAIL_COND_V_MSG(blas->invalidated, ERR_INVALID_PARAMETER, "BLAS has never been built; build it before updating it.");
 
@@ -862,7 +869,10 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	draw_trackers.clear();
 	RDG::RecordedAccelerationStructureBuild build;
 	err = _tlas_write_instances(tlas, p_tlas, p_instances, &draw_trackers, &blases, build);
-	ERR_FAIL_COND_V(err != OK, err);
+	if (err != OK) {
+		tlas->invalidated = true;
+		return err;
+	}
 
 	draw_graph->add_tlas_build(tlas->driver_id, tlas->scratch_buffer, build.instance_buffer, build.instance_offset, build.instance_count, blases, tlas->draw_tracker, draw_trackers);
 	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
@@ -1217,6 +1227,7 @@ Error RenderingDevice::_blas_batch_add(RID p_blas, bool p_refit) {
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
 	ERR_FAIL_COND_V(blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V_MSG(p_refit && !blas->allow_update, ERR_INVALID_PARAMETER, BLAS_UPDATE_NOT_ALLOWED_ERROR);
 	// The builds of a batch run concurrently, so a second build of the same BLAS would race the first.
 	ERR_FAIL_COND_V_MSG(blas->build_serial == acceleration_structure_build_serial, ERR_INVALID_PARAMETER, "BLAS appears more than once in the batch.");
 

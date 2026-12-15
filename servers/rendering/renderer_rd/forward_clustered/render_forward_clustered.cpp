@@ -1419,12 +1419,14 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(p_render_data->environment);
 		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(p_render_data->environment);
 		uint32_t ss_flags = 0;
+		if ((p_opaque_render_buffers || raster_rt_shadow_mask_lit) && raster_rt_shadow_mask.is_valid() && RD::get_singleton()->texture_is_valid(raster_rt_shadow_mask)) {
+			ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK;
+		}
 		if (p_opaque_render_buffers) {
 			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
 			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
 			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
 			ss_flags |= bool(GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/contact_shadow/enabled")) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
-			ss_flags |= (raster_rt_shadow_mask.is_valid() && RD::get_singleton()->texture_is_valid(raster_rt_shadow_mask)) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK : 0;
 
 			if (rd.is_valid()) {
 				Ref<RenderBufferDataForwardClustered> rb_data;
@@ -3035,6 +3037,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	// The traced shadows of the directional lights the light buffers gave a layer, after the depth pre-pass and the shadow
 	// passes (the TLAS is built after them: TLAS-BUILD-BARRIER-FIXES).
 	raster_rt_shadow_mask = RID();
+	raster_rt_shadow_mask_lit = false;
 	if (raster_rt_shadows_enabled && p_render_data->raster_rt_shadows && !p_render_data->raster_rt_shadow_lights.is_empty() && rb_data.is_valid() && p_normal_roughness_slices && p_normal_roughness_slices[0].is_valid()) {
 		RENDER_TIMESTAMP("Ray Traced Shadows");
 		raster_rt_shadow_mask = _render_raster_rt_shadow_mask(p_render_data, p_normal_roughness_slices[0]);
@@ -6461,7 +6464,8 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 	}
 	if (raster_rt_shadows_enabled) {
 		// The traced shadow mask of the opaque surfaces: the opaque passes read it at the pixel it was traced for, the others
-		// the shadow maps (SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK, set for the opaque passes' scene data only).
+		// the shadow maps (SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOW_MASK, set for the opaque passes' scene data only, unless
+		// the mask holds light only: raster_rt_shadow_mask_lit).
 		RD::Uniform u;
 		u.binding = 47;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;

@@ -1079,7 +1079,13 @@ class RenderRaytracing {
 	RID tlas_expand_material_template_buffer;
 	uint32_t tlas_expand_template_capacity = 0;
 	// Writes the jobs' instances, records and motion after the CPU's, then builds the TLAS from p_instances and them.
-	void _build_tlas_with_expanded_multimeshes(RTViewportState *p_state, LocalVector<RD::AccelerationStructureInstance> &p_instances);
+	Error _build_tlas_with_expanded_multimeshes(RTViewportState *p_state, LocalVector<RD::AccelerationStructureInstance> &p_instances);
+
+	// The BLASes whose last build or refit failed (no memory left for its scratch buffer): the TLAS leaves them out, as one
+	// BLAS that was not built has it refused, and the next build_acceleration_structures() builds them again.
+	HashSet<RID> unbuilt_blases;
+	// p_blas, or none (an inactive instance) when it is not built.
+	RID _built_blas(const RID &p_blas) const { return unbuilt_blases.is_empty() || !unbuilt_blases.has(p_blas) ? p_blas : RID(); }
 
 	// Merged MultiMeshes whose material's vertex() moves them (wind), displaced after the merge.
 	struct MMDisplaceRequest {
@@ -1532,7 +1538,8 @@ private:
 			LocalVector<RID> &r_dirty_blas_update_list,
 			RTSurfaceData *r_surf_data);
 	void update_procedural_blas(RTProceduralState *p_state, LocalVector<RID> &r_dirty_blas_list);
-	void build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list);
+	// Fails when the view has no TLAS of this frame: it must not be traced.
+	Error build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list);
 	void finalize_buffers(RTViewportState *p_state);
 	void prepare_frame();
 
@@ -1552,6 +1559,7 @@ public:
 	// p_shadows_only: for the ray queries of a rasterized view's ray traced shadows (RTRasterShadows), which use no hit
 	// group: every material counts as ready (none is requested, none waited for), procedural geometry is left out (a ray
 	// query cannot run its intersection code), and the view does not count as traced with p_rt_flags.
+	// nullptr: no TLAS of this frame (nothing to trace, or its build failed), no ray may be traced.
 	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_shadows_only = false);
 	// Queues the hit groups of these materials' shaders (duplicates and freed materials allowed), whether or not their
 	// instances are in a TLAS yet: compiled by the next pipeline build.
