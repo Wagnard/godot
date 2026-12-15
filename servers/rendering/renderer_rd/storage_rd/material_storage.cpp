@@ -2375,6 +2375,8 @@ void MaterialStorage::shader_set_code_rt(RID p_shader, const String &p_code_rt) 
 	Shader *shader = shader_owner.get_or_null(p_shader);
 	ERR_FAIL_NULL(shader);
 
+	MutexLock lock(*shader->mutex); // Materials created in other threads join the owners under it.
+
 	const bool changed = shader->code_rt != p_code_rt;
 	shader->code_rt = p_code_rt;
 	shader->update_rt_hashes();

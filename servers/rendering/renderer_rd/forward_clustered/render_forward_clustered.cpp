@@ -6917,6 +6917,7 @@ void RenderForwardClustered::_update_global_pipeline_data_requirements_from_proj
 		scene_shader.enable_advanced_shader_groups(SceneShaderForwardClustered::ADVANCED_FEATURE_MOTION_VECTORS);
 		global_pipeline_data_required.use_motion_vectors = true;
 	}
+	global_pipeline_data_published.set(global_pipeline_data_required.key);
 }
 
 void RenderForwardClustered::_update_global_pipeline_data_requirements_from_light_storage() {
@@ -8024,6 +8025,7 @@ void RenderForwardClustered::_update_dirty_geometry_instances() {
 }
 
 void RenderForwardClustered::_update_dirty_geometry_pipelines() {
+	global_pipeline_data_published.set(global_pipeline_data_required.key);
 	if (global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
 		// Go through the entire list of surfaces and compile pipelines for everything again.
 		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compilation_all_list) {
@@ -8405,6 +8407,8 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
 	uint32_t surface_count = 0;
 	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
+	GlobalPipelineData global_pipeline_data = {};
+	global_pipeline_data.key = global_pipeline_data_published.get();
 	Vector<ShaderPipelinePair> pipeline_pairs;
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
@@ -8414,13 +8418,20 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardClustered::MaterialData *material = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		if (material == nullptr || !material->shader_data->is_valid()) {
+		if (material == nullptr) {
 			continue;
 		}
 
 		SceneShaderForwardClustered::ShaderData *shader = material->shader_data;
+		// The shader keeps its code until the surface's pipelines are submitted, not while they are waited for below: set_code()
+		// waits for them itself. The shared shadow material needs no lock, its code is set once, before any mesh.
+		RWLockRead code_read_lock(shader->code_lock);
+		if (!shader->is_valid()) {
+			continue;
+		}
+
 		SceneShaderForwardClustered::ShaderData *shader_shadow = shader;
-		if (material->shader_data->uses_shared_shadow_material()) {
+		if (shader->uses_shared_shadow_material()) {
 			SceneShaderForwardClustered::MaterialData *material_shadow = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 			if (material_shadow != nullptr) {
 				shader_shadow = material_shadow->shader_data;
@@ -8428,10 +8439,6 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 					mesh_surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, i);
 				}
 			}
-		}
-
-		if (!shader->is_valid()) {
-			continue;
 		}
 
 		SurfacePipelineData surface;
@@ -8442,20 +8449,24 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.shader = shader;
 		surface.shader_shadow = shader_shadow;
 		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
-		surface.uses_opaque = !material->shader_data->uses_alpha_pass() || (material_alpha_antialiasing != MATERIAL_ALPHA_ANTIALIASING_ALWAYS && material->shader_data->uses_alpha_pass_for_alpha_antialiasing_only());
-		surface.uses_transparent = material->shader_data->uses_alpha_pass();
-		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && material->shader_data->uses_depth_in_alpha_pass());
+		surface.uses_opaque = !shader->uses_alpha_pass() || (material_alpha_antialiasing != MATERIAL_ALPHA_ANTIALIASING_ALWAYS && shader->uses_alpha_pass_for_alpha_antialiasing_only());
+		surface.uses_transparent = shader->uses_alpha_pass();
+		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && shader->uses_depth_in_alpha_pass());
 		surface.can_use_lightmap = mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_TEX_UV2;
 		// As _geometry_instance_add_surface_with_material() classifies the surface for the path tracer, from its material
 		// alone (an instance's own pathtracing_rasterized is known only with the instance).
-		const bool rt_alpha = rt_uses_alpha_pass(shader);
+		bool rt_alpha = false;
+		{
+			MutexLock rt_lock(shader->rt_mutex);
+			rt_alpha = rt_uses_alpha_pass(shader);
+		}
 		surface.pt_rasterized = shader->pathtracing_rasterized && !rt_alpha;
 		surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
 		surface.pt_transparent = rt_alpha || surface.pt_rasterized;
 		if (surface.pt_transparent || (raster_rt_shadows_enabled && surface.uses_transparent && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT)) {
 			shader->request_rt_shadows_groups(); // As _geometry_instance_add_surface_with_material() will.
 		}
-		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);
+		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);
 	}
 
 	// Wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.

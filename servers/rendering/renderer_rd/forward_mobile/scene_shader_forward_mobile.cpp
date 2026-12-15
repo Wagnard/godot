@@ -44,6 +44,8 @@ using namespace RendererSceneRenderImplementation;
 void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	// The pipelines compiling with the previous code read the members and the version changed below.
 	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+	// So do the meshes loading in other threads.
+	RWLockWrite code_write_lock(code_lock);
 
 	//compile
 

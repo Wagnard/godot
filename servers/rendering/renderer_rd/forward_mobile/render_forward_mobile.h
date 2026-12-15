@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/paged_allocator.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -702,6 +703,9 @@ public:
 
 	GlobalPipelineData global_pipeline_data_compiled = {};
 	GlobalPipelineData global_pipeline_data_required = {};
+	// The key of global_pipeline_data_required for the meshes loading in other threads (mesh_generate_pipelines()): the render
+	// thread sets the bits of the former one by one. Set again whenever pipelines are compiled for new requirements.
+	SafeNumeric<uint32_t> global_pipeline_data_published;
 
 	typedef Pair<SceneShaderForwardMobile::ShaderData *, SceneShaderForwardMobile::ShaderData::PipelineKey> ShaderPipelinePair;
 

@@ -71,6 +71,8 @@ static String _shader_debug_name(const String &p_path, const String &p_code) {
 void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	// The pipelines compiling with the previous code read the members and the version changed below.
 	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
+	// So do the meshes loading in other threads.
+	RWLockWrite code_write_lock(code_lock);
 
 	//compile
 
@@ -376,6 +378,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_rt) {
 	// No `#if defined(RT)` divergence
 	if (p_code_rt.is_empty() || p_code_rt == code) {
+		MutexLock rt_lock(rt_mutex);
 		if (rt) {
 			memdelete(rt);
 			rt = nullptr;
@@ -451,6 +454,7 @@ void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_r
 
 	if (err != OK) {
 		// RT compile failed: drop any prior divergence -> fall back to raster.
+		MutexLock rt_lock(rt_mutex);
 		if (rt) {
 			memdelete(rt);
 			rt = nullptr;
@@ -463,6 +467,7 @@ void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_r
 		blend_modei = BLEND_MODE_ALPHA_TO_COVERAGE;
 	}
 
+	MutexLock rt_lock(rt_mutex);
 	if (!rt) {
 		rt = memnew(RTClassification);
 	}

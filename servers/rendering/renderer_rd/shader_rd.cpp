@@ -1024,11 +1024,12 @@ bool ShaderRD::version_free(RID p_version) {
 			shader_versions_embedded_set.erase({ this, p_version });
 		}
 
-		version->mutex->lock();
+		Mutex *version_mutex = version->mutex; // The version does not exist any more once its RID is freed.
+		version_mutex->lock();
 		_clear_version(version);
 		version_owner.free(p_version);
-		version->mutex->unlock();
-		memdelete(version->mutex);
+		version_mutex->unlock();
+		memdelete(version_mutex);
 	} else {
 		return false;
 	}

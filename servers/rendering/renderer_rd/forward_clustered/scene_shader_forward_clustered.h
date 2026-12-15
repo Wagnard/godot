@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/os/rw_lock.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl.gen.h"
@@ -326,6 +327,10 @@ public:
 		void _create_pipeline(PipelineKey p_pipeline_key);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
+		// set_code() holds it for writing. A mesh load reads the members below, the version and the vertex input masks from its
+		// own thread with a read lock, so it never keeps a mask of the previous code for the new one.
+		RWLock code_lock;
+
 		RID version;
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_RT_CAPTURE + 1;
@@ -442,6 +447,9 @@ public:
 			bool force_transparent = false; // render_mode rt_force_transparent
 		};
 		RTClassification *rt = nullptr;
+		// set_code_rt() changes it under this mutex, and the mesh loads read it under it from their own threads. Not under
+		// code_lock: a load holds that one while the shader compiles, which set_code_rt() (render thread) must not wait for.
+		Mutex rt_mutex;
 
 		enum RTBlendClass {
 			RT_BLEND_OPAQUE,
