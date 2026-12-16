@@ -72,7 +72,7 @@ public:
 
 	uint32_t directional_light_count = 0;
 	bool directional_light_soft_shadows = false;
-	bool shadows_from_ray_queries = false; ///< Every reader of the light buffers traces the shadows: they need no shadow map.
+	bool shadows_from_ray_queries = false; ///< The readers of the light buffers trace the shadows: they need no shadow map.
 	RSE::ShadowRenderer shadow_renderer = RSE::SHADOW_RENDERER_RASTERIZER; ///< Whose Light3D shadow toggle the light buffers follow.
 
 	bool lightmap_bicubic_filter = false;

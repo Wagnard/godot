@@ -444,16 +444,28 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// rendering/pathtracing/volumetric_fog_shadows: the fog traces its lights' shadows through the TLAS once it is built
 	// (below), and no shadow map is rendered for it (RendererSceneCull::_render_scene()).
 	const bool fog_traces_shadows = volumetric_fog && _fog_traces_shadows();
-	// The light buffers' readers in this view, the fog and the rasterized transparent surfaces, trace their shadows: those
-	// follow the path tracer's shadow toggles, without a shadow map. Where one of them reads the maps, rendered by the
-	// rasterizer's toggles, both follow these.
-	p_render_data->shadows_from_ray_queries = p_render_data->scene_data->view_count == 1 && _transparent_pass_traces_shadows() && (!volumetric_fog || fog_traces_shadows);
+	// The light buffers' readers in this view are the fog and the rasterized transparent surfaces. Where they trace their
+	// shadows, these follow the path tracer's shadow toggles, without a shadow map; a fog that reads the maps follows the
+	// rasterizer's, by which they are rendered.
+	const bool transparent_traces_shadows = p_render_data->scene_data->view_count == 1 && _transparent_pass_traces_shadows();
+	const bool fog_reads_shadow_maps = volumetric_fog && !fog_traces_shadows;
+	p_render_data->shadows_from_ray_queries = transparent_traces_shadows && !fog_reads_shadow_maps;
 	p_render_data->shadow_renderer = p_render_data->shadows_from_ray_queries ? RSE::SHADOW_RENDERER_PATH_TRACER : RSE::SHADOW_RENDERER_RASTERIZER;
 	uint32_t pt_directional_light_count = 0;
 	uint32_t pt_positional_light_count = 0;
-	if (volumetric_fog && !fog_traces_shadows) {
+	if (fog_reads_shadow_maps) {
 		// The volumetric fog lights its volume through the shadow maps, as in raster: render them, then update it.
 		_pre_opaque_render(p_render_data, false, false, false, false, false, nullptr, nullptr);
+		if (transparent_traces_shadows) {
+			// The fog's pass is recorded: the light buffers are filled again for the transparent surfaces, which trace their
+			// shadows. The clusters, of the same lights in the same order, are baked already.
+			p_render_data->shadows_from_ray_queries = true;
+			p_render_data->shadow_renderer = RSE::SHADOW_RENDERER_PATH_TRACER;
+			ClusterBuilderRD *cluster_builder = current_cluster_builder;
+			current_cluster_builder = nullptr;
+			RendererRD::LightStorage::get_singleton()->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, true, pt_directional_light_count, pt_positional_light_count, p_render_data->directional_light_soft_shadows);
+			current_cluster_builder = cluster_builder;
+		}
 	} else {
 		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count);
 		if (rb_data.is_valid() && !fog_traces_shadows) {
