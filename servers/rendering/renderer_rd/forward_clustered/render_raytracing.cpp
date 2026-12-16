@@ -8126,13 +8126,15 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 
 		// Upload light buffer.
 		{
-			uint32_t buf_size = RT_LIGHTS_MAX * sizeof(RT_LightData);
 			if (!p_state->light_buffer.is_valid()) {
-				p_state->light_buffer = RD::get_singleton()->storage_buffer_create(buf_size, {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
+				p_state->light_buffer = RD::get_singleton()->storage_buffer_create(RT_LIGHTS_MAX * sizeof(RT_LightData), {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 				ERR_FAIL_COND_V(!p_state->light_buffer.is_valid(), RID());
 				RD::get_singleton()->set_resource_name(p_state->light_buffer, "RT Light Buffer");
 			}
-			ERR_FAIL_COND_V(RD::get_singleton()->buffer_update(p_state->light_buffer, 0, buf_size, rt_light_data.ptr()) != OK, RID());
+			// The frame's lights only: no shader reads past RT_PARAM_LIGHT_COUNT, nor does the grid hold another light.
+			if (rt_light_count > 0) {
+				ERR_FAIL_COND_V(RD::get_singleton()->buffer_update(p_state->light_buffer, 0, rt_light_count * sizeof(RT_LightData), rt_light_data.ptr()) != OK, RID());
+			}
 		}
 
 		if (!p_state->params_buffer.is_valid()) {
