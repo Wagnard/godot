@@ -73,7 +73,7 @@ public:
 		RID dlss_rr_diffuse_albedo; // Diffuse albedo buffer (RGB)
 		RID dlss_rr_specular_albedo; // Specular albedo buffer (RGB)
 		RID dlss_rr_normal_roughness; // World-space normal (XYZ) + roughness (W)
-		RID dlss_rr_specular_hit_dist; // Specular hit distance (R16F, -1 = sky)
+		RID dlss_rr_specular_hit_dist; // Specular hit distance (R16F, 65504 = sky, -1 = none known)
 		// Specular motion vectors (RG16F, the velocity's convention). When valid, tagged instead of the hit distance.
 		RID dlss_rr_specular_motion_vectors;
 		RID dlss_rr_color_before_transparency; // Noisy color before the transparent pass (optional)

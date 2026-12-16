@@ -689,6 +689,9 @@ vec3 shadow_transmittance_load(PathPayload p) {
 // Bounce limits
 #define MAX_DIFFUSE_BOUNCES 2u
 #define MAX_DENOISER_SPECULAR_HIT_THRESHOLD 0.25
+// dlss_rr_specular_hit_dist where the background is what the pixel shows or reflects: "use FP16_MAX (65504.0)" (DLSS-RR Integration
+// Guide, 3.4.9). -1 is for no distance known (a rough surface).
+#define DLSS_RR_BACKGROUND_HIT_DISTANCE 65504.0
 
 // ============================================================================
 // CONSTANTS

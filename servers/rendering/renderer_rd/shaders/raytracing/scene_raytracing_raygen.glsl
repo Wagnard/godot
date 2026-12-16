@@ -328,9 +328,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	if (r.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 		float spec_t;
 		vec3 unused_motion;
-		if (rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion)) {
-			spec_hit_dist = spec_t;
-		}
+		spec_hit_dist = rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion) ? spec_t : DLSS_RR_BACKGROUND_HIT_DISTANCE;
 	}
 #endif
 	imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
@@ -494,7 +492,7 @@ void main() {
 			// The reflected point's direct light and one indirect bounce, as Lumen's front layer reflections: a full path
 			// for every pixel of a window close to the camera doubled the cost of the trace.
 			uint front_layer_bounces = min(max_bounces, 1u);
-			float front_reflection_t = -1.0; // As dlss_rr_specular_hit_dist: -1 when the reflection reaches the sky.
+			float front_reflection_t = -1.0; // -1 when the reflection reaches the sky.
 			float front_segments_t = 0.0;
 			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
 				if (bounce == front_layer_bounces) {
@@ -535,7 +533,7 @@ void main() {
 				const float roughness = mix(normal_roughness.w, front_roughness, front_reflectance);
 				if (front_reflectance >= 0.5) {
 					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(front_normal, roughness));
-					imageStore(dlss_rr_specular_hit_dist, guide_pixel, vec4(front_reflection_t));
+					imageStore(dlss_rr_specular_hit_dist, guide_pixel, vec4(front_reflection_t < 0.0 ? DLSS_RR_BACKGROUND_HIT_DISTANCE : front_reflection_t));
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 					// The motion of the reflection, as the hit distance tells it: the virtual point behind the surface along
 					// the view ray, which moves with the surface as rt_specular_motion_vector()'s; what it reflects is taken as still
@@ -956,6 +954,9 @@ void main() {
 #ifdef USE_SER
 #extension GL_EXT_shader_invocation_reorder : enable
 #endif
+#ifdef TEXTURE_STREAMING
+#extension GL_KHR_memory_scope_semantics : require
+#endif
 
 #define GLSL 1
 #define RT_STAGE_CLOSEST_HIT 1
@@ -997,8 +998,9 @@ void rt_streaming_feedback(GeometryData p_geom, float p_footprint_sq) {
 	const uint slot = p_geom.material_feedback - 1u;
 	// The level the view's samplers read (bindings 16-27 are raster's, with the mipmap bias), as raster's feedback.
 	const uint required = ~floatBitsToUint(streaming_footprint_sq_biased(p_footprint_sq));
-	// A plain read first: most hits repeat a value already stored, and atomics on a few hot slots serialize.
-	if (rt_material_feedback.data[slot] < required) {
+	// A read first: most hits repeat a value already stored, and read-modify-writes on a few hot slots serialize. An atomic one,
+	// as other hits write the slot meanwhile (Vulkan, "Memory Model", "Data Race").
+	if (atomicLoad(rt_material_feedback.data[slot], gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed) < required) {
 		atomicMax(rt_material_feedback.data[slot], required);
 	}
 }

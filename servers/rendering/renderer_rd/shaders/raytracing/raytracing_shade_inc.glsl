@@ -235,7 +235,7 @@ bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, 
 /// MAX_DENOISER_SPECULAR_HIT_THRESHOLD the reflection is too blurred to follow: the surface's own motion. With the
 /// geometry normal: the waves of a normal map would scatter the virtual image per pixel. The reflected point is the
 /// closest hit of the reflection ray (NVIDIA's query stopped at the first hit found, a farther one at times). r_hit_dist:
-/// the reflection's distance, -1 where it reaches the sky, as dlss_rr_specular_hit_dist holds it.
+/// the reflection's distance as dlss_rr_specular_hit_dist holds it (DLSS_RR_BACKGROUND_HIT_DISTANCE, -1 for none).
 vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin, vec3 p_ray_dir, vec2 p_surface_motion_vector, vec3 p_reflector_motion, out float r_hit_dist) {
 	r_hit_dist = -1.0;
 	if (p_roughness >= MAX_DENOISER_SPECULAR_HIT_THRESHOLD) {
@@ -258,6 +258,7 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 	const bool hit = rt_specular_trace(spec_origin, spec_dir, true, spec_t, reflected_motion);
 	if (!hit) {
 		// The sky, at infinity: only the camera's rotation moves it (rt_background_motion_t()).
+		r_hit_dist = DLSS_RR_BACKGROUND_HIT_DISTANCE;
 		return rt_motion_vector(hit_relative - V * rt_background_motion_t(), vec3(0.0));
 	}
 	r_hit_dist = spec_t;
@@ -446,9 +447,7 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		if (roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD && rt_ray_is_finite(spec_origin, spec_dir, 10000.0)) {
 			float spec_t;
 			vec3 unused_motion;
-			if (rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion)) {
-				spec_hit_dist = spec_t;
-			}
+			spec_hit_dist = rt_specular_trace(spec_origin, spec_dir, false, spec_t, unused_motion) ? spec_t : DLSS_RR_BACKGROUND_HIT_DISTANCE;
 		}
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 #endif
@@ -1056,7 +1055,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 			imageStore(dlss_rr_specular_albedo, pixel, vec4(0.0));
 			imageStore(dlss_rr_normal_roughness, pixel, vec4(-ray_dir, 0.0));
 #ifdef DLSS_RR_ENABLED
-			imageStore(dlss_rr_specular_hit_dist, pixel, vec4(-1.0));
+			imageStore(dlss_rr_specular_hit_dist, pixel, vec4(DLSS_RR_BACKGROUND_HIT_DISTANCE));
 #endif
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 			imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(rt_primary_velocity, 0.0, 0.0));
