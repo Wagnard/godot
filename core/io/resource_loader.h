@@ -198,7 +198,6 @@ private:
 		ThreadLoadTask *parent_task = nullptr;
 		HashSet<String> sub_tasks;
 
-		bool awaited : 1; // If it's in the pool, this helps not awaiting from more than one dependent thread.
 		bool need_wait : 1;
 		bool in_progress_check : 1; // Measure against recursion cycles in progress reporting. Cycles are not expected, but can happen due to how it's currently implemented.
 		bool use_sub_threads : 1;
@@ -214,7 +213,6 @@ private:
 		LocalVector<ResourceChangedConnection> resource_changed_connections;
 
 		ThreadLoadTask() :
-				awaited(false),
 				need_wait(true),
 				in_progress_check(false),
 				use_sub_threads(false),
@@ -222,7 +220,10 @@ private:
 				finished_load(false),
 				connections_propagated(false) {}
 	};
-	static void _run_load_task(void *p_userdata);
+	static void _run_load_task(void *p_userdata, bool p_queued = false);
+	static void _run_load_task_in_pool(void *p_userdata);
+	static void _release_load_token(LoadToken *p_load_token);
+	static void _free_finished_pool_tasks();
 
 	static thread_local bool import_thread;
 	static thread_local int load_nesting;
@@ -236,6 +237,11 @@ private:
 	static HashMap<int, String> thread_waiting_on;
 	static LocalVector<int> yielders;
 	static bool cleaning_tasks;
+
+	// A load can be over, and its resource used, long before the pool task made for it is: another thread may have run the load,
+	// with the task still queued. Both are guarded by thread_load_mutex.
+	static uint32_t pool_tasks_running; // Queued ones included: those that may still use the data of their load.
+	static LocalVector<WorkerThreadPool::TaskID> finished_pool_tasks; // The pool keeps a task until its ID is waited for.
 
 	static HashMap<String, LoadToken *> user_load_tokens;
 
