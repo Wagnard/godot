@@ -115,7 +115,7 @@ vec3 lights_positional_projector(RTLightData p_light, vec3 p_dir) {
 
 struct LightSample {
 	vec3 cone_axis; // Direction to sample around (normalized).
-	float cos_theta_max; // Cone half-angle cosine (1.0 = point, 0.0 = hemisphere).
+	float one_minus_cos_theta_max; // 1 minus the cone half-angle's cosine (0.0 = point, 1.0 = hemisphere): the cosine itself rounds a small cone away.
 	vec3 emission; // Light radiance.
 	float distance_sq; // Squared distance to light (0 = directional).
 	float max_distance; // Max shadow ray distance.
@@ -138,49 +138,43 @@ vec3 lights_local_to_world(vec3 local_dir, vec3 axis) {
 // Prepare unified cone sample from any light type.
 LightSample lights_prepare_sample(vec3 hit_pos, RTLightData light) {
 	LightSample s;
-
-	vec3 to_light = light.position - hit_pos;
-	float dist_sq = dot(to_light, to_light);
-	float inv_dist = inversesqrt(dist_sq + 1e-10);
-	float dist = dist_sq * inv_dist;
-
-	float is_directional = (light.type == RT_LIGHT_TYPE_DIRECTIONAL) ? 1.0 : 0.0;
-
-	// Cone axis.
-	vec3 sphere_axis = to_light * inv_dist;
-	vec3 dir_axis = -normalize(light.position);
-	s.cone_axis = mix(sphere_axis, dir_axis, is_directional);
-
-	// Distance (0 for directional = no falloff).
-	s.distance_sq = mix(dist_sq, 0.0, is_directional);
-
-	// Cone angle from subtended solid angle.
-	float sin_theta_sphere = clamp(light.radius * inv_dist, 0.0, 1.0);
-	float cos_theta_sphere = sqrt(max(0.0, 1.0 - sin_theta_sphere * sin_theta_sphere));
-	float cos_theta_dir = cos(light.radius);
-	s.cos_theta_max = mix(cos_theta_sphere, cos_theta_dir, is_directional);
-	s.cos_theta_max = min(s.cos_theta_max, 0.999999);
-
 	s.emission = light.emission;
 
-	// Max shadow ray distance.
-	float sphere_max = dist + light.radius;
-	float dir_max = 10000.0;
-	s.max_distance = mix(sphere_max, dir_max, is_directional);
+	if (light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
+		s.cone_axis = -normalize(light.position);
+		s.distance_sq = 0.0; // No falloff.
+		// 1 - cos(a) = 2 sin^2(a / 2), exact for small angles; 0 for a light without a size: the axis itself, a hard shadow.
+		const float sin_half_angle = sin(0.5 * light.radius);
+		s.one_minus_cos_theta_max = 2.0 * sin_half_angle * sin_half_angle;
+		s.max_distance = 10000.0;
+	} else {
+		const vec3 to_light = light.position - hit_pos;
+		const float dist_sq = dot(to_light, to_light);
+		const float inv_dist = inversesqrt(dist_sq + 1e-10);
+		s.cone_axis = to_light * inv_dist;
+		s.distance_sq = dist_sq;
+		// The cone the sphere subtends: 1 - cos(a) = sin^2(a) / (1 + cos(a)).
+		const float sin_theta_max = clamp(light.radius * inv_dist, 0.0, 1.0);
+		const float sin2_theta_max = sin_theta_max * sin_theta_max;
+		s.one_minus_cos_theta_max = sin2_theta_max / (1.0 + sqrt(1.0 - sin2_theta_max));
+		s.max_distance = dist_sq * inv_dist + light.radius;
+	}
 
 	return s;
 }
 
 // Sample a direction within the light's cone.
 vec3 lights_sample_cone(LightSample ls, vec2 u, out float pdf) {
-	float cos_theta = 1.0 - u.x * (1.0 - ls.cos_theta_max);
-	float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+	// Uniform in the cone's solid angle; sin^2 = (1 - cos) (1 + cos), without the loss of 1 - cos^2 in a narrow cone.
+	float one_minus_cos_theta = u.x * ls.one_minus_cos_theta_max;
+	float cos_theta = 1.0 - one_minus_cos_theta;
+	float sin_theta = sqrt(max(0.0, one_minus_cos_theta * (2.0 - one_minus_cos_theta)));
 	float phi = 2.0 * PI * u.y;
 
 	vec3 local_dir = vec3(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
 	vec3 L = lights_local_to_world(local_dir, ls.cone_axis);
 
-	float solid_angle = 2.0 * PI * (1.0 - ls.cos_theta_max);
+	float solid_angle = 2.0 * PI * ls.one_minus_cos_theta_max;
 	pdf = 1.0 / max(solid_angle, 1e-10);
 
 	return L;
@@ -605,9 +599,9 @@ vec3 lights_evaluate_direct_lighting(
 
 // The light one light brings to the point, before the probability of having picked it: one shadow ray toward it.
 // With NRD, r_specular: the part of it the specular lobe reflects; with NRD_DIRECT_LIGHT, r_shadow_ray: the shadow ray's
-// direction and length
-// (NRD_MISS_HIT_T for a directional light that reaches the point), the length negative when the ray is blocked, 0 when no
-// ray was traced. NRD's direct light signal takes its hit distance from it: the distance to the light, or to the nearest
+// direction and length (NRD_MISS_HIT_T for a directional light that reaches the point), the length negative when the ray is
+// blocked; the distance to the light where an omni or spot light's sample is behind the shading normal (no ray); 0 where
+// nothing else was traced. NRD's direct light signal takes its hit distance from it: the distance to the light, or to the nearest
 // occluder (shade_and_bounce(): NRD's README, "Other": "For direct lighting a distance to an occluder or a light source is
 // needed"). The occluder search is not here: this function is inlined at every bounce.
 vec3 lights_evaluate_light(
@@ -664,10 +658,16 @@ vec3 lights_evaluate_light(
 				shadow_dist = max(0.0, t_center - dt);
 			}
 
-			// Spot cone early-out.
+			// Behind the shading normal, the point sampled on the light brings nothing: no shadow ray.
 			float spot_atten = 1.0;
-			lit = true;
-			if (light.type == RT_LIGHT_TYPE_SPOT) {
+			lit = RT_LIT_FROM_BEHIND(has_backlight, material) || dot(N, L) > 0.0;
+#ifdef NRD_DIRECT_LIGHT
+			if (!lit) {
+				r_shadow_ray = vec4(L, shadow_dist); // The distance to the light is still this sample's hit distance.
+			}
+#endif
+			// Spot cone early-out.
+			if (light.type == RT_LIGHT_TYPE_SPOT && lit) {
 				float scos = dot(-L, light.spot_direction);
 				if (scos <= light.cos_spot_angle) {
 					lit = false;

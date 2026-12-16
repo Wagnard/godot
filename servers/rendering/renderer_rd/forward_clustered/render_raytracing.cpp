@@ -7188,7 +7188,8 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		}
 		float dist_sq = MAX(to_light.dot(to_light), 0.01f);
 		Color color = ls->light_get_color(base);
-		float energy = ls->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+		// The energy the light is traced with (physical units included); a negative light counts by its magnitude.
+		float energy = Math::abs(compute_light_energy(base, ls->light_get_type(base)));
 		float lum = color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
 
 		// Range factor: strongly prefer lights with a large influence radius.
@@ -7220,6 +7221,10 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		RSE::LightType type = ls->light_get_type(base);
 
 		if (type != RSE::LIGHT_DIRECTIONAL) {
+			continue;
+		}
+		// Seen by the sky shaders only, as in raster's update_light_buffers().
+		if (ls->light_directional_get_sky_mode(base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
 			continue;
 		}
 		if (rt_light_count >= p_max_lights) {
@@ -7824,10 +7829,11 @@ Error RenderRaytracing::build_light_grid(RTViewportState *p_state, const RT_Ligh
 // The payload counts a path's bounces on 4 bits (get_total_bounces(), raytracing_inc.glsl), next to the sky's MIS share.
 static_assert(SceneShaderRaytracing::RT_MAX_BOUNCES < 16, "The path payload's bounce counters hold 4 bits.");
 
-void RenderRaytracing::build_sky_sampling(RTViewportState *p_state, RID p_radiance_texture, bool p_octmap_array, float p_border_size) {
+Error RenderRaytracing::build_sky_sampling(RTViewportState *p_state, RID p_radiance_texture, bool p_octmap_array, float p_border_size) {
 	RD *rd = RD::get_singleton();
 	if (!p_state->sky_sampling_buffer.is_valid()) {
 		p_state->sky_sampling_buffer = rd->storage_buffer_create(SKY_SAMPLING_FLOATS * sizeof(float), {}, 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
+		ERR_FAIL_COND_V(!p_state->sky_sampling_buffer.is_valid(), ERR_CANT_CREATE);
 		rd->set_resource_name(p_state->sky_sampling_buffer, "RT Sky Sampling");
 	}
 
@@ -7855,6 +7861,7 @@ void RenderRaytracing::build_sky_sampling(RTViewportState *p_state, RID p_radian
 	rd->compute_list_dispatch(compute_list, 1, 1, 1);
 	rd->compute_list_end();
 	rd->draw_command_end_label();
+	return OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -7991,8 +7998,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 					: owner->sky.sky_get_radiance_2d_texture_rd(sky_rid);
 			// Environment.pathtracing_sky_sampling: off, nothing is built and the sky is found by BRDF sampling alone.
 			if (radiance_texture.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_sky_sampling(p_render_data->environment)) {
-				build_sky_sampling(p_state, radiance_texture, use_octmap_array, owner->sky.sky_get_uv_border_size(sky_rid));
-				sky_sampling = true;
+				sky_sampling = build_sky_sampling(p_state, radiance_texture, use_octmap_array, owner->sky.sky_get_uv_border_size(sky_rid)) == OK;
 			}
 		}
 	}

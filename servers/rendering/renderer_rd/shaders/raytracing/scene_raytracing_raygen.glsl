@@ -929,10 +929,9 @@ void main() {
 		const vec2 sky_uv = rt_sky_uv(sky_dir);
 		if (get_rt_param(RT_PARAM_BACKGROUND_COLOR_USED) != 0.0) {
 			sky_color = vec3(get_rt_param(RT_PARAM_BACKGROUND_COLOR), get_rt_param(RT_PARAM_BACKGROUND_COLOR + 1), get_rt_param(RT_PARAM_BACKGROUND_COLOR + 2));
-		} else if (bool(scene_data_block.data.flags & (SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP | SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP))) {
+		} else {
+			// Whatever the ambient and reflected light come from: transparent surfaces the path tracer peels show it.
 			sky_color = radiance_octmap_sample(sky_uv, 0.0) * scene_data_block.data.radiance_normalization;
-		} else if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-			sky_color = scene_data_block.data.ambient_light_color_energy.rgb;
 		}
 		sky_color = rt_environment_fog(sky_color, sky_uv);
 	} else {
