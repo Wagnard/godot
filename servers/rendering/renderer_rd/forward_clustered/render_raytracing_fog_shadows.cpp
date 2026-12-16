@@ -142,7 +142,6 @@ bool RTFogShadows::prepare(RenderRaytracing *p_raytracing, RTViewportState *p_st
 	ParamsUBO params = {};
 	RendererRD::MaterialStorage::store_transform(p_render_data->scene_data->cam_transform, params.view_to_world);
 	params.frame_index = p_state->frame_counter;
-	params.shadow_mask = RT_INSTANCE_MASK_SHADOW | p_state->shadow_groups.non_self_shadow_bits();
 	if (RD::get_singleton()->buffer_update(p_state->fog_shadows_params_buffer, 0, sizeof(ParamsUBO), &params) != OK) {
 		return false; // Else its rays would start from an earlier frame's camera.
 	}

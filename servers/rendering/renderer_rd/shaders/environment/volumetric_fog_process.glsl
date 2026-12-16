@@ -436,7 +436,7 @@ void main() {
 #ifdef USE_RAY_QUERY_SHADOWS
 					// The projector filters the traced part too (applied to the rest below).
 					vec3 projector = directional_lights.data[i].projector_enabled != 0u ? directional_light_projector_color_lod(directional_lights.data[i].projector_uv_x, directional_lights.data[i].projector_uv_y, view_pos) : vec3(1.0);
-					fog_shadows_add_directional(fog_shadows, projector * directional_lights.data[i].color * directional_lights.data[i].energy * directional_lights.data[i].volumetric_fog_energy * directional_lights.data[i].shadow_opacity, directional_lights.data[i].direction);
+					fog_shadows_add_directional(fog_shadows, projector * directional_lights.data[i].color * directional_lights.data[i].energy * directional_lights.data[i].volumetric_fog_energy * directional_lights.data[i].shadow_opacity, directional_lights.data[i].direction, directional_lights.data[i].shadow_ray_groups);
 					shadow_attenuation = vec3(1.0 - directional_lights.data[i].shadow_opacity);
 #else
 					float depth_z = -view_pos.z;
@@ -542,7 +542,7 @@ void main() {
 
 						if (omni_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef USE_RAY_QUERY_SHADOWS
-							fog_shadows_add_positional(fog_shadows, light * attenuation * omni_lights.data[light_index].volumetric_fog_energy * omni_lights.data[light_index].shadow_opacity, light_pos - view_pos, d);
+							fog_shadows_add_positional(fog_shadows, light * attenuation * omni_lights.data[light_index].volumetric_fog_energy * omni_lights.data[light_index].shadow_opacity, light_pos - view_pos, d, omni_lights.data[light_index].shadow_ray_groups);
 							shadow_attenuation = 1.0 - omni_lights.data[light_index].shadow_opacity;
 #else
 							//has shadow
@@ -621,7 +621,7 @@ void main() {
 
 						if (spot_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef USE_RAY_QUERY_SHADOWS
-							fog_shadows_add_positional(fog_shadows, light * attenuation * spot_lights.data[light_index].volumetric_fog_energy * spot_lights.data[light_index].shadow_opacity, light_rel_vec, d);
+							fog_shadows_add_positional(fog_shadows, light * attenuation * spot_lights.data[light_index].volumetric_fog_energy * spot_lights.data[light_index].shadow_opacity, light_rel_vec, d, spot_lights.data[light_index].shadow_ray_groups);
 							shadow_attenuation = 1.0 - spot_lights.data[light_index].shadow_opacity;
 #else
 							//has shadow
@@ -724,7 +724,7 @@ void main() {
 							if (area_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef USE_RAY_QUERY_SHADOWS
 								// Towards the light's point closest to the froxel, as the path tracer's transparent pass.
-								fog_shadows_add_positional(fog_shadows, light_color * attenuation * area_lights.data[light_index].volumetric_fog_energy * area_lights.data[light_index].shadow_opacity, light_vec, length(light_rel_vec));
+								fog_shadows_add_positional(fog_shadows, light_color * attenuation * area_lights.data[light_index].volumetric_fog_energy * area_lights.data[light_index].shadow_opacity, light_vec, length(light_rel_vec), area_lights.data[light_index].shadow_ray_groups);
 								shadow_attenuation = 1.0 - area_lights.data[light_index].shadow_opacity;
 #else
 								//has shadow

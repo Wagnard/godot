@@ -367,7 +367,7 @@ struct RTShadowGroups {
 	// RT_LightData::shadow_ray_masks of a light with p_caster_mask: the low byte for every receiver, the next one added for
 	// a SELF_SHADOWING receiver.
 	uint32_t shadow_ray_masks(uint32_t p_caster_mask) const;
-	// Every group bit but the SELF_SHADOWING casters': what a ray toward a mix of lights takes (the volumetric fog).
+	// Every group bit but the SELF_SHADOWING casters'.
 	uint8_t non_self_shadow_bits() const;
 };
 

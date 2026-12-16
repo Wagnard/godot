@@ -1158,17 +1158,15 @@ layout(location = 2) out vec2 motion_vector;
 
 #ifdef USE_RT_SHADOWS
 // The instance mask of the path tracer's shadow rays (RT_MASK_SHADOW), and their flags (RT_SHADOW_RAY_FLAGS): the faces
-// turned away from the light do not shadow, as raster's shadow pass culls them. The casters of every shadow group of
-// rendering/pathtracing/shadow_groups too (RT_MASK_SHADOW_GROUPS, RTShadowGroups), whatever the light: this pass has
-// raster's lights, which carry no shadow group mask (as the volumetric fog, which mixes its lights). It can only add a
-// shadow a light's caster mask leaves out, never remove one; without groups the TLAS has no such bit.
-#define RT_SHADOWS_MASK (0x02 | 0xC0)
+// turned away from the light do not shadow, as raster's shadow pass culls them. Each light adds the shadow groups of its
+// Light3D.shadow_caster_mask (shadow_ray_groups, LightStorage::update_light_shadow_groups()).
+#define RT_SHADOWS_MASK 0x02
 #define RT_SHADOWS_RAY_FLAGS (gl_RayFlagsCullFrontFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT)
 
 // 1.0 when nothing the path tracer's shadow rays see lies within p_max_dist of the point towards the light, else 0.0.
 // The point and the directions are in view space. The ray leaves the surface on the light's side, far enough for the
 // interpolated position's error, which grows with the distance to the camera.
-float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, float p_max_dist) {
+float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, float p_max_dist, uint p_shadow_groups) {
 	vec4 row0 = scene_data_block.data.inv_view_matrix[0];
 	vec4 row1 = scene_data_block.data.inv_view_matrix[1];
 	vec4 row2 = scene_data_block.data.inv_view_matrix[2];
@@ -1186,7 +1184,7 @@ float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, f
 	}
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, rt_shadow_tlas, RT_SHADOWS_RAY_FLAGS, RT_SHADOWS_MASK, world_origin, 0.001, world_direction, t_max - 0.001);
+	rayQueryInitializeEXT(rq, rt_shadow_tlas, RT_SHADOWS_RAY_FLAGS, RT_SHADOWS_MASK | p_shadow_groups, world_origin, 0.001, world_direction, t_max - 0.001);
 	// The instances that are not opaque (alpha clip) are tested as the path tracer's ray queries test them.
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
@@ -2641,7 +2639,7 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef USE_RT_SHADOWS
 				if (directional_lights.data[i].shadow_opacity > 0.001) {
 					// As the path traced surfaces: at every distance, without the shadow maps' fade.
-					shadow = rt_shadow_visibility(vertex, geo_normal, directional_lights.data[i].direction, RT_SHADOWS_DIRECTIONAL_DISTANCE);
+					shadow = rt_shadow_visibility(vertex, geo_normal, directional_lights.data[i].direction, RT_SHADOWS_DIRECTIONAL_DISTANCE, directional_lights.data[i].shadow_ray_groups);
 #ifdef USE_VERTEX_LIGHTING
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);

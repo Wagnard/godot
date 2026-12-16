@@ -512,7 +512,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 			if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length)), half(omni_lights.data[idx].shadow_opacity));
+		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length, omni_lights.data[idx].shadow_ray_groups)), half(omni_lights.data[idx].shadow_opacity));
 #else
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
@@ -833,7 +833,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 			if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length)), half(spot_lights.data[idx].shadow_opacity));
+		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length, spot_lights.data[idx].shadow_ray_groups)), half(spot_lights.data[idx].shadow_opacity));
 #else
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
@@ -1039,7 +1039,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		vec3 closest_point = area_lights.data[idx].position + vec3(area_a_dir) * float(closest_point_local_to_light.x) + vec3(area_b_dir) * float(closest_point_local_to_light.y);
 		vec3 to_light = closest_point - vertex;
 		float to_light_length = length(to_light);
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), to_light / max(to_light_length, 0.0001), to_light_length)), half(area_lights.data[idx].shadow_opacity));
+		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), to_light / max(to_light_length, 0.0001), to_light_length, area_lights.data[idx].shadow_ray_groups)), half(area_lights.data[idx].shadow_opacity));
 #else
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;

@@ -78,6 +78,7 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	// the TLAS, after its build, made at its first use.
 	RTFogShadows *fog_shadows = nullptr;
 	bool _fog_traces_shadows();
+	void _update_light_shadow_groups(const RTViewportState *p_state);
 	// The ray traced shadows of the rasterized views (raster_rt_shadows_enabled): their mask's pass, made at its first use.
 	RTRasterShadows *raster_shadows = nullptr;
 	// This frame's state of the view whose mask was traced (null otherwise), and the buffers its transparent pass' alpha

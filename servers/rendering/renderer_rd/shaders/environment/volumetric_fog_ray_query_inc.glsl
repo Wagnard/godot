@@ -30,10 +30,7 @@ layout(set = 1, binding = 3) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT;
 layout(set = 1, binding = 4, std140) uniform FogRayQueryParams {
 	mat4 view_to_world;
 	uint frame_index;
-	// The shadow rays' instance inclusion mask: RT_MASK_SHADOW and the shadow groups of rendering/pathtracing/shadow_groups but
-	// the SELF_SHADOWING casters' (RTFogShadows::ParamsUBO::shadow_mask): the reservoir mixes the lights, as NVIDIA's fog
-	// shadows (49a825dc52 render_raytracing_fog_shadows.cpp:116).
-	uint shadow_mask;
+	uint pad0;
 	uint pad1;
 	uint pad2;
 }
@@ -49,8 +46,9 @@ layout(constant_id = 0) const uint FOG_RQ_POSITIONAL_SHADOW_RAYS = 2u;
 #define FOG_RQ_MAX_POSITIONAL_SHADOW_RAYS 4
 // As the path tracer's directional shadow rays.
 #define FOG_RQ_DIRECTIONAL_DISTANCE 10000.0
-// The path tracer's shadow rays (their mask: FogRayQueryParams.shadow_mask; RT_SHADOW_RAY_FLAGS): the faces turned away
-// from the light do not shadow.
+// The path tracer's shadow rays (RT_MASK_SHADOW, with the shadow groups of the light the slot kept, and RT_SHADOW_RAY_FLAGS):
+// the faces turned away from the light do not shadow.
+#define FOG_RQ_SHADOW_MASK 0x02
 #define FOG_RQ_SHADOW_RAY_FLAGS (gl_RayFlagsCullFrontFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT)
 
 struct FogShadowSlot {
@@ -59,6 +57,7 @@ struct FogShadowSlot {
 	vec3 to_light;
 	float weight_sum;
 	float distance;
+	uint shadow_groups; // The light's (LightData.shadow_ray_groups).
 };
 
 struct FogShadowReservoir {
@@ -70,7 +69,7 @@ struct FogShadowReservoir {
 };
 
 FogShadowReservoir fog_shadows_begin(vec3 p_view_pos, ivec3 p_froxel) {
-	const FogShadowSlot empty_slot = FogShadowSlot(vec3(0.0), 0.0, vec3(0.0), 0.0, 0.0);
+	const FogShadowSlot empty_slot = FogShadowSlot(vec3(0.0), 0.0, vec3(0.0), 0.0, 0.0, 0u);
 
 	FogShadowReservoir reservoir;
 	reservoir.view_pos = p_view_pos;
@@ -84,13 +83,14 @@ FogShadowReservoir fog_shadows_begin(vec3 p_view_pos, ivec3 p_froxel) {
 }
 
 // Weighted reservoir sampling: each slot keeps one light with probability proportional to its weight.
-void fog_shadows_slot_add(inout FogShadowSlot r_slot, vec3 p_light, vec3 p_to_light, float p_distance, float p_weight, inout uint r_rng) {
+void fog_shadows_slot_add(inout FogShadowSlot r_slot, vec3 p_light, vec3 p_to_light, float p_distance, uint p_shadow_groups, float p_weight, inout uint r_rng) {
 	r_slot.weight_sum += p_weight;
 	if (rand(r_rng) * r_slot.weight_sum < p_weight) {
 		r_slot.light = p_light;
 		r_slot.weight = p_weight;
 		r_slot.to_light = p_to_light;
 		r_slot.distance = p_distance;
+		r_slot.shadow_groups = p_shadow_groups;
 	}
 }
 
@@ -103,16 +103,16 @@ float fog_shadows_weight(vec3 p_light) {
 }
 
 // p_light: the light's part its shadow attenuates (color, energy, fog energy, shadow opacity); p_direction towards it.
-void fog_shadows_add_directional(inout FogShadowReservoir r_reservoir, vec3 p_light, vec3 p_direction) {
+void fog_shadows_add_directional(inout FogShadowReservoir r_reservoir, vec3 p_light, vec3 p_direction, uint p_shadow_groups) {
 	vec3 light = fog_shadows_scatter(r_reservoir.view_pos, p_light, p_direction);
 	float weight = fog_shadows_weight(light);
 	if (weight > 0.0) {
-		fog_shadows_slot_add(r_reservoir.directional, light, p_direction, FOG_RQ_DIRECTIONAL_DISTANCE, weight, r_reservoir.rng);
+		fog_shadows_slot_add(r_reservoir.directional, light, p_direction, FOG_RQ_DIRECTIONAL_DISTANCE, p_shadow_groups, weight, r_reservoir.rng);
 	}
 }
 
 // p_to_light: from the froxel to the light's point, p_distance long.
-void fog_shadows_add_positional(inout FogShadowReservoir r_reservoir, vec3 p_light, vec3 p_to_light, float p_distance) {
+void fog_shadows_add_positional(inout FogShadowReservoir r_reservoir, vec3 p_light, vec3 p_to_light, float p_distance, uint p_shadow_groups) {
 	vec3 light = fog_shadows_scatter(r_reservoir.view_pos, p_light, p_to_light);
 	float weight = fog_shadows_weight(light);
 	if (weight <= 0.0) {
@@ -123,7 +123,7 @@ void fog_shadows_add_positional(inout FogShadowReservoir r_reservoir, vec3 p_lig
 	r_reservoir.positional_count++;
 	[[unroll]] for (uint i = 0u; i < FOG_RQ_MAX_POSITIONAL_SHADOW_RAYS; i++) {
 		if (i == slot) {
-			fog_shadows_slot_add(r_reservoir.positional[i], light, p_to_light, p_distance, weight, r_reservoir.rng);
+			fog_shadows_slot_add(r_reservoir.positional[i], light, p_to_light, p_distance, p_shadow_groups, weight, r_reservoir.rng);
 		}
 	}
 }
@@ -131,13 +131,13 @@ void fog_shadows_add_positional(inout FogShadowReservoir r_reservoir, vec3 p_lig
 // The light that reaches the end of the ray (world space), as the path tracer's ray query shadows let it through
 // (lights_trace_shadow_transmittance()): 0 when an opaque or alpha tested surface blocks it, filtered by the transparent
 // shadow copies in between.
-vec3 fog_shadows_transmittance(vec3 p_origin, vec3 p_direction, float p_distance) {
+vec3 fog_shadows_transmittance(vec3 p_origin, vec3 p_direction, float p_distance, uint p_shadow_groups) {
 	if (!rt_ray_is_finite(p_origin, p_direction, p_distance)) {
 		return vec3(0.0); // An untraceable ray: blocked (rt_ray_is_finite(), raytracing_hit_inc.glsl).
 	}
 	vec3 transmittance = vec3(1.0);
 	rayQueryEXT shadow_rq;
-	rayQueryInitializeEXT(shadow_rq, tlas, FOG_RQ_SHADOW_RAY_FLAGS, fog_ray_query.shadow_mask, p_origin, 0.001, p_direction, p_distance - 0.001);
+	rayQueryInitializeEXT(shadow_rq, tlas, FOG_RQ_SHADOW_RAY_FLAGS, FOG_RQ_SHADOW_MASK | p_shadow_groups, p_origin, 0.001, p_direction, p_distance - 0.001);
 
 	while (rayQueryProceedEXT(shadow_rq)) {
 		if (rayQueryGetIntersectionTypeEXT(shadow_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -167,7 +167,7 @@ vec3 fog_shadows_trace(vec3 p_view_pos, FogShadowSlot p_slot) {
 	if (p_slot.distance > 0.002) {
 		vec3 origin = (fog_ray_query.view_to_world * vec4(p_view_pos, 1.0)).xyz;
 		vec3 direction = normalize(mat3(fog_ray_query.view_to_world) * p_slot.to_light);
-		visibility = fog_shadows_transmittance(origin, direction, p_slot.distance);
+		visibility = fog_shadows_transmittance(origin, direction, p_slot.distance, p_slot.shadow_groups);
 	}
 	return p_slot.light * visibility * (p_slot.weight_sum / p_slot.weight);
 }

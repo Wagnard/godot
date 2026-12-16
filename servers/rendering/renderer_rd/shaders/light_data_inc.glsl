@@ -23,7 +23,7 @@ struct LightData { //this structure needs to be as packed as possible
 	// Its layer of the traced shadow mask of a rasterized view (rt_shadow_mask), read in place of its shadow map by the
 	// opaque passes; 0xFFFFFFFF without one.
 	uint rt_shadow_index;
-	float pad;
+	uint shadow_ray_groups; // The shadow groups of the TLAS (RT_MASK_SHADOW_GROUPS) its shadow rays take (Light3D.shadow_caster_mask).
 
 	vec4 atlas_rect; // rect in the shadow atlas
 	mat4 shadow_matrix;
@@ -99,7 +99,7 @@ struct DirectionalLightData {
 	// Its layer of the traced shadow mask of a rasterized view (rt_shadow_mask), read in place of the shadow cascades;
 	// 0xFFFFFFFF without one.
 	uint rt_shadow_index;
+	uint shadow_ray_groups; // As LightData's.
 	uint pad0;
 	uint pad1;
-	uint pad2;
 };

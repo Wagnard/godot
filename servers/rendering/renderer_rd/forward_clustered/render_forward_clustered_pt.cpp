@@ -487,6 +487,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// The surfaces built by the render list fill above, out of the TLAS ones included.
 		_rt_precache_hit_groups();
 		rt_state = raytracing->build_tlas(p_render_data, rt_flags);
+		if (p_render_data->shadows_from_ray_queries) {
+			_update_light_shadow_groups(rt_state);
+		}
 		_rt_publish_pending_hit_groups();
 	} else if (rb_data.is_valid() && raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
 		// No RT shader available: free DLSS RR buffers so DLSS falls back to SR.
@@ -1364,6 +1367,7 @@ RID RenderForwardClusteredPT::_render_raster_rt_shadow_mask(RenderDataRD *p_rend
 	const uint32_t scene_data_index = _setup_environment(p_render_data, false, screen_size, screen_size, Color(), false);
 	raytracing->set_displace_scene_data(scene_state.uniform_buffers[scene_data_index]);
 	RTViewportState *state = raytracing->build_tlas(p_render_data, SceneShaderRaytracing::RT_FLAG_NONE, true);
+	_update_light_shadow_groups(state);
 	raytracing->set_displace_scene_data(RID());
 	RENDER_TIMESTAMP("Trace Shadows");
 	const RID mask = raster_shadows->render(raytracing, state, p_render_data, p_normal_roughness, nrd_denoiser, raster_rt_shadow_mask_lit);
@@ -1471,6 +1475,16 @@ bool RenderForwardClusteredPT::_view_trace_rt_flags(RID p_env, const Ref<RenderS
 bool RenderForwardClusteredPT::environment_pathtracing_replaces_shadow_maps(RID p_env) const {
 	// Until the path tracer is set up (its first frame), the transparent pass may still read the shadow maps.
 	return is_environment(p_env) && environment_get_pathtracing_enabled(p_env) && raytracing && raytracing->get_shader() && raytracing->get_shader()->is_usable() && _transparent_pass_traces_shadows();
+}
+
+void RenderForwardClusteredPT::_update_light_shadow_groups(const RTViewportState *p_state) {
+	// Light3D.shadow_caster_mask for the fog and the transparent surfaces, which trace the shadows of the light buffers'
+	// lights. The buffers were filled before the TLAS gave the groups, without any.
+	if (p_state && p_state->shadow_groups.used) {
+		RendererRD::LightStorage::get_singleton()->update_light_shadow_groups([p_state](uint32_t p_caster_mask) -> uint32_t {
+			return p_state->shadow_groups.shadow_ray_masks(p_caster_mask) & RT_INSTANCE_MASK_SHADOW_GROUPS;
+		});
+	}
 }
 
 bool RenderForwardClusteredPT::_fog_traces_shadows() {

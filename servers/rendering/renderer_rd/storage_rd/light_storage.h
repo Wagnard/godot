@@ -178,7 +178,7 @@ private:
 		// Its layer of the traced shadow mask of a rasterized view (RenderDataRD::raster_rt_shadows), read in place of its
 		// shadow map by the opaque passes; 0xFFFFFFFF without one.
 		uint32_t rt_shadow_index;
-		float pad;
+		uint32_t shadow_ray_groups; // The shadow groups of the TLAS its rays take besides the casters of every light (update_light_shadow_groups()).
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -253,12 +253,15 @@ private:
 		// Its layer of the traced shadow mask of a rasterized view (RenderDataRD::raster_rt_shadows), read in place of the
 		// shadow cascades; 0xFFFFFFFF without one.
 		uint32_t rt_shadow_index;
-		uint32_t pad[3];
+		uint32_t shadow_ray_groups; // As LightData's.
+		uint32_t pad[2];
 	};
 	static_assert(sizeof(DirectionalLightData) % 16 == 0, "DirectionalLightData is an array element of a std140 uniform buffer.");
 
 	uint32_t max_directional_lights;
 	DirectionalLightData *directional_lights = nullptr;
+	LocalVector<Light *> directional_light_sources; // Per light of the buffer.
+	void _upload_light_buffers();
 	RID directional_light_buffer;
 	// The one directional light whose projector the scene uses this frame (the first with one), whose texture its uniform
 	// sets bind as directional_light_projector. Invalid when none. The light and not its RD texture: a projector can be
@@ -958,6 +961,24 @@ public:
 			}
 		}
 		return false;
+	}
+	// Light3D.shadow_caster_mask in the passes that trace the shadows of the light buffers: p_get_groups gives, for a caster
+	// mask, the TLAS instance mask bits of its shadow groups. The TLAS is built after update_light_buffers().
+	template <typename F>
+	void update_light_shadow_groups(F p_get_groups) {
+		for (uint32_t i = 0; i < directional_light_sources.size(); i++) {
+			directional_lights[i].shadow_ray_groups = p_get_groups(directional_light_sources[i]->shadow_caster_mask);
+		}
+		for (uint32_t i = 0; i < omni_light_count; i++) {
+			omni_lights[i].shadow_ray_groups = p_get_groups(omni_light_sort[i].light->shadow_caster_mask);
+		}
+		for (uint32_t i = 0; i < spot_light_count; i++) {
+			spot_lights[i].shadow_ray_groups = p_get_groups(spot_light_sort[i].light->shadow_caster_mask);
+		}
+		for (uint32_t i = 0; i < area_light_count; i++) {
+			area_lights[i].shadow_ray_groups = p_get_groups(area_light_sort[i].light->shadow_caster_mask);
+		}
+		_upload_light_buffers();
 	}
 	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows);
 

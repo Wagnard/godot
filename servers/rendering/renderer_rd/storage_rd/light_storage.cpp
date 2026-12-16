@@ -813,6 +813,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	r_directional_light_soft_shadows = false;
 	directional_projector_light = RID();
+	directional_light_sources.clear();
 
 	for (int i = 0; i < (int)p_lights.size(); i++) {
 		LightInstance *light_instance = light_instance_owner.get_or_null(p_lights[i]);
@@ -981,6 +982,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
 				}
 
+				light_data.shadow_ray_groups = 0;
+				directional_light_sources.push_back(light);
 				r_directional_light_count++;
 			} break;
 			case RSE::LIGHT_OMNI: {
@@ -1369,6 +1372,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		// The ray traced shadows of a rasterized view: the shadowed omni and spot lights the scene cull chose get a layer of
 		// the mask after the directional lights', given after this loop.
 		light_data.rt_shadow_index = 0xffffffff;
+		light_data.shadow_ray_groups = 0;
 		if (p_render_data->raster_rt_shadows && type != RSE::LIGHT_AREA && light_data.shadow_opacity > 0.0 && light_instance->raster_rt_traced) {
 			raster_rt_positional_traced.push_back({ light_instance->self, &light_data });
 		}
@@ -1393,6 +1397,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		p_render_data->raster_rt_shadow_lights.push_back(traced.light_instance);
 	}
 
+	_upload_light_buffers();
+}
+
+void LightStorage::_upload_light_buffers() {
 	if (omni_light_count) {
 		RD::get_singleton()->buffer_update(omni_light_buffer, 0, sizeof(LightData) * omni_light_count, omni_lights);
 	}
@@ -1405,8 +1413,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		RD::get_singleton()->buffer_update(area_light_buffer, 0, sizeof(LightData) * area_light_count, area_lights);
 	}
 
-	if (r_directional_light_count) {
-		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * r_directional_light_count, directional_lights);
+	if (!directional_light_sources.is_empty()) {
+		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * directional_light_sources.size(), directional_lights);
 	}
 }
 
