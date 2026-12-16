@@ -32,6 +32,7 @@
 
 #include "core/os/rw_lock.h"
 #include "core/templates/hash_set.h"
+#include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -637,7 +638,11 @@ public:
 		virtual ~ShaderData();
 	};
 
-	SelfList<ShaderData>::List shader_list;
+	SelfList<ShaderData>::List shader_list; // Under singleton_mutex: the loading threads add the shaders they create.
+	// The shaders that exist now, to go through in the render thread without the mutex, which compile_pipeline() and set_code()
+	// take too. Only the render thread frees a shader's data, so they stay valid there. A loading thread may still be creating
+	// one (ShaderData::code_lock).
+	LocalVector<ShaderData *> get_shaders() const;
 
 	RendererRD::MaterialStorage::ShaderData *_create_shader_func();
 	static RendererRD::MaterialStorage::ShaderData *_create_shader_funcs() {

@@ -8106,9 +8106,6 @@ void RenderForwardClustered::_update_precompiled_surfaces(bool p_requirements_ch
 	// requirements as soon as the shader's own compilation (a new variant group, such as the motion vectors' advanced
 	// group) is over: the render thread never waits for it.
 	if (p_requirements_changed) {
-		for (SceneShaderForwardClustered::ShaderData &shader : scene_shader.shader_list) {
-			shader.precompiled_surfaces_update = true;
-		}
 		precompiled_surfaces_update_pending = true;
 	}
 	if (!precompiled_surfaces_update_pending) {
@@ -8117,12 +8114,21 @@ void RenderForwardClustered::_update_precompiled_surfaces(bool p_requirements_ch
 	precompiled_surfaces_update_pending = false;
 
 	thread_local LocalVector<SceneShaderForwardClustered::ShaderData::PrecompiledSurface> surfaces;
-	for (SceneShaderForwardClustered::ShaderData &shader : scene_shader.shader_list) {
-		if (!shader.precompiled_surfaces_update) {
-			continue;
+	for (SceneShaderForwardClustered::ShaderData *shader_ptr : scene_shader.get_shaders()) {
+		SceneShaderForwardClustered::ShaderData &shader = *shader_ptr;
+		if (!shader.code_lock.read_try_lock()) {
+			continue; // A loading thread is creating it: its surfaces will come after, compiled for the new requirements.
+		}
+		// Once its version is there, only this thread changes the shader's code.
+		if (p_requirements_changed) {
+			shader.precompiled_surfaces_update = true;
 		}
 		if (shader.version.is_null()) {
-			shader.precompiled_surfaces_update = false; // Its code never compiled: nothing to draw with.
+			shader.precompiled_surfaces_update = false; // Its code never compiled, or not yet: nothing to draw with.
+		}
+		const bool update = shader.precompiled_surfaces_update;
+		shader.code_lock.read_unlock();
+		if (!update) {
 			continue;
 		}
 

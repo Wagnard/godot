@@ -551,6 +551,15 @@ RendererRD::MaterialStorage::ShaderData *SceneShaderForwardMobile::_create_shade
 	return shader_data;
 }
 
+LocalVector<SceneShaderForwardMobile::ShaderData *> SceneShaderForwardMobile::get_shaders() const {
+	LocalVector<ShaderData *> shaders;
+	MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+	for (const SelfList<ShaderData> *E = shader_list.first(); E; E = E->next()) {
+		shaders.push_back(E->self());
+	}
+	return shaders;
+}
+
 void SceneShaderForwardMobile::MaterialData::set_render_priority(int p_priority) {
 	priority = p_priority - RSE::MATERIAL_RENDER_PRIORITY_MIN; //8 bits
 }
@@ -989,8 +998,8 @@ void fragment() {
 void SceneShaderForwardMobile::set_default_specialization(const ShaderSpecialization &p_specialization) {
 	default_specialization = p_specialization;
 
-	for (ShaderData &shader_data : shader_list) {
-		shader_data.pipeline_hash_map.clear_pipelines();
+	for (ShaderData *shader_data : get_shaders()) {
+		shader_data->pipeline_hash_map.clear_pipelines();
 	}
 }
 
