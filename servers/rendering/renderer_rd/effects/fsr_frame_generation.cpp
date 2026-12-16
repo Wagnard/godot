@@ -33,7 +33,6 @@
 #ifdef D3D12_ENABLED
 #include "drivers/d3d12/fsr_frame_generation_d3d12.h"
 #include "servers/rendering/renderer_rd/effects/dlss.h"
-#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #endif
 
 using namespace RendererRD;
@@ -58,58 +57,8 @@ void FSRFrameGenerationEffect::stop() {
 #endif
 }
 
-FSRFrameGenerationEffect::FSRFrameGenerationEffect() {
-	// The decode shader is compiled on the first prepare(): FSR can become the provider at any time.
-}
-
-FSRFrameGenerationEffect::~FSRFrameGenerationEffect() {
-	if (mvec_decode_version.is_valid()) {
-		mvec_decode_shader.version_free(mvec_decode_version);
-	}
-}
-
 void FSRFrameGenerationEffect::prepare(const Parameters &p_params) {
 #ifdef D3D12_ENABLED
-	if (mvec_decode_version.is_null()) {
-		Vector<String> modes;
-		modes.push_back("\n");
-		mvec_decode_shader.initialize(modes, "");
-		mvec_decode_version = mvec_decode_shader.version_create();
-		mvec_decode_pipeline = RD::get_singleton()->compute_pipeline_create(mvec_decode_shader.version_get_shader(mvec_decode_version, 0));
-	}
-	ERR_FAIL_COND(mvec_decode_version.is_null());
-
-	// Complete motion vectors: pixels without object motion get the camera's, from depth. The same
-	// pass as DLSS's (DLSSEffect::upscale()); FSR's prepare takes no reprojection matrix.
-	{
-		RD::get_singleton()->draw_command_begin_label("FSR FG Decode Invalid Motion Vectors");
-		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-		ERR_FAIL_NULL(uniform_set_cache);
-
-		RD::Uniform u_velocity_image(RD::UNIFORM_TYPE_IMAGE, 0, p_params.velocity);
-		RD::Uniform u_depth_texture(RD::UNIFORM_TYPE_TEXTURE, 0, p_params.depth);
-
-		RID shader = mvec_decode_shader.version_get_shader(mvec_decode_version, 0);
-		ERR_FAIL_COND(shader.is_null());
-
-		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, mvec_decode_pipeline);
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_velocity_image), 0);
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_depth_texture), 1);
-
-		const RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_params.velocity);
-		float push_constants[20];
-		push_constants[0] = texture_format.width;
-		push_constants[1] = texture_format.height;
-		push_constants[2] = 0.0f;
-		push_constants[3] = 0.0f;
-		memcpy(push_constants + 4, &p_params.reprojection.columns[0].x, sizeof(float) * 16);
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, push_constants, sizeof(push_constants));
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
-		RD::get_singleton()->compute_list_end();
-		RD::get_singleton()->draw_command_end_label();
-	}
-
 	// FSR's prepare reads depth and motion vectors in its own dispatch, on the graph's command list.
 	RD::CallbackResource resources[2];
 	resources[0].rid = p_params.depth;

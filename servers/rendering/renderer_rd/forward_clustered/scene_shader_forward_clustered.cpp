@@ -221,6 +221,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
 	actions.usage_flag_pointers["SCENE_DEPTH"] = &uses_scene_depth;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
+	actions.usage_flag_pointers["PREV_TIME"] = &uses_time;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
 	actions.usage_flag_pointers["NORMAL_MAP"] = &uses_normal_map;
@@ -305,6 +306,19 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
+	// Such a surface moves with the camera even when its instance is still: its motion comes from vertex() with the previous
+	// camera, not from its depth. Conservative, as SceneShaderRaytracing's vertex_reads_camera: any view or projection read in
+	// vertex() or the functions it may call.
+	vertex_follows_camera = billboard.is_camera_dependent() || writes_modelview_or_projection || uses_position;
+	if (!vertex_follows_camera && uses_vertex) {
+		const String vertex_code = gen_code.code.has("vertex") ? gen_code.code["vertex"] : String();
+		for (const char *camera_identifier : { "read_view_matrix", "inv_view_matrix", "projection_matrix", "read_viewport_size" }) {
+			if (vertex_code.contains(camera_identifier) || gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX].contains(camera_identifier)) {
+				vertex_follows_camera = true;
+				break;
+			}
+		}
+	}
 	uses_normal |= uses_normal_map;
 	uses_normal |= uses_bent_normal_map;
 	uses_tangent |= uses_normal_map;

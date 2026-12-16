@@ -11,6 +11,13 @@ layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
 layout(r32f, set = 1, binding = 0) uniform restrict writeonly image2D dest_depth;
 #endif
 
+#ifdef MODE_RESOLVE_DEPTH_VELOCITY
+layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
+layout(set = 0, binding = 1) uniform sampler2DMS source_velocity;
+layout(r32f, set = 1, binding = 0) uniform restrict writeonly image2D dest_depth;
+layout(rg16f, set = 1, binding = 1) uniform restrict writeonly image2D dest_velocity;
+#endif
+
 #ifdef MODE_RESOLVE_GI
 layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
 layout(set = 0, binding = 1) uniform sampler2DMS source_normal_roughness;
@@ -47,6 +54,24 @@ void main() {
 	}
 	depth_avg /= float(params.sample_count);
 	imageStore(dest_depth, pos, vec4(depth_avg));
+
+#endif
+
+#ifdef MODE_RESOLVE_DEPTH_VELOCITY
+
+	// The sample nearest to the camera (reverse Z) gives both, as Unity HDRP's DepthValues.shader: a motion vector of one surface
+	// with its own depth. Averaged, an edge has the vector of no surface, above all where (-1, -1) marks a still one.
+	float nearest_depth = texelFetch(source_depth, pos, 0).r;
+	int nearest_sample = 0;
+	for (int i = 1; i < params.sample_count; i++) {
+		float depth = texelFetch(source_depth, pos, i).r;
+		if (depth > nearest_depth) {
+			nearest_depth = depth;
+			nearest_sample = i;
+		}
+	}
+	imageStore(dest_depth, pos, vec4(nearest_depth));
+	imageStore(dest_velocity, pos, vec4(texelFetch(source_velocity, pos, nearest_sample).rg, 0.0, 0.0));
 
 #endif
 

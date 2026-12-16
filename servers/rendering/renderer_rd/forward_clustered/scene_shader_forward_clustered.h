@@ -404,6 +404,7 @@ public:
 		bool uses_time = false;
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
+		bool vertex_follows_camera = false; // Where vertex() puts the surface may depend on the camera (a billboard).
 		bool writes_modelview_or_projection = false;
 		bool uses_world_coordinates = false;
 		RenderingBillboard::Settings billboard;

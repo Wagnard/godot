@@ -12,8 +12,9 @@ layout(rg16f, set = 0, binding = 1) uniform restrict writeonly image2D velocity_
 
 layout(push_constant, std430) uniform Params {
 	highp mat4 reprojection_matrix;
+	highp mat3 background_reprojection;
 	vec2 resolution;
-	uint pad[2];
+	vec2 pad;
 }
 params;
 
@@ -27,6 +28,6 @@ void main() {
 
 	float depth = texelFetch(depth_buffer, pos, 0).x;
 	vec2 uv = (vec2(pos) + 0.5f) / params.resolution;
-	vec2 velocity = derive_motion_vector(uv, depth, params.reprojection_matrix);
+	vec2 velocity = depth > 0.0f ? derive_motion_vector(uv, depth, params.reprojection_matrix) : derive_background_motion_vector(uv, params.background_reprojection);
 	imageStore(velocity_buffer, pos, vec4(velocity, 0.0f, 0.0f));
 }

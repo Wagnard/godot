@@ -288,7 +288,7 @@ void vertex_shader(vec3 vertex_input,
 		uint trail_size = (instance_flags >> INSTANCE_FLAGS_PARTICLE_TRAIL_SHIFT) & INSTANCE_FLAGS_PARTICLE_TRAIL_MASK;
 		uint stride = 3 + 1 + 1; //particles always uses this format
 
-		uint offset = trail_size * stride * INSTANCE_INDEX;
+		uint offset = stride * (trail_size * INSTANCE_INDEX + multimesh_offset);
 
 #ifdef COLOR_USED
 		vec4 pcolor;
@@ -851,6 +851,7 @@ void main() {
 			prev_vertex);
 
 	global_time = scene_data_block.prev_data.time;
+	global_prev_time = scene_data_block.prev_data.prev_time;
 	vertex_shader(prev_vertex,
 #ifdef NORMAL_USED
 			prev_normal,
@@ -894,7 +895,7 @@ void main() {
 
 	// Current vertex.
 	global_time = scene_data_block.data.time;
-	global_prev_time = scene_data_block.prev_data.time;
+	global_prev_time = scene_data_block.data.prev_time;
 	vertex_shader(vertex,
 #ifdef NORMAL_USED
 			normal,
@@ -1075,7 +1076,7 @@ layout(location = 14) in vec2 point_coord_interp;
 #endif
 
 #define global_time scene_data_block.data.time
-#define global_prev_time scene_data_block.prev_data.time
+#define global_prev_time scene_data_block.data.prev_time
 
 // SCENE_DEPTH: opaque scene depth at this fragment (pre-transparent depth copy).
 float scene_depth_fetch() {
@@ -3506,6 +3507,13 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 prev_position_uv = prev_position_clip * vec2(0.5, 0.5);
 
 	motion_vector = prev_position_uv - position_uv;
+
+	// A vertex that vertex() removed (NaN) in the previous frame gives the triangle no previous position: the motion
+	// vector of a pixel nothing was drawn on, which follows the camera (motion_vector_decode.glsl). Tested on the bits of
+	// the input, as fast-math may fold isnan() of a computed value.
+	if (any(equal(floatBitsToUint(prev_screen_position.xyw) & 0x7f800000u, uvec3(0x7f800000u)))) {
+		motion_vector = vec2(-1.0);
+	}
 #endif
 }
 

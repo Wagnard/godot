@@ -44,7 +44,6 @@
 #include "drivers/d3d12/fsr_frame_generation_d3d12.h"
 #endif
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
-#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 // kBufferTypeUIAlpha and DLSSGOptions::enableUserInterfaceRecomposition (bReserved16 in the bundled
 // headers) exist since Streamline 2.12, in the same struct version.
@@ -225,6 +224,9 @@ public:
 	sl::DLSSOptions currentDlssOptions;
 	sl::DLSSOptimalSettings currentOptimalSettings;
 	sl::DLSSDOptions currentDlssDOptions; // DLSS Ray Reconstruction options
+	bool evaluated = false; // Since the context was made; evaluated_rr: whether the last evaluation was Ray Reconstruction's.
+	bool evaluated_rr = false;
+	bool history_lost = false; // A frame was not evaluated (an error): the next one starts again.
 	bool hudless_tagged = false; // kBufferTypeHUDLessColor currently tagged on this viewport.
 	bool specular_motion_vectors_tagged = false; // kBufferTypeSpecularMotionVectors, in place of kBufferTypeSpecularHitDistance.
 
@@ -391,21 +393,6 @@ DLSSContextInner::DLSSContextInner() {
 	g_dlss_freeViewportIndices.remove_at(g_dlss_freeViewportIndices.size() - 1);
 }
 
-DLSSEffect::DLSSEffect() {
-	// Initialize motion vector decode shader
-	Vector<String> modes;
-	modes.push_back("\n");
-	shaders.mvec_decode_shader.initialize(modes, "");
-	shaders.mvec_decode_version = shaders.mvec_decode_shader.version_create();
-	shaders.mvec_decode_pipeline = RD::get_singleton()->compute_pipeline_create(shaders.mvec_decode_shader.version_get_shader(shaders.mvec_decode_version, 0));
-	RD::get_singleton()->set_resource_name(shaders.mvec_decode_pipeline, "DLSS Motion Vector Decode Pipeline");
-}
-
-DLSSEffect::~DLSSEffect() {
-	// Deinitialize motion vector decode
-	shaders.mvec_decode_shader.version_free(shaders.mvec_decode_version);
-}
-
 DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
 	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
 
@@ -462,44 +449,6 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 
 	context->last_parameters = p_params;
 	context->last_effect = this;
-
-	// Decode mvecs
-	{
-		RD::get_singleton()->draw_command_begin_label("Decode Invalid Motion Vectors");
-		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-		ERR_FAIL_NULL(uniform_set_cache);
-		MaterialStorage *material_storage = MaterialStorage::get_singleton();
-		ERR_FAIL_NULL(material_storage);
-
-		// setup our uniforms
-		RD::Uniform u_velocity_image(RD::UNIFORM_TYPE_IMAGE, 0, p_params.velocity);
-		RD::Uniform u_depth_texture(RD::UNIFORM_TYPE_TEXTURE, 0, p_params.depth);
-
-		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-		RID shader = shaders.mvec_decode_shader.version_get_shader(shaders.mvec_decode_version, 0);
-		ERR_FAIL_COND(shader.is_null());
-
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, shaders.mvec_decode_pipeline);
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_velocity_image), 0);
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_depth_texture), 1);
-
-		auto texture_format = RD::get_singleton()->texture_get_format(p_params.velocity);
-
-		float push_constants[20];
-		push_constants[0] = texture_format.width;
-		push_constants[1] = texture_format.height;
-		push_constants[2] = 0.0f;
-		push_constants[3] = 0.0f;
-		memcpy(push_constants + 4, &p_params.reprojection.columns[0].x, sizeof(float) * 16);
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, push_constants, sizeof(push_constants));
-
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
-		RD::get_singleton()->compute_list_add_barrier(compute_list);
-
-		RD::get_singleton()->compute_list_end();
-		RD::get_singleton()->draw_command_end_label();
-	}
 
 	// The compositor's HUD-less capture, later in this frame, follows this pass's request.
 	frame_generation_dlssg_requested = p_params.dlss_g && dlssg_is_provider();
@@ -731,7 +680,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		sl::float4x4 mtxIdentity = sl_make_identity_matrix();
 
 		// Streamline's matrices must be in the tagged depth buffer's clip space (reverse-Z, [0,1]).
-		// p_params.reprojection stays separate: the motion vector decode pass needs it in [-1,1].
+		// The motion vector decode pass has its own matrix, in [-1,1] (MotionVectorsStore::decode()).
 		Projection sl_corr;
 		sl_corr.set_depth_correction(false, true, true);
 		Projection sl_proj = sl_corr * p_params.cam_projection;
@@ -764,8 +713,14 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		context->constants.motionVectorsJittered = sl::Boolean::eFalse;
 		context->constants.jitterOffset = sl::float2(p_params.jitter.x, p_params.jitter.y);
 		context->constants.mvecScale = sl::float2(1.0f, 1.0f);
-		context->constants.orthographicProjection = sl::Boolean::eFalse;
-		context->constants.reset = p_params.reset_accumulation ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		// cameraFOV has no meaning then: Streamline describes none (sl_consts.h), it only stays finite and positive.
+		context->constants.orthographicProjection = p_params.cam_projection.is_orthogonal() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		// Super Resolution and Ray Reconstruction are two features, each with its own history: the one that takes over (path tracing
+		// switched on or off, a raster frame while its shaders compile) starts again instead of going on from the last frame it saw
+		// (sl::Constants::reset: "previous frame has no connection to the current one").
+		const bool feature_changed = context->evaluated && context->evaluated_rr != use_dlss_rr;
+		context->constants.reset = p_params.reset_accumulation || feature_changed || context->history_lost ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		context->history_lost = true; // Until this frame's evaluation succeeds, below.
 		sl::Result result = StreamlineContext::get().slSetConstants(context->constants, *p_payload.frame_token, context->viewport);
 		if (result == sl::Result::eErrorDuplicatedConstants) {
 			// Each draw normally gets its own token (get_frame_token_for_draw()); should one still be reused,
@@ -989,6 +944,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		}
+		context->evaluated = true;
+		context->evaluated_rr = use_dlss_rr;
+		context->history_lost = false;
 	}
 
 	dlss_callback_lap(DLSS_SECTION_EVALUATE);
@@ -1116,8 +1074,6 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
 	return true;
 }
 #else
-DLSSEffect::DLSSEffect() {}
-DLSSEffect::~DLSSEffect() {}
 bool DLSSEffect::frame_generation_wants_hudless() {
 	return false;
 }

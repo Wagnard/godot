@@ -218,9 +218,9 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_CAMERA, 0, 0, 0, ray_origin, 0.001, p_direction, 10000.0, 0);
 		const bool missed = is_path_terminated(payload.packed_bounces_flags);
 		const HitRecord r = hit_unpack(payload);
-		const vec3 primary_pos = rt_camera_relative(ray_origin, p_direction, missed ? 10000.0 : r.hit_t);
+		const vec3 primary_pos = rt_camera_relative(ray_origin, p_direction, missed ? 1.0 : r.hit_t);
 		rt_primary_depth = missed ? 0.0 : rt_ndc_depth(primary_pos);
-		rt_primary_velocity = rt_motion_vector(primary_pos, vec3(0.0));
+		rt_primary_velocity = missed ? rt_background_motion_vector(primary_pos) : rt_motion_vector(primary_pos, vec3(0.0));
 		if (missed) {
 			break;
 		}
@@ -292,7 +292,7 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 /// as NVIDIA's dlss_rr_composite_peel_guides() (49a825dc52 raytracing_closest_hit_common_inc.glsl:784-811): the albedos
 /// composited over the opaque surface's by its coverage, the normal and roughness blended by it, and the specular hit
 /// distance (or specular motion vectors), motion and depth the layer's, consistent with its normal (DLSS-RR Integration
-/// Guide, 3.4.1). The layer is taken as still. Returns its NDC depth, for the depth guide.
+/// Guide, 3.4.1). Returns its NDC depth, for the depth guide.
 float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3 p_dir) {
 	const ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	const vec3 hit_pos = rt_hit_point(p_origin, p_dir, r.hit_t);
@@ -301,6 +301,9 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	const vec3 N = consistentShadingNormal(r.normal, r.geometry_normal, V); // The shading's (shade_and_bounce()).
 	const float NdotV = max(dot(N, V), 0.0001);
 	const float behind = 1.0 - p_alpha;
+	// The layer's own motion: a motion ray, only where it may have moved.
+	const vec3 layer_motion = rt_motion_trace(p_origin, p_dir, r.hit_t, RT_MASK_FRONT_LAYER, r.geometry_idx);
+	const vec2 layer_motion_vector = rt_motion_vector(camera_relative, layer_motion);
 
 	const vec3 diffuse = imageLoad(dlss_rr_diffuse_albedo, pixel).rgb * behind + DLSSRR_encodeDiffuseAlbedo(DLSSRR_computeDiffuseAlbedo(r.albedo, r.metalness)) * p_alpha;
 	imageStore(dlss_rr_diffuse_albedo, pixel, vec4(diffuse, 1.0));
@@ -314,7 +317,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 	float spec_hit_dist;
-	const vec2 specular_motion_vector = rt_specular_motion_vector(r, r.roughness, p_origin, p_dir, rt_motion_vector(camera_relative, vec3(0.0)), vec3(0.0), spec_hit_dist);
+	const vec2 specular_motion_vector = rt_specular_motion_vector(r, r.roughness, p_origin, p_dir, layer_motion_vector, layer_motion, spec_hit_dist);
 	imageStore(dlss_rr_specular_motion_vectors, pixel, vec4(specular_motion_vector, 0.0, 0.0));
 #else
 	// As shade_and_bounce()'s: the reflection ray's nearest hit (rt_specular_trace()).
@@ -332,7 +335,7 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 #endif
 	imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 	// Its motion, with its depth (NVIDIA's dominant layer writes both, raytracing_closest_hit_common_inc.glsl:892-895).
-	rt_primary_velocity = rt_motion_vector(camera_relative, vec3(0.0));
+	rt_primary_velocity = layer_motion_vector;
 	rt_primary_outputs_barrier(); // The specular guides, before the path's later traces (RT_PRIMARY_OUTPUT).
 	return rt_ndc_depth(camera_relative);
 }
@@ -451,6 +454,21 @@ void main() {
 			const float front_roughness = fr.roughness;
 			const vec3 front_diffuse_albedo = DLSSRR_computeDiffuseAlbedo(fr.albedo, fr.metalness);
 			const vec3 front_normal = fr.geometry_normal;
+			// Where its reflection dominates, the motion vector is this surface's too (below). Before the reflection's path, while
+			// the hit object is at hand; a surface that cannot have moved costs nothing more than its data's tests.
+			const vec3 front_relative = rt_camera_relative(origin.xyz, direction.xyz, fr.hit_t);
+			vec3 front_motion = vec3(0.0);
+			if (front_reflectance >= 0.5) {
+#ifdef USE_SER
+				bool front_motion_ray;
+				front_motion = rt_hit_object_motion(front_hit_object, front_relative, front_motion_ray);
+#else
+				const bool front_motion_ray = true;
+#endif
+				if (front_motion_ray) {
+					front_motion = rt_motion_trace(origin.xyz, direction.xyz, fr.hit_t, RT_MASK_FRONT_LAYER, fr.geometry_idx);
+				}
+			}
 #endif
 
 			PathState rs;
@@ -477,17 +495,23 @@ void main() {
 			// for every pixel of a window close to the camera doubled the cost of the trace.
 			uint front_layer_bounces = min(max_bounces, 1u);
 			float front_reflection_t = -1.0; // As dlss_rr_specular_hit_dist: -1 when the reflection reaches the sky.
+			float front_segments_t = 0.0;
 			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
 				if (bounce == front_layer_bounces) {
 					rs.packed_bounces_flags = set_unextended(rs.packed_bounces_flags);
 				}
 				// Reflections off a window diverge as much as camera bounces: regrouped by what they hit (with SER).
 				float hit_t;
-				if (!trace_path_ray(rs, ray_origin, ray_dir, hit_t, false)) {
-					break;
+				const bool reflected_ray = get_total_bounces(rs.packed_bounces_flags) == 0u;
+				const bool goes_on = trace_path_ray(rs, ray_origin, ray_dir, hit_t, false);
+				if (reflected_ray) {
+					// The distance of what is reflected, whether the path goes on from it or ends there (an unshaded surface, the
+					// last bounce); 0 for a miss. Past a point vertex() removed, the next ray's adds up.
+					front_segments_t += hit_t;
+					front_reflection_t = hit_t > 0.0 ? front_segments_t : -1.0;
 				}
-				if (bounce == 0u) {
-					front_reflection_t = hit_t;
+				if (!goes_on) {
+					break;
 				}
 			}
 			front_layer = vec4(rs.radiance, view_depth);
@@ -514,13 +538,16 @@ void main() {
 					imageStore(dlss_rr_specular_hit_dist, guide_pixel, vec4(front_reflection_t));
 #ifdef DLSS_RR_SPECULAR_MOTION_VECTORS
 					// The motion of the reflection, as the hit distance tells it: the virtual point behind the surface along
-					// the view ray, the surface and what it reflects taken as still (the path traced through it leaves no ray
-					// query to find their motion).
-					const float front_virtual_t = front_reflection_t < 0.0 ? 10000.0 : fr.hit_t + front_reflection_t;
-					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(rt_camera_relative(origin.xyz, direction.xyz, front_virtual_t), vec3(0.0)), 0.0, 0.0));
+					// the view ray, which moves with the surface as rt_specular_motion_vector()'s; what it reflects is taken as still
+					// (the path traced through it leaves no ray to find its motion).
+					const float front_virtual_t = fr.hit_t + (front_reflection_t < 0.0 ? rt_background_motion_t() : front_reflection_t);
+					const vec3 front_virtual_motion = front_reflection_t < 0.0 ? vec3(0.0) : front_motion + reflect(-front_motion, front_normal);
+					imageStore(dlss_rr_specular_motion_vectors, guide_pixel, vec4(rt_motion_vector(rt_camera_relative(origin.xyz, direction.xyz, front_virtual_t), front_virtual_motion), 0.0, 0.0));
 #endif
-					// NDC, as rt_primary_depth.
-					imageStore(rt_guide_depth_image, guide_pixel, vec4(rt_ndc_depth(rt_camera_relative(origin.xyz, direction.xyz, fr.hit_t))));
+					// NDC, as rt_primary_depth, and the motion of the same surface (DLSS-RR Integration Guide, 3.4.7: the "same depth
+					// data used to generate motion vector data"), as NVIDIA's dominant peeled layer (peel_write_dominant_guides()).
+					imageStore(rt_guide_depth_image, guide_pixel, vec4(rt_ndc_depth(front_relative)));
+					imageStore(rt_velocity_image, guide_pixel, vec4(rt_motion_vector(front_relative, front_motion), 0.0, 0.0));
 				} else {
 					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(normal_roughness.xyz, roughness));
 				}
@@ -640,7 +667,9 @@ void main() {
 				continue;
 			}
 #endif
-			if (sample_idx == 0u && bounce == 0u && goes_on) {
+			// Whether the path goes on from that surface or ends there (unshaded, a rejected bounce): it hides the front layers
+			// behind it all the same. 0: the ray missed.
+			if (sample_idx == 0u && bounce == 0u && hit_t > 0.0) {
 				opaque_t = hit_t;
 			}
 #ifdef RT_TRANSPARENCY_PEELING
@@ -1053,16 +1082,20 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 // ============================================================================
 // MAIN
 // ============================================================================
-#ifdef RT_SHADOW_HIT_GROUP
+#if defined(RT_SHADOW_HIT_GROUP) || defined(ENABLE_INTERSECTION_SHADERS)
+// Once for both mains below: the shader builder expands an #include at its first occurrence only, in an inactive block too.
 #include "raytracing_motion_inc.glsl"
+#endif
 
+#ifdef RT_SHADOW_HIT_GROUP
 // The shadow ray type's closest hit (SceneShaderRaytracing::hit_sbt_records_per_slot(), with hit group 0's any-hit): the
 // hit's distance, for the rays that ask for the nearest occluder (nrd_sigma_occluder_distance()); the shadow rays skip it
 // (gl_RayFlagsSkipClosestHitShaderEXT). A motion ray (rt_motion_trace(), traced without SER) also gets the hit's geometry
 // index and motion (rt_point_motion()). The motion rays cull back faces, as the camera's and the reflections' rays
 // (RT_RAY_FLAGS); the shadow rays cull front faces (RT_SHADOW_RAY_FLAGS): DXR "Ray flags" / Vulkan "Ray Flags", the
 // incoming flags tell them apart, not the payload, which a hit shader must not read (PT-VK-SER-HG0-PAYLOAD-READ-WA.md).
-// Triangles only: a procedural slot's shadow record is its own hit group (SceneShaderRaytracing::_hit_sbt_write()).
+// Triangles only: a procedural slot's shadow record is its own hit group (SceneShaderRaytracing::_hit_sbt_write()), whose closest
+// hit answers these rays itself (below).
 void main() {
 	payload.hit_t = gl_HitTEXT;
 	if ((gl_IncomingRayFlagsEXT & gl_RayFlagsCullBackFacingTrianglesEXT) != 0u) {
@@ -1073,6 +1106,18 @@ void main() {
 }
 #else
 void main() {
+#ifdef ENABLE_INTERSECTION_SHADERS
+	// A procedural hit group is its slot's shadow record too (an AABB needs its intersection shader): for that ray type it gives
+	// what RT_SHADOW_HIT_GROUP gives for the triangles, the hit's distance and motion, not the material.
+	if (is_shadow_ray(payload.packed_bounces_flags)) {
+		payload.hit_t = gl_HitTEXT;
+		const uint motion_geometry_idx = gl_InstanceCustomIndexEXT;
+		const vec3 procedural_delta = rt_procedural_prev_delta(hit_attribs.packed_normal, hit_attribs.packed_tangent, hit_attribs.prev_pos_delta_yz);
+		const vec3 motion = rt_point_motion(motion_geometry_idx, uint(gl_PrimitiveID), hit_attribs.bary_or_uv, gl_ObjectToWorldEXT, gl_WorldToObjectEXT, hit_camera_relative_position(), procedural_delta);
+		payload_write_hit_motion(payload, motion_geometry_idx, motion);
+		return;
+	}
+#endif
 #ifdef RT_RAY_CONES
 	// The path's cone (trace_path_ray()), before the hit's distance is written over it. A front layer ray carries the
 	// distance of the opaque surface behind there instead; it is a camera ray, which needs none.
@@ -1618,7 +1663,7 @@ layout(buffer_reference, std140) readonly buffer CustomMaterialUniforms{
 
 // File-scope built-ins accessible from user helper functions in globals.
 float global_time = scene_data_block.data.time;
-float global_prev_time = 0.0;
+float global_prev_time = scene_data_block.data.prev_time;
 mat4 read_model_matrix = mat4(0.0);
 mat4 m_INV_MODEL_MATRIX = mat4(0.0);
 mat4 read_view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0], scene_data_block.data.view_matrix[1], scene_data_block.data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
@@ -1655,7 +1700,6 @@ void main() {
 	vec3 m_WORLD_DIRECTION = gl_WorldRayDirectionEXT;
 	float m_T_MIN = gl_RayTminEXT;
 	float m_T_MAX = gl_RayTmaxEXT;
-	global_prev_time = scene_data_block.prev_data.time;
 
 	// Resolve custom material uniforms via BDA (assigns file-scope address).
 	uint rt_geometry_idx = gl_InstanceCustomIndexEXT;

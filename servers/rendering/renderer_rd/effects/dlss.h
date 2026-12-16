@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
+#include "servers/rendering/rendering_device.h"
 
 namespace RendererRD {
 
@@ -43,7 +43,7 @@ public:
 		Size2i internal_size;
 		RID color;
 		RID depth;
-		RID velocity;
+		RID velocity; // Complete: a motion vector in every pixel (MotionVectorsStore::decode()).
 		RID reactive;
 		RID exposure;
 		RID output;
@@ -56,11 +56,10 @@ public:
 		float sharpness = 0.0f;
 		char preset = '?';
 		bool reset_accumulation = false;
-		Projection reprojection;
 		Projection cam_projection;
 		Transform3D cam_transform;
-		// Previous camera, for Streamline's matrices in the depth buffer's clip space. `reprojection`
-		// stays in the decode shader's convention (z in [-1,1], y flipped): do not merge the two.
+		// Previous camera, for Streamline's matrices in the depth buffer's clip space. The motion vector decode's matrix
+		// (MotionVectorsStore::decode()) has z in [-1,1] and y flipped: do not merge the two.
 		Projection prev_cam_projection;
 		Transform3D prev_cam_transform;
 		bool dlss_g = false;
@@ -92,14 +91,6 @@ public:
 
 class DLSSEffect {
 public:
-	struct Shaders {
-		MotionVectorDecodeShaderRD mvec_decode_shader;
-		RID mvec_decode_version;
-		RID mvec_decode_pipeline;
-	} shaders;
-
-	DLSSEffect();
-	~DLSSEffect();
 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
 	void upscale(const DLSSContext::Parameters &p_params);
 	bool is_ready(DLSSContext *context);

@@ -30,7 +30,6 @@
 
 #pragma once
 
-#include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
 namespace RendererRD {
@@ -41,7 +40,7 @@ class FSRFrameGenerationEffect {
 public:
 	struct Parameters {
 		RID depth; // Single-sample (resolved with MSAA).
-		RID velocity; // Godot's velocity buffer: (-1,-1) on pixels without object motion; decoded in place.
+		RID velocity; // Complete: a motion vector in every pixel (MotionVectorsStore::decode()).
 		Size2i internal_size;
 		Vector2 jitter; // In pixels.
 		float z_near = 0.0f;
@@ -49,8 +48,6 @@ public:
 		float fovy = 0.0f; // Degrees.
 		bool reverse_depth = true;
 		float delta_time = 0.0f; // Seconds.
-		// The decode shader's convention (see DLSSContext::Parameters::reprojection).
-		Projection reprojection;
 		Transform3D cam_transform;
 		// A camera cut (RenderingServer.viewport_reset_temporal_history()): AMD's prepare "reset".
 		bool reset = false;
@@ -65,11 +62,7 @@ public:
 	// The source rendered with Viewport.frame_generation off: frame generation stops.
 	static void stop();
 
-	FSRFrameGenerationEffect();
-	~FSRFrameGenerationEffect();
-
-	// Once per frame, after the temporal pass (FSR2/TAA) if any: those read the sentinel themselves,
-	// so the decode runs after them. Records the decode, then FSR's prepare in a driver callback.
+	// Once per frame, after the temporal pass (FSR2, FSR3, TAA) if any. Records FSR's prepare in a driver callback.
 	void prepare(const Parameters &p_params);
 
 	// The end of a frame's recording: the prepare callbacks recorded in it take the HUD-less color the
@@ -77,10 +70,6 @@ public:
 	static void finalize_frame_callbacks();
 
 private:
-	MotionVectorDecodeShaderRD mvec_decode_shader;
-	RID mvec_decode_version;
-	RID mvec_decode_pipeline;
-
 	// What one recorded prepare callback uses, resolved on the render thread: the callback may run on another
 	// thread after the render thread moved on. Owned and freed by the callback.
 	struct CallbackPayload {

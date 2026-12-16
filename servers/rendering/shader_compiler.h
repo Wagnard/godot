@@ -136,6 +136,7 @@ private:
 	const ShaderLanguage::FunctionNode *function = nullptr;
 	StringName current_func_name;
 	StringName time_name;
+	StringName prev_time_name; // Counts as TIME: what reads it changes every frame too.
 	// The functions other than the entry points that read TIME: an entry point calling one of them uses TIME too.
 	HashSet<StringName> time_functions;
 	HashSet<StringName> texture_functions;

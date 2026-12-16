@@ -497,6 +497,8 @@ struct alignas(16) RT_DisplaceJob {
 	float inv_model_matrix[16];
 	float prev_model_matrix[16];
 	float prev_inv_model_matrix[16];
+	float prev_view_matrix[16]; // The camera the previous positions were drawn with.
+	float prev_inv_view_matrix[16];
 	RT_GeometryData geometry; // The mesh surface as stored.
 	uint64_t material_address;
 	uint32_t tbn_words;
@@ -512,8 +514,12 @@ struct alignas(16) RT_DisplaceJob {
 	uint32_t mm_custom_offset; // Same for the custom data.
 	// 1: the BLAS is refit with the output, which keeps the activity of each vertex of its last build (bindings 5 and 6).
 	uint32_t refit_guard;
+	uint32_t mm_prev_offset; // mm_offset for the previous frame's instances, the same where they did not change.
+	float previous_time; // TIME and PREV_TIME of the positions traced in the previous frame.
+	float previous_prev_time;
+	uint32_t pad;
 };
-static_assert(sizeof(RT_DisplaceJob) == 480, "RT_DisplaceJob must be 480 bytes for std430");
+static_assert(sizeof(RT_DisplaceJob) == 624, "RT_DisplaceJob must be 624 bytes for std430");
 
 // Must match GLSL RTCaptureDraw (forward_clustered/rt_capture_inc.glsl, std430): a vertex capture request's draw.
 struct RT_VertexCaptureDraw {
@@ -764,11 +770,19 @@ struct RTDeformedCacheEntry {
 	uint32_t displaced_instance_uniforms_hash = 0; // The instance uniforms and global shader parameters vertex() was evaluated with.
 	RTVertexUniformsHash vertex_uniforms; // Their current hash.
 	bool displaced_deferred = false; // A change waits for the surface's next update frame (far from the camera).
+	// TIME, PREV_TIME and the camera of the last evaluation: those of the previous positions at the next one, when the
+	// surface was traced as it was in between (displacement_update_distance, the dynamic BLAS budgets).
+	float displaced_time = 0.0f;
+	float displaced_prev_time = 0.0f;
+	Transform3D displaced_camera;
 	Transform3D displaced_transform;
 	uint64_t displaced_deformation = 0; // A skinned surface's: the skinning output it was evaluated from.
 	// Last evaluated by a vertex capture (rt_capture_inc.glsl), which leaves the previous positions' section out: the
 	// previous positions are then the last evaluation's (process_deformed_surface()).
 	bool displaced_captured = false;
+	// The same for a skinned surface traced for several frames as it was last evaluated: the skinning output of that frame,
+	// which vertex() would have to run on again, is gone.
+	bool displaced_previous_kept = false;
 	// The displacement's set 3 (UniformSetCacheRD's), with the shader and buffers it binds (_displace_job_uniform_set()).
 	RID displace_set;
 	RID displace_set_key[10];
@@ -1101,6 +1115,7 @@ class RenderRaytracing {
 		uint32_t vertex_count = 0; // Per instance, in the merged buffers.
 		uint32_t mm_stride = 0;
 		uint32_t mm_offset = 0;
+		uint32_t mm_prev_offset = 0;
 		uint32_t mm_color_offset = UINT32_MAX;
 		uint32_t mm_custom_offset = UINT32_MAX;
 		RTMaterialData *mat_data = nullptr;
@@ -1113,6 +1128,11 @@ class RenderRaytracing {
 	uint32_t mm_displace_job_capacity = 0;
 	RID displace_dummy_buffer; // Bound in the displacement's MultiMesh slots for the other jobs.
 	bool displace_camera_moved = false;
+	// The previous frame's camera, TIME and PREV_TIME, for the displacement jobs of the frame (_set_displace_previous_frame()).
+	Transform3D displace_previous_camera;
+	float displace_previous_time = 0.0f;
+	float displace_previous_prev_time = 0.0f;
+	static void _set_displace_previous_frame(RT_DisplaceJob &r_job, const Transform3D &p_camera, float p_time, float p_prev_time);
 	// The frame's displaced surfaces (GODOT_RT_LOG_CACHES): evaluated, waiting for their update frame, vertices evaluated.
 	uint32_t displaced_evaluated = 0;
 	uint32_t displaced_deferred = 0;

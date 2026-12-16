@@ -46,6 +46,9 @@ struct DisplaceJob {
 	mat4 inv_model_matrix;
 	mat4 prev_model_matrix; // The current one for a teleported instance, as raster's motion vectors.
 	mat4 prev_inv_model_matrix;
+	// The camera the previous positions were drawn with: the previous frame's, or the last evaluation's (previous_time).
+	mat4 prev_view_matrix;
+	mat4 prev_inv_view_matrix;
 	// The mesh surface as stored (possibly compressed). A skinned or blend shape surface's: its skinning output (this
 	// frame's at vertex_address, the previous frame's at prev_vertex_address), uncompressed, as raster's vertex input.
 	GeometryData geom;
@@ -63,6 +66,12 @@ struct DisplaceJob {
 	uint mm_custom_offset; // Same for the custom data.
 	// 1: the BLAS is refit with this output, which must keep every vertex's activity of its last build (main()).
 	uint refit_guard;
+	uint mm_prev_offset; // mm_offset for the previous frame's instances, the same where they did not change.
+	// TIME and PREV_TIME of the positions traced in the previous frame: that frame's, or, for a surface evaluated every few
+	// frames (displacement_update_distance), its last evaluation's.
+	float previous_time;
+	float previous_prev_time;
+	uint pad;
 };
 
 layout(set = 0, binding = 30, std430) readonly buffer DisplaceJobs {
@@ -149,6 +158,25 @@ vec3 fetch_position(in GeometryData p_geom, uint p_index) {
 // A MultiMesh instance's color, multiplied into COLOR as raster does.
 vec4 rt_displace_instance_color = vec4(1.0);
 
+// Reads a MultiMesh instance, p_offset + p_instance in its buffer: its transform (three rows), its color and custom data into what
+// vertex() reads.
+mat4 fetch_multimesh_instance(DisplaceJob p_job, uint p_offset, uint p_instance) {
+	uint base = (p_offset + p_instance) * p_job.mm_stride;
+	if (p_job.mm_color_offset != 0xFFFFFFFFu) {
+		uint o = base + p_job.mm_color_offset;
+		rt_displace_instance_color = vec4(mm_transforms.v[o], mm_transforms.v[o + 1u], mm_transforms.v[o + 2u], mm_transforms.v[o + 3u]);
+	}
+	if (p_job.mm_custom_offset != 0xFFFFFFFFu) {
+		uint o = base + p_job.mm_custom_offset;
+		instance_custom = vec4(mm_transforms.v[o], mm_transforms.v[o + 1u], mm_transforms.v[o + 2u], mm_transforms.v[o + 3u]);
+	}
+	return transpose(mat4(
+			vec4(mm_transforms.v[base + 0u], mm_transforms.v[base + 1u], mm_transforms.v[base + 2u], mm_transforms.v[base + 3u]),
+			vec4(mm_transforms.v[base + 4u], mm_transforms.v[base + 5u], mm_transforms.v[base + 6u], mm_transforms.v[base + 7u]),
+			vec4(mm_transforms.v[base + 8u], mm_transforms.v[base + 9u], mm_transforms.v[base + 10u], mm_transforms.v[base + 11u]),
+			vec4(0.0, 0.0, 0.0, 1.0)));
+}
+
 uint pack_unorm16x2(vec2 p_value) {
 	uvec2 u = uvec2(clamp(p_value, 0.0, 1.0) * 65535.0);
 	return u.x | (u.y << 16);
@@ -162,12 +190,13 @@ vec3 displace_vertex(DisplaceJob p_job, vec3 p_rest_position, TBNResult p_tbn, u
 	read_model_matrix = model;
 	model_normal_matrix = transpose(mat3(inv_model));
 	if (p_previous) {
-		read_view_matrix = transpose(mat4(scene_data_block.prev_data.view_matrix[0], scene_data_block.prev_data.view_matrix[1], scene_data_block.prev_data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
-		inv_view_matrix = transpose(mat4(scene_data_block.prev_data.inv_view_matrix[0], scene_data_block.prev_data.inv_view_matrix[1], scene_data_block.prev_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+		read_view_matrix = p_job.prev_view_matrix;
+		inv_view_matrix = p_job.prev_inv_view_matrix;
 		projection_matrix = scene_data_block.prev_data.projection_matrix;
 		inv_projection_matrix = scene_data_block.prev_data.inv_projection_matrix;
 		read_viewport_size = scene_data_block.prev_data.viewport_size;
-		global_time = scene_data_block.prev_data.time;
+		global_time = p_job.previous_time;
+		global_prev_time = p_job.previous_prev_time;
 	} else {
 		read_view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0], scene_data_block.data.view_matrix[1], scene_data_block.data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
 		inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0], scene_data_block.data.inv_view_matrix[1], scene_data_block.data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
@@ -175,6 +204,7 @@ vec3 displace_vertex(DisplaceJob p_job, vec3 p_rest_position, TBNResult p_tbn, u
 		inv_projection_matrix = scene_data_block.data.inv_projection_matrix;
 		read_viewport_size = scene_data_block.data.viewport_size;
 		global_time = scene_data_block.data.time;
+		global_prev_time = scene_data_block.data.prev_time;
 	}
 	rt_modelview_matrix = read_view_matrix * read_model_matrix;
 	rt_modelview_normal_matrix = mat3(rt_modelview_matrix);
@@ -252,26 +282,8 @@ void main() {
 		uint merged_vertex = index % job.mm_vertex_count;
 		uint source_vertex = job.mm_use_remap != 0u ? mm_remap.v[merged_vertex] : merged_vertex;
 
-		// The instance's transform: three rows of the MultiMesh buffer.
-		uint base = (job.mm_offset + instance) * job.mm_stride;
-		mat4 instance_transform = transpose(mat4(
-				vec4(mm_transforms.v[base + 0u], mm_transforms.v[base + 1u], mm_transforms.v[base + 2u], mm_transforms.v[base + 3u]),
-				vec4(mm_transforms.v[base + 4u], mm_transforms.v[base + 5u], mm_transforms.v[base + 6u], mm_transforms.v[base + 7u]),
-				vec4(mm_transforms.v[base + 8u], mm_transforms.v[base + 9u], mm_transforms.v[base + 10u], mm_transforms.v[base + 11u]),
-				vec4(0.0, 0.0, 0.0, 1.0)));
-		if (job.mm_color_offset != 0xFFFFFFFFu) {
-			uint o = base + job.mm_color_offset;
-			rt_displace_instance_color = vec4(mm_transforms.v[o], mm_transforms.v[o + 1u], mm_transforms.v[o + 2u], mm_transforms.v[o + 3u]);
-		}
-		if (job.mm_custom_offset != 0xFFFFFFFFu) {
-			uint o = base + job.mm_custom_offset;
-			instance_custom = vec4(mm_transforms.v[o], mm_transforms.v[o + 1u], mm_transforms.v[o + 2u], mm_transforms.v[o + 3u]);
-		}
-		DisplaceJob instance_job = job;
-		instance_job.model_matrix = job.model_matrix * instance_transform;
-		instance_job.inv_model_matrix = inverse(instance_job.model_matrix);
-		instance_job.prev_model_matrix = job.prev_model_matrix * instance_transform;
-		instance_job.prev_inv_model_matrix = inverse(instance_job.prev_model_matrix);
+		// As raster: each evaluation has its own frame's instance. The previous one first, as both write what vertex() reads.
+		const mat4 previous_instance_transform = fetch_multimesh_instance(job, job.mm_prev_offset, instance);
 
 		GeometryData mm_geom = job.geom;
 		vec3 mm_rest = fetch_position(mm_geom, source_vertex);
@@ -287,13 +299,21 @@ void main() {
 		rt_instance_uniforms_ofs = job.instance_uniforms_ofs;
 		rt_instance_id = int(instance);
 
+		DisplaceJob instance_job = job;
+		instance_job.prev_model_matrix = job.prev_model_matrix * previous_instance_transform;
+		instance_job.prev_inv_model_matrix = inverse(instance_job.prev_model_matrix);
 		vec3 mm_previous_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, true);
+
+		const mat4 instance_transform = fetch_multimesh_instance(job, job.mm_offset, instance);
+		instance_job.model_matrix = job.model_matrix * instance_transform;
+		instance_job.inv_model_matrix = inverse(instance_job.model_matrix);
 		vec3 mm_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, false);
 		// A removed point (NaN) collapses onto the instance's origin instead: the BLAS is refit every frame, and a
-		// refit cannot turn triangles on or off. displace_vertex() returns a removed point all NaN.
-		mm_previous_position = (floatBitsToUint(mm_previous_position.x) & 0x7fffffffu) > 0x7f800000u ? vec3(0.0) : mm_previous_position;
+		// refit cannot turn triangles on or off. displace_vertex() returns a removed point all NaN. One that comes back has
+		// no previous position: only its instance moves it.
 		mm_position = (floatBitsToUint(mm_position.x) & 0x7fffffffu) > 0x7f800000u ? vec3(0.0) : mm_position;
-		mm_previous_position = (instance_transform * vec4(mm_previous_position, 1.0)).xyz;
+		mm_previous_position = (floatBitsToUint(mm_previous_position.x) & 0x7fffffffu) > 0x7f800000u ? mm_position : mm_previous_position;
+		mm_previous_position = (previous_instance_transform * vec4(mm_previous_position, 1.0)).xyz;
 		mm_position = (instance_transform * vec4(mm_position, 1.0)).xyz;
 
 		dst.v[index * 3u] = floatBitsToUint(mm_position.x);
@@ -326,7 +346,8 @@ void main() {
 
 	// As raster computes motion vectors: vertex() again with the previous frame's time, camera and transform (the
 	// uniforms stay current), for the motion of the previous position; on the previous frame's skinning output for a
-	// skinned or blend shape surface (raster's previous vertex attributes).
+	// skinned or blend shape surface (raster's previous vertex attributes). With the last evaluation's time and camera
+	// for a surface evaluated every few frames: the positions traced since (DisplaceJob::previous_time).
 	vec3 previous_rest_position = rest_position;
 	TBNResult previous_tbn = tbn;
 	const uint64_t previous_address = packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi));

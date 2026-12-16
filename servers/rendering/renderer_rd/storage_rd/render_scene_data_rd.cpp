@@ -152,6 +152,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	ubo.reflection_atlas_border_size[1] = reflection_atlas_border_size.y;
 
 	ubo.time = time;
+	ubo.prev_time = time - time_step;
 
 	ubo.directional_light_count = directional_light_count;
 	ubo.dual_paraboloid_side = dual_paraboloid_side;
@@ -317,6 +318,8 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RendererRD::MaterialStorage::store_camera(prev_projection.inverse(), prev_ubo.inv_projection_matrix);
 		RendererRD::MaterialStorage::store_transform_transposed_3x4(prev_cam_transform, prev_ubo.inv_view_matrix);
 		RendererRD::MaterialStorage::store_transform_transposed_3x4(prev_cam_transform.affine_inverse(), prev_ubo.view_matrix);
+		// What the billboards faced. Only a camera's own pass has motion vectors: its transform is the main camera's.
+		RendererRD::MaterialStorage::store_transform(prev_cam_transform, prev_ubo.main_cam_inv_view_matrix);
 
 #ifdef REAL_T_IS_DOUBLE
 		RendererRD::MaterialStorage::split_double(-prev_cam_transform.origin.x, &prev_ubo.inv_view_matrix[3], &prev_ubo.inv_view_precision[0]);
@@ -325,13 +328,14 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 #endif
 
 		for (uint32_t v = 0; v < view_count; v++) {
-			prev_projection = prev_correction * view_projection[v];
+			prev_projection = prev_correction * prev_view_projection[v];
 			RendererRD::MaterialStorage::store_camera(prev_projection, prev_ubo.projection_matrix_view[v]);
 			RendererRD::MaterialStorage::store_camera(prev_projection.inverse(), prev_ubo.inv_projection_matrix_view[v]);
 		}
 		prev_ubo.taa_jitter[0] = prev_taa_jitter.x;
 		prev_ubo.taa_jitter[1] = prev_taa_jitter.y;
 		prev_ubo.time -= time_step;
+		prev_ubo.prev_time = prev_ubo.time - prev_time_step;
 	}
 
 	uniform_buffer = p_uniform_buffer;

@@ -1204,7 +1204,8 @@ void RendererSceneRenderRD::_render_buffers_debug_draw(const RenderDataRD *p_ren
 		RID dest_fb = texture_storage->render_target_get_rd_framebuffer(render_target);
 		Size2i resolution = rb->get_internal_size();
 
-		debug_effects->draw_motion_vectors(velocity, depth, dest_fb, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, resolution);
+		debug_effects->draw_motion_vectors(velocity, depth, dest_fb, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
+				get_sky_custom_fov(p_render_data), resolution);
 	}
 }
 
@@ -1550,6 +1551,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 		scene_data.time = time;
 		scene_data.time_step = time_step;
+		scene_data.prev_time_step = prev_time_step;
 	}
 
 	//assign render data
@@ -1710,6 +1712,7 @@ void RendererSceneRenderRD::_create_volumetric_fog_noise_texture() {
 
 void RendererSceneRenderRD::set_time(double p_time, double p_step) {
 	time = p_time;
+	prev_time_step = time_step;
 	time_step = p_step;
 }
 

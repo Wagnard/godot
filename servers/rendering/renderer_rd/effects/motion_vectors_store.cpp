@@ -43,15 +43,34 @@ MotionVectorsStore::MotionVectorsStore() {
 	shader_version = motion_shader.version_create();
 
 	pipeline = RD::get_singleton()->compute_pipeline_create(motion_shader.version_get_shader(shader_version, 0));
+
+	decode_shader.initialize(modes);
+	decode_shader_version = decode_shader.version_create();
+	decode_pipeline = RD::get_singleton()->compute_pipeline_create(decode_shader.version_get_shader(decode_shader_version, 0));
 }
 
 MotionVectorsStore::~MotionVectorsStore() {
 	motion_shader.version_free(shader_version);
+	decode_shader.version_free(decode_shader_version);
+}
+
+void MotionVectorsStore::_fill_push_constant(PushConstant &r_push_constant, const Size2i &p_resolution,
+		const Projection &p_current_projection, const Transform3D &p_current_transform,
+		const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov) {
+	r_push_constant.resolution[0] = p_resolution.width;
+	r_push_constant.resolution[1] = p_resolution.height;
+
+	Projection correction;
+	correction.set_depth_correction(true, true, false);
+	// Relative camera motion first, see camera_view_delta().
+	Projection reprojection = (correction * p_previous_projection) * Projection(camera_view_delta(p_previous_transform, p_current_transform)) * (correction * p_current_projection).inverse();
+	MaterialStorage::store_camera(reprojection, r_push_constant.reprojection_matrix);
+	MaterialStorage::store_transform_3x3(camera_background_reprojection(p_previous_projection, p_previous_transform, p_current_projection, p_current_transform, p_sky_custom_fov), r_push_constant.background_reprojection);
 }
 
 void MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 		const Projection &p_current_projection, const Transform3D &p_current_transform,
-		const Projection &p_previous_projection, const Transform3D &p_previous_transform) {
+		const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov) {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -61,17 +80,8 @@ void MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 	uint32_t view_count = p_render_buffers->get_view_count();
 	Size2i internal_size = p_render_buffers->get_internal_size();
 
-	PushConstant push_constant;
-	{
-		push_constant.resolution[0] = internal_size.width;
-		push_constant.resolution[1] = internal_size.height;
-
-		Projection correction;
-		correction.set_depth_correction(true, true, false);
-		// Relative camera motion first, see camera_view_delta().
-		Projection reprojection = (correction * p_previous_projection) * Projection(camera_view_delta(p_previous_transform, p_current_transform)) * (correction * p_current_projection).inverse();
-		RendererRD::MaterialStorage::store_camera(reprojection, push_constant.reprojection_matrix);
-	}
+	PushConstant push_constant = {};
+	_fill_push_constant(push_constant, internal_size, p_current_projection, p_current_transform, p_previous_projection, p_previous_transform, p_sky_custom_fov);
 
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
@@ -95,6 +105,36 @@ void MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, internal_size.width, internal_size.height, 1);
 	}
 
+	RD::get_singleton()->compute_list_end();
+
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void MotionVectorsStore::decode(RID p_velocity, RID p_depth,
+		const Projection &p_current_projection, const Transform3D &p_current_transform,
+		const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+
+	const RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_velocity);
+
+	PushConstant push_constant = {};
+	_fill_push_constant(push_constant, Size2i(texture_format.width, texture_format.height), p_current_projection, p_current_transform, p_previous_projection, p_previous_transform, p_sky_custom_fov);
+
+	RD::get_singleton()->draw_command_begin_label("Decode Motion Vectors");
+
+	RID shader = decode_shader.version_get_shader(decode_shader_version, 0);
+	ERR_FAIL_COND(shader.is_null());
+
+	RD::Uniform u_velocity(RD::UNIFORM_TYPE_IMAGE, 0, p_velocity);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_TEXTURE, 0, p_depth);
+
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, decode_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_velocity), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_depth), 1);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
 	RD::get_singleton()->compute_list_end();
 
 	RD::get_singleton()->draw_command_end_label();

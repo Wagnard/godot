@@ -8,7 +8,8 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// DLSS Ray Reconstruction's diffuse albedo where the camera rays missed: the background as drawn (sky shader, its
+// DLSS Ray Reconstruction's diffuse albedo where its depth guide is the far plane (the camera ray missed and no transparent
+// surface in front dominates the guides): the background as drawn (sky shader, its
 // clouds and stars, the fog over it), so the denoiser passes it through. The miss shader only has the radiance octmap,
 // blurred and without what a sky shader leaves out of its cubemap pass: Ray Reconstruction took the stars for lighting
 // noise and smeared them as the camera turned.

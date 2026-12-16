@@ -84,8 +84,9 @@ public:
 	float radiance_border_size;
 	Size2 reflection_atlas_border_size;
 
-	float time;
-	float time_step;
+	float time = 0.0f;
+	float time_step = 0.0f;
+	float prev_time_step = 0.0f; ///< The previous frame's, for the PREV_TIME that frame had (calculate_motion_vectors).
 
 	uint32_t frame_number = 0; ///< Monotonic frame counter, unlike taa_frame_count which wraps with the jitter cycle.
 
@@ -203,7 +204,7 @@ private:
 		float fog_sky_affect;
 		float radiance_normalization; // Scales the radiance octmap to the current background brightness.
 		uint32_t frame_number;
-		float _pad_std140[1];
+		float prev_time; // TIME of the frame before the one this data describes (PREV_TIME).
 	};
 
 	struct UBODATA {

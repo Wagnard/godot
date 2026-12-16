@@ -56,6 +56,8 @@ layout(set = 0, binding = 6, std140) uniform RaytracingParams {
 	// previous and the current clip space (RenderRaytracing, camera_relative_view()).
 	mat4 prev_clip_from_camera_relative;
 	mat4 curr_clip_from_camera_relative;
+	// RendererRD::camera_background_reprojection(), for rt_background_motion_vector().
+	mat3 background_reprojection;
 };
 
 float get_rt_param(uint idx) {
@@ -90,6 +92,14 @@ vec3 rt_camera_relative(vec3 p_origin, vec3 p_dir, float p_t) {
 	return position;
 }
 
+/// How far behind a reflector the sky it shows is put for the reflection's motion vector, the rays' own length being too
+/// near: there, a camera that moves and does not turn gave it a motion. NVIDIA's RTXPT puts the background at
+/// kEnvironmentMapSceneDistance too (PathTracer/Config.h). Under an orthographic camera, whose rays are parallel, the
+/// reflection stays on the reflector: a far point would leave the image as soon as the camera turns.
+float rt_background_motion_t() {
+	return scene_data_block.data.projection_matrix[3][3] != 0.0 ? 0.0 : 5000000.0;
+}
+
 /// The UV of a camera-relative point through one of the motion vectors' matrices.
 vec2 project_uv(vec3 p_camera_relative, mat4 p_clip_from_camera_relative) {
 	vec4 clip = p_clip_from_camera_relative * vec4(p_camera_relative, 1.0);
@@ -102,6 +112,14 @@ vec2 project_uv(vec3 p_camera_relative, mat4 p_clip_from_camera_relative) {
 vec2 rt_motion_vector(vec3 p_pos, vec3 p_motion) {
 	precise vec3 previous_pos = p_pos + p_motion;
 	return project_uv(previous_pos, prev_clip_from_camera_relative) - project_uv(p_pos, curr_clip_from_camera_relative);
+}
+
+/// The screen motion of the background the raster sky pass draws at the pixel of p_pos, any camera-relative point of the ray
+/// that missed (derive_background_motion_vector(), motion_vector_inc.glsl).
+vec2 rt_background_motion_vector(vec3 p_pos) {
+	const vec2 ndc = project_uv(p_pos, curr_clip_from_camera_relative) * 2.0 - 1.0;
+	const vec3 previous_pos = background_reprojection * vec3(ndc, 1.0);
+	return (previous_pos.xy / previous_pos.z - ndc) * 0.5;
 }
 
 /// The NDC depth (the jittered projection's, as raster's depth buffer) of a camera-relative point: the view's rotation

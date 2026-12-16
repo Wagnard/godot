@@ -2,8 +2,6 @@
 // Must be included before scene_data_inc.glsl since it defines MAX_VIEWS.
 #include "../oct_inc.glsl"
 
-#include "../oct_inc.glsl"
-
 #define MAX_VIEWS 2
 
 #ifndef PI

@@ -3200,6 +3200,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			// motion vector from this matrix (the velocity buffer holds the (-1,-1) sentinel there).
 			params.reprojection = (correction * prev_proj) * Projection(RendererRD::camera_view_delta(prev_transform, cur_transform)) * (correction * cur_proj).inverse();
 
+			_decode_motion_vectors(p_render_data, params.depth, v);
 			rb->set_upscaler_ready(true);
 			fsr2_effect->upscale(params);
 		}
@@ -3234,16 +3235,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			// RenderingServer.viewport_reset_temporal_history(): a camera cut (FSR 3.1's "reset").
 			params.reset = rb->get_temporal_history_reset();
 
-			Projection correction;
-			correction.set_depth_correction(true, true, false);
-			const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
-			const Projection &cur_proj = p_render_data->scene_data->cam_projection;
-			const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
-			const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
-			// Relative camera motion first, see camera_reprojection.h. The motion vector decode pass derives
-			// every static pixel's motion vector from this matrix.
-			params.reprojection = (correction * prev_proj) * Projection(RendererRD::camera_view_delta(prev_transform, cur_transform)) * (correction * cur_proj).inverse();
-
+			_decode_motion_vectors(p_render_data, params.depth, 0);
 			fsr3_upscaler_effect->upscale(params);
 			RD::get_singleton()->draw_command_end_label();
 		}
@@ -3299,26 +3291,17 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 				params.dlss_rr_transparency_layer = p_dlss_rr.transparency_layer;
 				if (p_dlss_rr.depth.is_valid()) {
 					// The same depth with a transparent surface's where its reflection dominates (DLSS-RR Integration Guide,
-					// 3.4.1). The motion vector decode reads it too, so static pixels move as that surface does.
+					// 3.4.1). The path tracer writes that surface's motion vector there too (scene_raytracing_raygen.glsl).
 					params.depth = p_dlss_rr.depth;
 				}
 			}
 
-			Projection correction;
-			correction.set_depth_correction(true, true, false);
+			params.cam_projection = p_render_data->scene_data->cam_projection;
+			params.cam_transform = p_render_data->scene_data->cam_transform;
+			params.prev_cam_projection = p_render_data->scene_data->prev_cam_projection;
+			params.prev_cam_transform = p_render_data->scene_data->prev_cam_transform;
 
-			const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
-			const Projection &cur_proj = p_render_data->scene_data->cam_projection;
-			const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
-			const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
-			// Relative camera motion first, see camera_reprojection.h. The motion vector decode pass
-			// derives every static pixel's motion vector from this matrix.
-			params.reprojection = (correction * prev_proj) * Projection(RendererRD::camera_view_delta(prev_transform, cur_transform)) * (correction * cur_proj).inverse();
-			params.cam_projection = cur_proj;
-			params.cam_transform = cur_transform;
-			params.prev_cam_projection = prev_proj;
-			params.prev_cam_transform = prev_transform;
-
+			_decode_motion_vectors(p_render_data, params.depth, v);
 			rb->set_upscaler_ready(dlss_effect->is_ready(rb_data->get_dlss_context()));
 			dlss_effect->upscale(params);
 		}
@@ -3359,12 +3342,23 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 	}
 }
 
+// Completes a view's motion vectors (MotionVectorsStore::decode()), once per frame, before what reads a vector in every pixel.
+void RenderForwardClustered::_decode_motion_vectors(const RenderDataRD *p_render_data, RID p_depth, uint32_t p_view) {
+	const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+	// With several views, each one's own projection, its eye's offset included; the camera transform is common.
+	const bool multiview = scene_data->view_count > 1;
+	motion_vectors_store->decode(p_render_data->render_buffers->get_velocity_buffer(false, p_view), p_depth,
+			multiview ? scene_data->view_projection[p_view] : scene_data->cam_projection, scene_data->cam_transform,
+			multiview ? scene_data->prev_view_projection[p_view] : scene_data->prev_cam_projection, scene_data->prev_cam_transform, get_sky_custom_fov(p_render_data));
+}
+
 bool RenderForwardClustered::_feeds_fsr_frame_generation(const RenderDataRD *p_render_data) const {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	return rb.is_valid() && p_render_data->reflection_probe.is_null() && rb->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED) && rb->get_view_count() == 1 && rb->get_frame_generation() && RendererRD::FSRFrameGenerationEffect::is_source(rb->get_render_target());
 }
 
-void RenderForwardClustered::_prepare_fsr_frame_generation(const RenderDataRD *p_render_data, double p_time_step) {
+// p_motion_vectors_complete: whether the motion vectors were completed earlier in this frame (_decode_motion_vectors()).
+void RenderForwardClustered::_prepare_fsr_frame_generation(const RenderDataRD *p_render_data, double p_time_step, bool p_motion_vectors_complete) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null() || !rb->has_velocity_buffer(false));
 
@@ -3382,18 +3376,12 @@ void RenderForwardClustered::_prepare_fsr_frame_generation(const RenderDataRD *p
 	params.delta_time = float(p_time_step);
 	// RenderingServer.viewport_reset_temporal_history(): a camera cut, which AMD's prepare takes as "reset".
 	params.reset = rb->get_temporal_history_reset();
-
-	Projection correction;
-	correction.set_depth_correction(true, true, false);
-	const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
-	const Projection &cur_proj = p_render_data->scene_data->cam_projection;
-	const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
-	const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
-	// Relative camera motion first, see camera_reprojection.h.
-	params.reprojection = (correction * prev_proj) * Projection(RendererRD::camera_view_delta(prev_transform, cur_transform)) * (correction * cur_proj).inverse();
-	params.cam_transform = cur_transform;
+	params.cam_transform = p_render_data->scene_data->cam_transform;
 
 	RD::get_singleton()->draw_command_begin_label("FSR Frame Generation Prepare");
+	if (!p_motion_vectors_complete) {
+		_decode_motion_vectors(p_render_data, params.depth, 0);
+	}
 	fsr_frame_generation_effect->prepare(params);
 	RD::get_singleton()->draw_command_end_label();
 }
@@ -3990,7 +3978,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	{
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
+		// What no surface writes (the background), as in the motion pass below: without an upscaler every opaque surface writes its
+		// motion vector in this pass, and the background, at (0, 0), stood still under a camera that turns.
+		Vector<Color> motion_vector_clear_colors;
+		motion_vector_clear_colors.push_back(Color(-1, -1, 0, 0));
+		if (load_color && rb_data.is_valid() && !using_motion_pass && (color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS)) {
+			// The pass below clears nothing: the buffer held the previous frame's vectors where the background shows.
+			RD::get_singleton()->draw_list_begin(rb_data->get_velocity_only_fb(), RD::DRAW_CLEAR_ALL, motion_vector_clear_colors);
+			RD::get_singleton()->draw_list_end();
+		}
+
 		{
+			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			Vector<Color> c;
 			if (!load_color) {
 				if (using_separate_specular || rb_data.is_valid()) {
@@ -3999,13 +3998,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				}
 				c.push_back(clear_color);
 
-				if (rb_data.is_valid()) {
-					c.push_back(Color(0, 0, 0, 0)); // Separate specular.
-					c.push_back(Color(0, 0, 0, 0)); // Motion vector. Pushed to the clear color vector even if the framebuffer isn't bound.
+				// One color per attachment the framebuffer has (get_color_pass_fb()): draw_list_begin() does not count the missing ones.
+				if (opaque_color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
+					c.push_back(Color(0, 0, 0, 0));
+				}
+				if (opaque_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
+					c.push_back(motion_vector_clear_colors[0]);
 				}
 			}
 
-			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 			if (opaque_rt_shadow_texture_set.is_valid()) {
@@ -4023,10 +4024,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			if (scale_type == SCALE_3D_MFX) {
 				motion_vectors_store->process(rb,
 						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform);
+						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, get_sky_custom_fov(p_render_data));
 			} else {
-				Vector<Color> motion_vector_clear_colors;
-				motion_vector_clear_colors.push_back(Color(-1, -1, 0, 0));
 				RD::get_singleton()->draw_list_begin(rb_data->get_velocity_only_fb(), RD::DRAW_CLEAR_ALL, motion_vector_clear_colors);
 				RD::get_singleton()->draw_list_end();
 			}
@@ -4287,20 +4286,29 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
 		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 		// AMD FSR frame generation and ShadowWatch (watch_screen() below) read the depth too.
-		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth || feeds_fsr_frame_generation || shadow_watch != nullptr);
-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || feeds_fsr_frame_generation) && rb->has_velocity_buffer(true);
+		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || ce_needs_motion_vectors || using_debug_mvs || compositor_needs_resolved_depth || feeds_fsr_frame_generation || shadow_watch != nullptr);
+		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || using_debug_mvs || feeds_fsr_frame_generation) && rb->has_velocity_buffer(true);
 
 		RENDER_TIMESTAMP("Resolve Color");
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 			RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
 		}
-		if (resolve_transparent_depth) {
+		// Both at once, from each pixel's sample nearest to the camera: the average of a moving edge's vectors and of (-1, -1) is
+		// neither, a motion across the screen. Not into a velocity texture given from outside without storage usage (OpenXR).
+		const bool resolve_depth_velocity = resolve_velocity_buffer && resolve_transparent_depth && (RD::get_singleton()->texture_get_format(rb->get_velocity_buffer(false, 0)).usage_bits & RD::TEXTURE_USAGE_STORAGE_BIT);
+		if (resolve_depth_velocity) {
+			RENDER_TIMESTAMP("Resolve Depth and Velocity");
+			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+				resolve_effects->resolve_depth_velocity(rb->get_depth_msaa(v), rb->get_velocity_buffer(true, v), rb->get_depth_texture(v), rb->get_velocity_buffer(false, v), rb->get_internal_size(), texture_multisamples[msaa]);
+			}
+		}
+		if (resolve_transparent_depth && !resolve_depth_velocity) {
 			RENDER_TIMESTAMP("Resolve Depth");
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 				resolve_effects->resolve_depth(rb->get_depth_msaa(v), rb->get_depth_texture(v), rb->get_internal_size(), texture_multisamples[msaa]);
 			}
 		}
-		if (resolve_velocity_buffer) {
+		if (resolve_velocity_buffer && !resolve_depth_velocity) {
 			RENDER_TIMESTAMP("Resolve Velocity Buffer");
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 				RD::get_singleton()->texture_resolve_multisample(rb->get_velocity_buffer(true, v), rb->get_velocity_buffer(false, v));
@@ -4322,6 +4330,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	RD::get_singleton()->draw_command_end_label();
 
+	// Without an upscaler, the background's motion, for the compositor effects, TAA and frame generation.
+	const bool decode_motion_vectors = rb_data.is_valid() && !using_motion_pass && (color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS);
+	if (decode_motion_vectors) {
+		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+			_decode_motion_vectors(p_render_data, rb->get_depth_texture(v), v);
+		}
+	}
+
 	{
 		RENDER_TIMESTAMP("Process Post Transparent Compositor Effects");
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
@@ -4333,7 +4349,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	if (scale_type != SCALE_3D_DLSS) {
 		if (feeds_fsr_frame_generation) {
-			_prepare_fsr_frame_generation(p_render_data, time_step);
+			_prepare_fsr_frame_generation(p_render_data, time_step, decode_motion_vectors || scale_type == SCALE_3D_FSR2 || (scale_type == SCALE_3D_FSR3 && rb->get_upscaler_ready()));
 		} else if (!is_reflection_probe && RendererRD::FSRFrameGenerationEffect::is_source(rb->get_render_target())) {
 			RendererRD::FSRFrameGenerationEffect::stop();
 		}
@@ -7033,7 +7049,7 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS;
 	}
 
-	if (p_material->shader_data->is_animated()) {
+	if (p_material->shader_data->is_animated() || p_material->shader_data->vertex_follows_camera) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR;
 	}
 

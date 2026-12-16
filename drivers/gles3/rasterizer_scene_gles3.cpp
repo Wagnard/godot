@@ -1634,6 +1634,7 @@ void RasterizerSceneGLES3::_setup_environment(const RenderDataGLES3 *p_render_da
 
 	//time global variables
 	scene_state.data.time = time;
+	scene_state.data.prev_time = time - time_step;
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		scene_state.data.use_ambient_light = true;

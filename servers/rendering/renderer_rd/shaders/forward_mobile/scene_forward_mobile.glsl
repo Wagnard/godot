@@ -170,6 +170,10 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+// TIME and PREV_TIME of the frame vertex_shader() runs for: this one's, or the previous one's for the motion vectors.
+highp float global_time;
+highp float global_prev_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -275,6 +279,7 @@ void vertex_shader(in vec3 vertex,
 #endif
 		in mat3x4 in_view_matrix,
 		in mat3x4 in_inv_view_matrix,
+		in mat4 read_main_cam_inv_view_matrix,
 		in vec2 viewport_size,
 		in uint scene_directional_light_count,
 		out vec4 screen_position_output) {
@@ -310,7 +315,7 @@ void vertex_shader(in vec3 vertex,
 		uint trail_size = (instances.data[instance_index].flags >> INSTANCE_FLAGS_PARTICLE_TRAIL_SHIFT) & INSTANCE_FLAGS_PARTICLE_TRAIL_MASK;
 		uint stride = 3 + 1 + 1; //particles always uses this format
 
-		uint offset = trail_size * stride * INSTANCE_INDEX;
+		uint offset = stride * (trail_size * INSTANCE_INDEX + multimesh_offset);
 
 #ifdef COLOR_USED
 		vec4 pcolor;
@@ -474,7 +479,7 @@ void vertex_shader(in vec3 vertex,
 #endif
 
 #ifdef BILLBOARD_RENDER_MODE_USED
-	billboard_apply_render_modes(modelview, modelview_normal, read_view_matrix, scene_data.main_cam_inv_view_matrix, inv_view_matrix, projection_matrix, instance_custom, OUTPUT_IS_MULTIVIEW);
+	billboard_apply_render_modes(modelview, modelview_normal, read_view_matrix, read_main_cam_inv_view_matrix, inv_view_matrix, projection_matrix, instance_custom, OUTPUT_IS_MULTIVIEW);
 #endif
 
 	{
@@ -732,6 +737,8 @@ void main() {
 #endif
 			prev_vertex);
 
+	global_time = scene_data_block.prev_data.time;
+	global_prev_time = scene_data_block.prev_data.prev_time;
 	vertex_shader(prev_vertex,
 #ifdef NORMAL_USED
 			prev_normal,
@@ -763,6 +770,7 @@ void main() {
 #endif
 			scene_data_block.prev_data.view_matrix,
 			scene_data_block.prev_data.inv_view_matrix,
+			scene_data_block.prev_data.main_cam_inv_view_matrix,
 			scene_data_block.prev_data.viewport_size,
 			scene_data_block.prev_data.directional_light_count,
 			prev_screen_position);
@@ -794,6 +802,8 @@ void main() {
 #endif
 			vertex);
 
+	global_time = scene_data_block.data.time;
+	global_prev_time = scene_data_block.data.prev_time;
 	vertex_shader(vertex,
 #ifdef NORMAL_USED
 			normal,
@@ -824,6 +834,7 @@ void main() {
 #endif
 			scene_data_block.data.view_matrix,
 			scene_data_block.data.inv_view_matrix,
+			scene_data_block.data.main_cam_inv_view_matrix,
 			scene_data_block.data.viewport_size,
 			scene_data_block.data.directional_light_count,
 			screen_position);
@@ -991,6 +1002,9 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 } material;
 /* clang-format on */
 #endif
+
+#define global_time scene_data_block.data.time
+#define global_prev_time scene_data_block.data.prev_time
 
 #GLOBALS
 
@@ -2513,5 +2527,9 @@ void main() {
 	vec3 prev_ndc = prev_screen_position.xyz / prev_screen_position.w;
 	prev_ndc.y = -prev_ndc.y;
 	frag_color = vec4(ndc - prev_ndc, 0.0);
+	// No previous position: a vertex was removed (NaN) by vertex() in the previous frame. Tested on the bits of the input.
+	if (any(equal(floatBitsToUint(prev_screen_position) & 0x7f800000u, uvec4(0x7f800000u)))) {
+		frag_color = vec4(0.0);
+	}
 #endif
 }

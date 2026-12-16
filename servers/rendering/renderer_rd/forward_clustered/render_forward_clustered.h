@@ -1766,7 +1766,8 @@ protected:
 	// Whether this render feeds FSR frame generation (which requires motion vectors), and its inputs once depth and
 	// motion vectors are final. With DLSS upscaling the DLSS pass hands them over instead.
 	bool _feeds_fsr_frame_generation(const RenderDataRD *p_render_data) const;
-	void _prepare_fsr_frame_generation(const RenderDataRD *p_render_data, double p_time_step);
+	void _decode_motion_vectors(const RenderDataRD *p_render_data, RID p_depth, uint32_t p_view);
+	void _prepare_fsr_frame_generation(const RenderDataRD *p_render_data, double p_time_step, bool p_motion_vectors_complete);
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers);
 	// The view's environment and viewport ask for path tracing, whether or not it can trace this frame
 	// (pathtracing_is_used()).

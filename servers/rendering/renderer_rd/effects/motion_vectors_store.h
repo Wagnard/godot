@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/motion_vectors_store.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
@@ -37,20 +38,37 @@ namespace RendererRD {
 class MotionVectorsStore {
 	struct PushConstant {
 		float reprojection_matrix[16];
+		float background_reprojection[12];
 		float resolution[2];
-		uint32_t pad[2];
+		float pad[2];
 	};
+	static_assert(sizeof(PushConstant) == 128, "The size every device takes (Vulkan's minimum maxPushConstantsSize).");
+
+	static void _fill_push_constant(PushConstant &r_push_constant, const Size2i &p_resolution,
+			const Projection &p_current_projection, const Transform3D &p_current_transform,
+			const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov);
 
 	MotionVectorsStoreShaderRD motion_shader;
 	RID shader_version;
 	RID pipeline;
 
+	MotionVectorDecodeShaderRD decode_shader;
+	RID decode_shader_version;
+	RID decode_pipeline;
+
 public:
 	MotionVectorsStore();
 	~MotionVectorsStore();
 
+	// p_sky_custom_fov: Environment.sky_custom_fov, 0 when the sky is drawn with the camera's projection.
 	void process(Ref<RenderSceneBuffersRD> p_render_buffers,
 			const Projection &p_current_projection, const Transform3D &p_current_transform,
-			const Projection &p_previous_projection, const Transform3D &p_previous_transform);
+			const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov);
+
+	// Completes a velocity buffer in place: the pixels no moving surface wrote, (-1, -1), get the camera's motion from their depth.
+	// For what reads the buffer without knowing that value: the upscalers, frame generation, TAA, the compositor effects.
+	void decode(RID p_velocity, RID p_depth,
+			const Projection &p_current_projection, const Transform3D &p_current_transform,
+			const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov);
 };
 } //namespace RendererRD

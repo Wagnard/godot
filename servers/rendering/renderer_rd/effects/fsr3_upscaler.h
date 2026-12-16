@@ -31,7 +31,6 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3_upscaler_reactive.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
 namespace RendererRD {
@@ -60,15 +59,13 @@ public:
 		float sharpness = 0.0f; // 0 (none) to 1 (most).
 		RID color; // Linear HDR; its alpha is the reactive mask (see fsr3_upscaler_reactive.glsl).
 		RID depth;
-		RID velocity; // Godot's velocity buffer: (-1,-1) on pixels without object motion; decoded in place.
+		RID velocity; // Complete: a motion vector in every pixel (MotionVectorsStore::decode()).
 		RID output;
 		float z_near = 0.0f;
 		float z_far = 0.0f;
 		float fovy = 0.0f; // Degrees.
 		Vector2 jitter; // In pixels.
 		float delta_time = 0.0f; // Seconds.
-		// The decode shader's convention (see DLSSContext::Parameters::reprojection).
-		Projection reprojection;
 		// A camera cut: the history is dropped (as on the context's first dispatch).
 		bool reset = false;
 	};
@@ -89,14 +86,10 @@ public:
 
 	// nullptr when the context cannot be created (the error is printed).
 	FSR3UpscalerContext *create_context(Size2i p_internal_size, Size2i p_target_size);
-	// Records the motion vector decode and the reactive mask, then the upscale in a driver callback.
+	// Records the reactive mask, then the upscale in a driver callback.
 	void upscale(const Parameters &p_params);
 
 private:
-	MotionVectorDecodeShaderRD mvec_decode_shader;
-	RID mvec_decode_version;
-	RID mvec_decode_pipeline;
-
 	Fsr3UpscalerReactiveShaderRD reactive_shader;
 	RID reactive_version;
 	RID reactive_pipeline;

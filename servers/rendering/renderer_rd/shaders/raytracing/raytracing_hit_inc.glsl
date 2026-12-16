@@ -129,6 +129,14 @@ vec3 interpolate_deformed_position(uint64_t p_address, uint p_stride_floats, uin
 	return p_bary.x * p0 + p_bary.y * p1 + p_bary.z * p2;
 }
 
+/// Whether the float positions at p_address (as interpolate_deformed_position()) hold the triangle's three points: one that
+/// the material's vertex() removed is NaN (raytracing_displace.glsl, rt_capture_inc.glsl). Tested on the bits as stored.
+bool deformed_triangle_has_positions(uint64_t p_address, uint p_stride_floats, uint p_i0, uint p_i1, uint p_i2) {
+	Uint32Buffer vb = Uint32Buffer(p_address);
+	const uvec3 x_bits = uvec3(vb.v[p_i0 * p_stride_floats], vb.v[p_i1 * p_stride_floats], vb.v[p_i2 * p_stride_floats]);
+	return !any(greaterThan(x_bits & 0x7fffffffu, uvec3(0x7f800000u)));
+}
+
 /// A vertex position in mesh space, as vertex() receives it.
 vec3 fetch_mesh_position(in GeometryData geom, uint index) {
 	vec3 p = fetch_blas_position(geom, index);

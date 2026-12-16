@@ -6,7 +6,7 @@
 //     HitObject::GetObjectToWorld3x4 / GetWorldToObject3x4 / GetAttributes);
 //   - without SER, and with SER for the hits that need vertex data under RD::DriverWorkarounds::ser_motion_rays (Intel
 //     D3D12, rt_motion_reads_vertices()), the shadow ray type's closest hit (RT_SHADOW_HIT_GROUP) of a motion ray, from
-//     its built-ins, returned in the payload (payload_write_hit_motion()).
+//     its built-ins, returned in the payload (payload_write_hit_motion()); a procedural slot's is its own closest hit.
 // The camera ray's closest hit used to write the velocity image, which the raygen read back across TraceRay
 // (PT-PRIMARY-OUTPUTS-RAYGEN-FIXES).
 //
@@ -79,7 +79,10 @@ vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics,
 		const vec3 bary = vec3(1.0 - p_barycentrics.x - p_barycentrics.y, p_barycentrics.x, p_barycentrics.y);
 		const uint stride_floats = geom.position_stride >> 2;
 		obj_pos = interpolate_deformed_position(geom.vertex_address, stride_floats, i0, i1, i2, bary);
-		prev_obj_pos = interpolate_deformed_position(packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi)), stride_floats, i0, i1, i2, bary);
+		// A triangle that comes back, one of its vertices removed by vertex() until now, has no previous position: only its
+		// instance and the camera move it.
+		const uint64_t prev_address = packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi));
+		prev_obj_pos = deformed_triangle_has_positions(prev_address, stride_floats, i0, i1, i2) ? interpolate_deformed_position(prev_address, stride_floats, i0, i1, i2, bary) : obj_pos;
 	} else if (geom.multimesh_previous_offset != geom.multimesh_offset) {
 		uint i0, i1, i2;
 		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);

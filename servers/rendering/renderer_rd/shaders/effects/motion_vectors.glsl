@@ -30,6 +30,7 @@ layout(location = 0) out vec4 frag_color;
 
 layout(push_constant, std430) uniform Params {
 	highp mat4 reprojection_matrix;
+	highp mat3 background_reprojection;
 	vec2 resolution;
 	uint force_derive_from_depth;
 	float reference_length; // 0 = no reference line.
@@ -60,7 +61,7 @@ void main() {
 	bool derive_velocity = bool(params.force_derive_from_depth) || all(lessThanEqual(cell_pos_velocity, vec2(-1.0f, -1.0f)));
 	if (derive_velocity) {
 		float depth = textureLod(source_depth, cell_pos_uv, 0.0f).x;
-		cell_pos_velocity = derive_motion_vector(cell_pos_uv, depth, params.reprojection_matrix);
+		cell_pos_velocity = depth > 0.0f ? derive_motion_vector(cell_pos_uv, depth, params.reprojection_matrix) : derive_background_motion_vector(cell_pos_uv, params.background_reprojection);
 	}
 
 	vec2 cell_pos_previous_uv = cell_pos_uv + cell_pos_velocity;

@@ -2010,6 +2010,14 @@ static RID _displace_job_uniform_set(RID &r_set, RID (&r_key)[10], RID p_shader,
 	return r_set;
 }
 
+// What vertex() reads when it runs again for the previous positions.
+void RenderRaytracing::_set_displace_previous_frame(RT_DisplaceJob &r_job, const Transform3D &p_camera, float p_time, float p_prev_time) {
+	RendererRD::MaterialStorage::store_transform(p_camera.affine_inverse(), r_job.prev_view_matrix);
+	RendererRD::MaterialStorage::store_transform(p_camera, r_job.prev_inv_view_matrix);
+	r_job.previous_time = p_time;
+	r_job.previous_prev_time = p_prev_time;
+}
+
 void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, const UpdateTurns &p_turns) {
 	SceneShaderRaytracing *rt_shader = SceneShaderRaytracing::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -2022,6 +2030,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 	displaced_deferred = 0;
 	displaced_vertices = 0;
 	displace_camera_moved = camera_moved;
+	// As RenderSceneDataRD::update_ubo() gives them to raster's previous vertex.
+	displace_previous_camera = p_render_data->scene_data->prev_cam_transform;
+	displace_previous_time = p_render_data->scene_data->time - p_render_data->scene_data->time_step;
+	displace_previous_prev_time = displace_previous_time - p_render_data->scene_data->prev_time_step;
 	static const float update_distance = GLOBAL_GET("rendering/pathtracing/displacement_update_distance");
 	const uint32_t MAX_UPDATE_PERIOD = 8;
 	// Refits between two builds of a displaced surface. godot3d's forest (wind, D3D12, 2026-10-22): the path tracer traced
@@ -2343,6 +2355,9 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			entry->displaced_refits++;
 			displaced_refitted++;
 		}
+		// Traced in the previous frame as an earlier one evaluated it (out of its update frames, held by the budgets): its
+		// motion starts at those positions.
+		const bool traced_older = !evaluation.first && entry->last_used_frame == current_frame - 1 && entry->evaluated_frame != current_frame && entry->evaluated_frame != current_frame - 1;
 		entry->displaced_stamp++;
 		entry->evaluated_frame = current_frame;
 		entry->displaced_deferred = false;
@@ -2388,6 +2403,16 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		const Transform3D &prev_transform = inst->transform_status == RenderForwardClustered::GeometryInstanceForwardClustered::TransformStatus::MOVED ? inst->prev_transform : inst->transform;
 		RendererRD::MaterialStorage::store_transform(prev_transform, data.prev_model_matrix);
 		RendererRD::MaterialStorage::store_transform(prev_transform.affine_inverse(), data.prev_inv_model_matrix);
+		if (traced_older) {
+			// The transform needs nothing of the kind: a surface is evaluated whenever its instance moves.
+			_set_displace_previous_frame(data, entry->displaced_camera, entry->displaced_time, entry->displaced_prev_time);
+		} else {
+			_set_displace_previous_frame(data, displace_previous_camera, displace_previous_time, displace_previous_prev_time);
+		}
+		entry->displaced_previous_kept = traced_older && evaluation.skinned && inst->transform_status != RenderForwardClustered::GeometryInstanceForwardClustered::TransformStatus::TELEPORTED;
+		entry->displaced_camera = p_render_data->scene_data->cam_transform;
+		entry->displaced_time = p_render_data->scene_data->time;
+		entry->displaced_prev_time = displace_previous_time;
 		data.material_address = mat_data->data.uniform_address;
 		data.tbn_words = tbn_words;
 		data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
@@ -3220,6 +3245,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		RendererRD::MaterialStorage::store_transform(request.transform.affine_inverse(), data.inv_model_matrix);
 		RendererRD::MaterialStorage::store_transform(request.prev_transform, data.prev_model_matrix);
 		RendererRD::MaterialStorage::store_transform(request.prev_transform.affine_inverse(), data.prev_inv_model_matrix);
+		_set_displace_previous_frame(data, displace_previous_camera, displace_previous_time, displace_previous_prev_time);
 		data.material_address = request.mat_data->data.uniform_address;
 		data.tbn_words = (format & RSE::ARRAY_FORMAT_NORMAL) ? ((format & RSE::ARRAY_FORMAT_TANGENT) ? 2 : 1) : 0;
 		data.instance_uniforms_ofs = request.instance_uniforms_ofs;
@@ -3227,6 +3253,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		data.mm_vertex_count = request.vertex_count;
 		data.mm_stride = request.mm_stride;
 		data.mm_offset = request.mm_offset;
+		data.mm_prev_offset = request.mm_prev_offset;
 		data.mm_use_remap = request.remap_buffer.is_valid() ? 1 : 0;
 		data.mm_color_offset = request.mm_color_offset;
 		data.mm_custom_offset = request.mm_custom_offset;
@@ -5216,7 +5243,8 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		request.mm_count = p_mm_count;
 		request.vertex_count = vertex_count;
 		request.mm_stride = mesh_storage->multimesh_get_stride(p_mm_rid);
-		request.mm_offset = mesh_storage->multimesh_get_current_instance_offset(p_mm_rid);
+		// Both halves, as _set_multimesh_instance_data() reads them: equal where the instances did not change this frame.
+		mesh_storage->_multimesh_get_motion_vectors_offsets(p_mm_rid, request.mm_offset, request.mm_prev_offset);
 		// The 3D layout: 12 floats of transform, then 4 of color and 4 of custom data when used.
 		const bool mm_colors = mesh_storage->multimesh_uses_colors(p_mm_rid);
 		request.mm_color_offset = mm_colors ? 12 : UINT32_MAX;
@@ -6075,7 +6103,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					src.surface_counter = surface_counter;
 					src.force_rebuild = displaced->displaced_rebuild;
 					src.prev_vb = displaced->displaced_vb;
-					src.prev_offset = displaced->displaced_captured ? UINT32_MAX : displaced->displaced_prev_offset;
+					src.prev_offset = displaced->displaced_captured || displaced->displaced_previous_kept ? UINT32_MAX : displaced->displaced_prev_offset;
 					src.no_duplicate_any_hit = transparent_shadow;
 					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
 					if (surf_data && surf_data->blas.is_valid()) {
@@ -7923,8 +7951,9 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			float params[16];
 			float prev_clip_from_camera_relative[16];
 			float curr_clip_from_camera_relative[16];
+			float background_reprojection[12];
 		} rt_ubo = {};
-		static_assert(sizeof(rt_ubo) == 48 * sizeof(float));
+		static_assert(sizeof(rt_ubo) == 60 * sizeof(float));
 
 		if (p_render_data && p_render_data->environment.is_valid()) {
 			RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
@@ -7989,6 +8018,9 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 
 			const Projection curr_clip = (correction * p_render_data->scene_data->cam_projection) * Projection(RendererRD::camera_relative_view(cam_transform, cam_transform));
 			RendererRD::MaterialStorage::store_camera(curr_clip, rt_ubo.curr_clip_from_camera_relative);
+
+			// The raster sky pass draws the background where the rays miss: its motion is that image's.
+			RendererRD::MaterialStorage::store_transform_3x3(RendererRD::camera_background_reprojection(p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, p_render_data->scene_data->cam_projection, cam_transform, owner->get_sky_custom_fov(p_render_data)), rt_ubo.background_reprojection);
 		}
 
 		// --- Light gathering ---
@@ -8502,7 +8534,9 @@ void RenderRaytracing::dlss_rr_write_background_albedo(const RenderDataRD *p_ren
 	push_constant.size[1] = size.height;
 
 	RD::Uniform color(RD::UNIFORM_TYPE_TEXTURE, 0, rb->get_internal_texture());
-	RD::Uniform depth(RD::UNIFORM_TYPE_IMAGE, 1, rt_get_depth_texture(rb.ptr()));
+	// The guides' own depth, not the opaque surface's: where a transparent surface dominates in front of the sky, the guides
+	// are that surface's, its albedo included.
+	RD::Uniform depth(RD::UNIFORM_TYPE_IMAGE, 1, dlss_rr_get_depth(rb.ptr()));
 	RD::Uniform albedo(RD::UNIFORM_TYPE_IMAGE, 2, dlss_rr_get_diffuse_albedo(rb.ptr()));
 
 	RD *rd = RD::get_singleton();

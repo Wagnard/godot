@@ -97,4 +97,5 @@ struct SceneData {
 	float fog_sky_affect;
 	float radiance_normalization;
 	uint frame_number; // Monotonic, unlike taa_frame_count which wraps with the jitter cycle.
+	float prev_time; // TIME of the frame before the one this data describes (PREV_TIME).
 };

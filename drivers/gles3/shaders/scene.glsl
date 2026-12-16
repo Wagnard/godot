@@ -240,9 +240,9 @@ struct SceneData {
 	bool pancake_shadows;
 
 	float radiance_normalization;
+	float prev_time;
 	uint pad1;
 	uint pad2;
-	uint pad3;
 };
 
 // The containing data block is for historic reasons.
@@ -592,6 +592,10 @@ layout(std140) uniform MaterialUniforms { // ubo:3
 out highp vec4 clip_position;
 out highp vec4 prev_clip_position;
 #endif
+
+// TIME and PREV_TIME of the frame vertex_shader() runs for: this one's, or the previous one's for the motion vectors.
+highp float global_time;
+highp float global_prev_time;
 
 #GLOBALS
 
@@ -959,6 +963,8 @@ void main() {
 	}
 #endif
 
+	global_time = prev_scene_data_block.data.time;
+	global_prev_time = prev_scene_data_block.data.prev_time;
 	vertex_shader(prev_vertex_attrib,
 			compressed_aabb_size,
 			compressed_aabb_position,
@@ -992,6 +998,8 @@ void main() {
 	vec4 clip_position;
 #endif // defined(RENDER_MOTION_VECTORS)
 
+	global_time = scene_data_block.data.time;
+	global_prev_time = scene_data_block.data.prev_time;
 	vertex_shader(vertex_angle_attrib,
 			compressed_aabb_size,
 			compressed_aabb_position,
@@ -1280,9 +1288,9 @@ struct SceneData {
 	bool pancake_shadows;
 
 	float radiance_normalization;
+	float prev_time;
 	uint pad1;
 	uint pad2;
-	uint pad3;
 };
 
 layout(std140) uniform SceneDataBlock { // ubo:2
@@ -1587,6 +1595,9 @@ layout(location = 0) out vec4 motion_vectors;
 #endif // !RENDER_MOTION_VECTORS
 
 #endif // !RENDER_MATERIAL
+
+#define global_time scene_data_block.data.time
+#define global_prev_time scene_data_block.data.prev_time
 
 /* clang-format off */
 

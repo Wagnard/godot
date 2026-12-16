@@ -76,6 +76,7 @@ protected:
 #endif
 	double time = 0.0;
 	double time_step = 0.0;
+	double prev_time_step = 0.0;
 
 	/* ENVIRONMENT */
 
@@ -369,6 +370,11 @@ public:
 	virtual void set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) override;
 	_FORCE_INLINE_ RSE::ViewportDebugDraw get_debug_draw_mode() const {
 		return debug_draw;
+	}
+
+	// Environment.sky_custom_fov where SkyRD::setup_sky() draws the sky with it, else 0: for the background's motion vectors.
+	_FORCE_INLINE_ float get_sky_custom_fov(const RenderDataRD *p_render_data) const {
+		return p_render_data->environment.is_valid() && p_render_data->scene_data->view_count == 1 ? environment_get_sky_custom_fov(p_render_data->environment) : 0.0f;
 	}
 
 	virtual void set_time(double p_time, double p_step) override;

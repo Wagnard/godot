@@ -342,7 +342,7 @@ void DebugEffects::draw_shadow_frustum(RID p_light, const Projection &p_cam_proj
 	}
 }
 
-void DebugEffects::draw_motion_vectors(RID p_velocity, RID p_depth, RID p_dest_fb, const Projection &p_current_projection, const Transform3D &p_current_transform, const Projection &p_previous_projection, const Transform3D &p_previous_transform, Size2i p_resolution, RID p_reference_velocity) {
+void DebugEffects::draw_motion_vectors(RID p_velocity, RID p_depth, RID p_dest_fb, const Projection &p_current_projection, const Transform3D &p_current_transform, const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov, Size2i p_resolution, RID p_reference_velocity) {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -363,6 +363,7 @@ void DebugEffects::draw_motion_vectors(RID p_velocity, RID p_depth, RID p_dest_f
 	// Same matrix as the upscalers use, so this view shows what they get.
 	Projection reprojection = (correction * p_previous_projection) * Projection(camera_view_delta(p_previous_transform, p_current_transform)) * (correction * p_current_projection).inverse();
 	RendererRD::MaterialStorage::store_camera(reprojection, motion_vectors.push_constant.reprojection_matrix);
+	RendererRD::MaterialStorage::store_transform_3x3(camera_background_reprojection(p_previous_projection, p_previous_transform, p_current_projection, p_current_transform, p_sky_custom_fov), motion_vectors.push_constant.background_reprojection);
 
 	motion_vectors.push_constant.resolution[0] = p_resolution.width;
 	motion_vectors.push_constant.resolution[1] = p_resolution.height;

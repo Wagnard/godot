@@ -131,9 +131,9 @@ vec3 rt_hit_object_motion(hitObjectEXT p_hit, vec3 p_pos, out bool r_motion_ray)
 /// p_t on geometry p_geometry_idx, of mask p_mask, and only where that geometry may have moved: a still one is found from
 /// its data alone. Opaque (no any-hit), back faces culled as the camera rays: the nearest triangle there, its own unless a
 /// coplanar triangle of another geometry lies in front within the interval, then taken as still. A procedural slot's
-/// shadow record is its own hit group, whose closest hit returns the material: taken as still.
+/// shadow record is its own hit group, whose closest hit returns the same for such a ray.
 vec3 rt_motion_trace(vec3 p_origin, vec3 p_dir, float p_t, uint p_mask, uint p_geometry_idx) {
-	if (!rt_geometry_has_motion(p_geometry_idx) || (geometries[p_geometry_idx].flags & FLAG_PROCEDURAL) != 0u) {
+	if (!rt_geometry_has_motion(p_geometry_idx)) {
 		return vec3(0.0);
 	}
 	const float margin = p_t * 1e-3 + 1e-3;
@@ -177,8 +177,7 @@ void rt_primary_outputs_store(ivec2 p_pixel) {
 ///   the hit's motion), and the miss shader ends a shadow ray at once.
 /// - False where the ray reaches the sky.
 /// - r_t: the hit's distance.
-/// - With p_motion, r_motion: the reflected point's own motion (rt_point_motion()), taken as still for procedural geometry
-///   without SER (its record's closest hit returns the material).
+/// - With p_motion, r_motion: the reflected point's own motion (rt_point_motion()).
 bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, out vec3 r_motion) {
 	r_t = 10000.0;
 	r_motion = vec3(0.0);
@@ -211,8 +210,7 @@ bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, 
 	r_t = payload.hit_t;
 	if (p_motion) {
 		uint geometry_idx;
-		const vec3 motion = hit_unpack_motion(payload, geometry_idx);
-		r_motion = (geometries[geometry_idx].flags & FLAG_PROCEDURAL) != 0u ? vec3(0.0) : motion;
+		r_motion = hit_unpack_motion(payload, geometry_idx);
 	}
 #endif
 	return true;
@@ -259,8 +257,8 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 	vec3 reflected_motion;
 	const bool hit = rt_specular_trace(spec_origin, spec_dir, true, spec_t, reflected_motion);
 	if (!hit) {
-		// The sky, at infinity: only the camera's rotation moves it, as the velocity of a camera ray that misses.
-		return rt_motion_vector(hit_relative - V * 10000.0, vec3(0.0));
+		// The sky, at infinity: only the camera's rotation moves it (rt_background_motion_t()).
+		return rt_motion_vector(hit_relative - V * rt_background_motion_t(), vec3(0.0));
 	}
 	r_hit_dist = spec_t;
 	const vec3 virtual_pos = hit_relative - V * spec_t;
@@ -1029,7 +1027,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	if (get_total_bounces(ps.packed_bounces_flags) == 0u && is_sample_zero(ps.packed_bounces_flags)) {
 		// Sample 0's camera ray (rt_primary_depth): its depth and motion, as the closest hit and the miss shader computed them
 		// from the same ray (rt_camera_relative() of the ray and the hit's distance; a miss, a far point along the ray).
-		const vec3 primary_pos = rt_camera_relative(ray_origin, ray_dir, missed ? 10000.0 : r.hit_t);
+		const vec3 primary_pos = rt_camera_relative(ray_origin, ray_dir, missed ? 1.0 : r.hit_t);
 		rt_primary_depth = missed ? 0.0 : rt_ndc_depth(primary_pos);
 		rt_primary_point_motion = vec3(0.0);
 		if (!missed) {
@@ -1046,13 +1044,13 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 				rt_primary_point_motion = rt_motion_trace(ray_origin, ray_dir, r.hit_t, mask, r.geometry_idx);
 			}
 		}
-		rt_primary_velocity = rt_motion_vector(primary_pos, rt_primary_point_motion);
+		rt_primary_velocity = missed ? rt_background_motion_vector(primary_pos) : rt_motion_vector(primary_pos, rt_primary_point_motion);
 #if defined(DLSS_RR_ENABLED) || defined(NRD_ENABLED)
 		if (missed) {
 			// The background's guides, written here as a hit's are (shade_and_bounce()), from what the miss shader returned:
 			// no image is written by a called stage. The background shows no surface: its light is the diffuse albedo
 			// (raytracing_sky_guide.glsl writes the drawn background over it for Ray Reconstruction), no specular, the normal
-			// faces the camera; the specular motion is the background's own, a far point along the ray (rt_primary_velocity).
+			// faces the camera; the specular motion is the background's own (rt_primary_velocity).
 			const ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 			imageStore(dlss_rr_diffuse_albedo, pixel, vec4(DLSSRR_encodeDiffuseAlbedo(r.emissive), 1.0));
 			imageStore(dlss_rr_specular_albedo, pixel, vec4(0.0));

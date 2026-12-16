@@ -60,6 +60,7 @@ projection_matrix = scene_data_block.data.projection_matrix;
 inv_projection_matrix = scene_data_block.data.inv_projection_matrix;
 read_viewport_size = scene_data_block.data.viewport_size;
 global_time = scene_data_block.data.time;
+global_prev_time = scene_data_block.data.prev_time;
 
 mat4 rt_world_to_object_decomp = rt_inv_mm_instance * rt_aabb_xform * mat4(gl_WorldToObjectEXT);
 

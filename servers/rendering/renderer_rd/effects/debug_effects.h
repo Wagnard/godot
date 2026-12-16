@@ -69,10 +69,12 @@ private:
 
 	struct MotionVectorsPushConstant {
 		float reprojection_matrix[16];
+		float background_reprojection[12];
 		float resolution[2];
 		uint32_t force_derive_from_depth;
 		float reference_length; // Scale of the reference vector line, 0 = no reference.
 	};
+	static_assert(sizeof(MotionVectorsPushConstant) == 128, "The size every device takes (Vulkan's minimum maxPushConstantsSize).");
 
 	struct {
 		MotionVectorsShaderRD shader;
@@ -90,7 +92,7 @@ public:
 
 	void draw_shadow_frustum(RID p_light, const Projection &p_cam_projection, const Transform3D &p_cam_transform, RID p_dest_fb, const Rect2 p_rect);
 	/// Draws p_velocity per cell; a valid p_reference_velocity is overlaid as a shorter, thinner line.
-	void draw_motion_vectors(RID p_velocity, RID p_depth, RID p_dest_fb, const Projection &p_current_projection, const Transform3D &p_current_transform, const Projection &p_previous_projection, const Transform3D &p_previous_transform, Size2i p_resolution, RID p_reference_velocity = RID());
+	void draw_motion_vectors(RID p_velocity, RID p_depth, RID p_dest_fb, const Projection &p_current_projection, const Transform3D &p_current_transform, const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov, Size2i p_resolution, RID p_reference_velocity = RID());
 };
 
 } // namespace RendererRD

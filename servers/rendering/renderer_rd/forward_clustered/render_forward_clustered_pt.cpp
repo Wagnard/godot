@@ -151,7 +151,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		if (rb_data.is_valid()) {
 			rb_data->pt_view_drawn = true;
 			rb_data->pt_background_only = false;
-			rb_data->pt_frame_skipped = false;
+			// The path tracer's own histories (NRD, Ray Reconstruction) do not see this frame: the next traced one drops them (below),
+			// whether path tracing was off or its shaders compiled. Only a traced frame reads this.
+			rb_data->pt_frame_skipped = true;
 		}
 		RenderForwardClustered::_render_scene(p_render_data, p_default_bg_color);
 		if (rb_data.is_valid()) {
@@ -1159,7 +1161,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 
 	if (scale_type != SCALE_3D_DLSS) {
 		if (feeds_fsr_frame_generation) {
-			_prepare_fsr_frame_generation(p_render_data, time_step);
+			_prepare_fsr_frame_generation(p_render_data, time_step, scale_type == SCALE_3D_FSR2 || (scale_type == SCALE_3D_FSR3 && rb->get_upscaler_ready()));
 		} else if (RendererRD::FSRFrameGenerationEffect::is_source(rb->get_render_target())) {
 			RendererRD::FSRFrameGenerationEffect::stop();
 		}
@@ -1772,7 +1774,7 @@ void RenderForwardClusteredPT::_render_buffers_debug_draw(const RenderDataRD *p_
 		// As the motion vectors' view, with them over as the shorter lines: where the two differ, the reflection moves apart.
 		if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_SPECULAR_MOTION_VECTORS && rr_specular_motion_vectors_traced && raytracing->dlss_rr_has_specular_motion_vectors(rb.ptr())) {
 			debug_effects->draw_motion_vectors(raytracing->dlss_rr_get_specular_motion_vectors(rb.ptr()), rb->get_depth_texture(), fb, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, rb->get_internal_size(), rb->get_velocity_buffer(false));
+					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, get_sky_custom_fov(p_render_data), rb->get_internal_size(), rb->get_velocity_buffer(false));
 		}
 	}
 
