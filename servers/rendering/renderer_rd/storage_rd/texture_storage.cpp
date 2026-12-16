@@ -984,6 +984,7 @@ void TextureStorage::texture_free(RID p_texture) {
 		p->proxy_to = RID();
 		p->rd_texture = RID();
 		p->rd_texture_srgb = RID();
+		p->render_target = nullptr; // Freed with its texture: 2D still draws the proxy of a freed viewport.
 	}
 
 	texture_owner.free(p_texture);
@@ -1391,6 +1392,7 @@ void TextureStorage::texture_proxy_initialize(RID p_texture, RID p_base) {
 	proxy_tex.is_render_target = false;
 	proxy_tex.is_proxy = true;
 	proxy_tex.proxies.clear();
+	proxy_tex.canvas_texture = nullptr; // Each texture owns its own, made when 2D first draws it.
 
 	texture_owner.initialize_rid(p_texture, proxy_tex);
 

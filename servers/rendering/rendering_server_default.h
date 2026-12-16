@@ -215,7 +215,18 @@ public:
 	FUNCRIDTEX2(texture_2d_layered, const Vector<Ref<Image>> &, RSE::TextureLayeredType)
 	FUNCRIDTEX6(texture_3d, Image::Format, int, int, int, bool, const Vector<Ref<Image>> &)
 	FUNCRIDTEX3(texture_external, int, int, uint64_t)
-	FUNCRIDTEX1(texture_proxy, RID)
+	// Made by the render thread, even when this thread may create resources: a proxy joins the list of its base texture, which
+	// the render thread replaces, updates and frees, and which other threads may be making proxies of.
+	virtual RID texture_proxy_create(RID p_base) override {
+		RID ret = RSG::texture_storage->texture_allocate();
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending(); // The base may itself be a proxy another thread asked for.
+			RSG::texture_storage->texture_proxy_initialize(ret, p_base);
+		} else {
+			command_queue.push(RSG::texture_storage, &RendererTextureStorage::texture_proxy_initialize, ret, p_base);
+		}
+		return ret;
+	}
 	FUNCRIDTEX5(texture_drawable, int, int, RSE::TextureDrawableFormat, const Color &, bool)
 	FUNCRIDTEX5(texture_2d_streamed, Image::Format, int, int, int, const Ref<Image> &)
 
