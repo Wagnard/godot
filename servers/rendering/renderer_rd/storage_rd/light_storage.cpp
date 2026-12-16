@@ -1355,14 +1355,27 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				}
 				light_data.shadow_bias *= MAX(light_data.soft_shadow_scale, 1.0f);
 			}
-		} else if (ray_query_shadow && in_shadow_range) {
-			light_data.shadow_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade;
+		} else if (p_render_data->shadows_from_ray_queries) {
+			light_data.shadow_opacity = ray_query_shadow && in_shadow_range ? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade : 0.0;
 			light_data.soft_shadow_scale = 0.0;
 			light_data.soft_shadow_size = 0.0;
 			for (int j = 0; j < 4; j++) {
 				light_data.atlas_rect[j] = 0.0;
 			}
-			RendererRD::MaterialStorage::store_transform(Transform3D(), light_data.shadow_matrix);
+			// The projector finds its texture coordinates with the shadow's matrix, with or without a shadow.
+			const Transform3D modelview = (inverse_transform * light_transform).inverse();
+			if (type == RSE::LIGHT_SPOT) {
+				// The shadow map's (RendererSceneCull::_light_instance_update_shadow()).
+				Projection camera;
+				camera.set_perspective(spot_angle * 2.0, 1.0, MIN(0.025f, radius), radius);
+				Projection bias;
+				bias.set_light_bias();
+				Projection correction;
+				correction.set_depth_correction(false, true, false);
+				RendererRD::MaterialStorage::store_camera(bias * correction * camera * modelview, light_data.shadow_matrix);
+			} else {
+				RendererRD::MaterialStorage::store_transform(modelview, light_data.shadow_matrix);
+			}
 		} else {
 			light_data.shadow_opacity = 0.0;
 		}

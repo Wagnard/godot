@@ -444,6 +444,11 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// rendering/pathtracing/volumetric_fog_shadows: the fog traces its lights' shadows through the TLAS once it is built
 	// (below), and no shadow map is rendered for it (RendererSceneCull::_render_scene()).
 	const bool fog_traces_shadows = volumetric_fog && _fog_traces_shadows();
+	// The light buffers' readers in this view, the fog and the rasterized transparent surfaces, trace their shadows: those
+	// follow the path tracer's shadow toggles, without a shadow map. Where one of them reads the maps, rendered by the
+	// rasterizer's toggles, both follow these.
+	p_render_data->shadows_from_ray_queries = p_render_data->scene_data->view_count == 1 && _transparent_pass_traces_shadows() && (!volumetric_fog || fog_traces_shadows);
+	p_render_data->shadow_renderer = p_render_data->shadows_from_ray_queries ? RSE::SHADOW_RENDERER_PATH_TRACER : RSE::SHADOW_RENDERER_RASTERIZER;
 	uint32_t pt_directional_light_count = 0;
 	uint32_t pt_positional_light_count = 0;
 	if (volumetric_fog && !fog_traces_shadows) {
@@ -491,12 +496,13 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	if (fog_traces_shadows) {
 		// Recorded after the TLAS build, which the render graph orders before it: the density pass reads the TLAS through
 		// its set (acceleration structure read in the compute stage) and, as every command recorded after a TLAS build, waits
-		// for its writes (RenderingDeviceGraph::_add_command_to_graph()). Without a TLAS this frame, the shadow maps instead
-		// (those of the lights not rendered this frame are older).
+		// for its writes (RenderingDeviceGraph::_add_command_to_graph()). Without a TLAS this frame, the volume stays the last
+		// one: there is no shadow map to read instead, and the view shows its last image again (_render_last_image()).
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		RendererRD::Fog::VolumetricFogRayQueryShadows ray_query_shadows;
-		const bool traced = rt_state && fog_shadows->prepare(raytracing, rt_state, p_render_data, ray_query_shadows);
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, traced ? &ray_query_shadows : nullptr);
+		if (rt_state && fog_shadows->prepare(raytracing, rt_state, p_render_data, ray_query_shadows)) {
+			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, &ray_query_shadows);
+		}
 	}
 
 	RD::get_singleton()->draw_command_end_label();
