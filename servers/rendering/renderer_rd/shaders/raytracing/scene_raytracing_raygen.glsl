@@ -264,7 +264,9 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 	const vec3 heat = heat_x < 0.5 ? mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 1.0, 0.0), heat_x * 2.0) : mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), heat_x * 2.0 - 1.0);
 	const ivec2 pixel = ivec2(p_pixel);
 	imageStore(image, pixel, vec4(heat, 1.0));
-	imageStore(front_layer_image, pixel, vec4(0.0));
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
+		imageStore(front_layer_image, pixel, vec4(0.0)); // Read by nothing without such surfaces.
+	}
 #ifdef NRD_ENABLED
 	// Nothing for NRD to add back (raytracing_nrd_composite.glsl).
 	imageStore(nrd_diffuse_image, pixel, vec4(0.0));
@@ -807,15 +809,17 @@ void main() {
 		rr_depth = peel_write_dominant_guides(peel_first, peel_first_alpha, origin.xyz, direction.xyz);
 	}
 #endif
-	imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
+		imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
+	}
 #else
 	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
 		// The front layer pass (RT_FRONT_LAYER_PASS, a dispatch of its own after this one) writes the front layer.
 		imageStore(front_layer_opaque_t_image, ivec2(pixel), vec4(opaque_t));
-	} else {
-		imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
 	}
 #endif
+	// Without front layer surfaces (RT_PARAM_FRONT_LAYER_COUNT 0) nothing reads the front layer, left as it is
+	// (RenderForwardClustered::front_layer_reflection).
 #ifdef DLSS_RR_ENABLED
 	imageStore(rt_guide_depth_image, ivec2(pixel), vec4(rr_depth));
 #endif

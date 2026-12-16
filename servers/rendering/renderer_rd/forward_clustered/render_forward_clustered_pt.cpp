@@ -713,8 +713,8 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// The rasterized instances' probes: one ray per x, one probe per y; the depth of 2 tells the raygen.
 		const bool probes_traced = traced && probe_dispatch_count > 0 && RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 2) == OK;
 		RD::get_singleton()->raytracing_list_end();
-		// The front layer pass, from where the camera rays stopped (scene_raytracing_raygen.glsl, RT_FRONT_LAYER_PASS): the
-		// camera's dispatch writes the front layer itself where it does not run (RT_PARAM_FRONT_LAYER_COUNT, the same count).
+		// The front layer pass, from where the camera rays stopped (scene_raytracing_raygen.glsl, RT_FRONT_LAYER_PASS). Without
+		// such surfaces nothing writes nor reads the front layer (front_layer_reflection, the same count).
 		if (traced && SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) {
 			RD::get_singleton()->draw_command_begin_label("Front Layer");
 			raytracing_list = begin_raytracing_list();
