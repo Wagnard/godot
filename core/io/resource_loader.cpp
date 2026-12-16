@@ -230,6 +230,7 @@ void ResourceLoader::LoadToken::clear() {
 
 	if (!local_path.is_empty()) {
 		if (task_if_unregistered) {
+			unregistered_load_tasks.erase(task_if_unregistered->unregistered_key);
 			memdelete(task_if_unregistered);
 			task_if_unregistered = nullptr;
 		} else {
@@ -366,7 +367,7 @@ void ResourceLoader::_run_load_task(void *p_userdata, bool p_queued) {
 				thread_waiting_on_backup = thread_waiting_on[thread_index];
 			}
 
-			thread_waiting_on[thread_index] = load_task.local_path;
+			thread_waiting_on[thread_index] = load_task.unregistered_key.is_empty() ? load_task.local_path : load_task.unregistered_key;
 			wait = true;
 		} else {
 			load_task.started_load = true;
@@ -414,6 +415,10 @@ void ResourceLoader::_run_load_task(void *p_userdata, bool p_queued) {
 					}
 
 					waiting_on_task = thread_load_tasks.getptr(*waiting_on_path);
+					if (!waiting_on_task) {
+						ThreadLoadTask **unregistered_task = unregistered_load_tasks.getptr(*waiting_on_path);
+						waiting_on_task = unregistered_task ? *unregistered_task : nullptr;
+					}
 					if (!waiting_on_task) {
 						// Path might be remapped, and someone might be waiting on the
 						// remapped path.
@@ -831,6 +836,8 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 			if (must_not_register) {
 				load_token->task_if_unregistered = memnew(ThreadLoadTask(load_task));
 				load_task_ptr = load_token->task_if_unregistered;
+				load_task_ptr->unregistered_key = local_path + "@" + itos(load_token->get_instance_id());
+				unregistered_load_tasks[load_task_ptr->unregistered_key] = load_task_ptr;
 			} else {
 				DEV_ASSERT(!thread_load_tasks.has(local_path));
 				HashMap<String, ResourceLoader::ThreadLoadTask>::Iterator E = thread_load_tasks.insert(local_path, load_task);
@@ -1054,8 +1061,12 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 			}
 			ERR_FAIL_V_MSG(Ref<Resource>(), "Bug in ResourceLoader logic, please report.");
 		}
+		load_task_ptr = &thread_load_tasks[p_load_token.local_path];
+	}
 
-		ThreadLoadTask &load_task = thread_load_tasks[p_load_token.local_path];
+	{
+		// An unregistered load is waited for too: the pool may be running it.
+		ThreadLoadTask &load_task = *load_task_ptr;
 
 		if (load_task.status == THREAD_LOAD_IN_PROGRESS) {
 			DEV_ASSERT((load_task.task_id == 0) != (load_task.thread_id == 0));
@@ -1090,7 +1101,7 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				load_task.awaiters_count++;
 				do {
 					load_task.cond_var->wait(p_thread_load_lock);
-					DEV_ASSERT(thread_load_tasks.has(p_load_token.local_path) && p_load_token.get_reference_count());
+					DEV_ASSERT((p_load_token.task_if_unregistered || thread_load_tasks.has(p_load_token.local_path)) && p_load_token.get_reference_count());
 				} while (load_task.need_wait);
 				load_task.awaiters_count--;
 				if (load_task.awaiters_count == 0) {
@@ -1106,8 +1117,6 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 			load_task.resource = Ref<Resource>();
 			load_task.error = FAILED;
 		}
-
-		load_task_ptr = &load_task;
 	}
 
 	Ref<Resource> resource = load_task_ptr->resource;
@@ -1805,6 +1814,7 @@ template <>
 thread_local SafeBinaryMutex<ResourceLoader::BINARY_MUTEX_TAG>::TLSData SafeBinaryMutex<ResourceLoader::BINARY_MUTEX_TAG>::tls_data(_get_res_loader_mutex());
 SafeBinaryMutex<ResourceLoader::BINARY_MUTEX_TAG> ResourceLoader::thread_load_mutex;
 HashMap<String, ResourceLoader::ThreadLoadTask> ResourceLoader::thread_load_tasks;
+HashMap<String, ResourceLoader::ThreadLoadTask *> ResourceLoader::unregistered_load_tasks;
 HashMap<int, String> ResourceLoader::thread_waiting_on;
 LocalVector<int> ResourceLoader::yielders;
 

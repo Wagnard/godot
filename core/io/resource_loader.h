@@ -186,6 +186,7 @@ private:
 		uint32_t awaiters_count = 0;
 		LoadToken *load_token = nullptr;
 		String local_path;
+		String unregistered_key; // Not empty if another task holds local_path in thread_load_tasks (uncached loads).
 		String type_hint;
 		float progress = 0.0f;
 		float max_reported_progress = 0.0f;
@@ -234,7 +235,8 @@ private:
 	friend SafeBinaryMutex<BINARY_MUTEX_TAG> &_get_res_loader_mutex();
 
 	static HashMap<String, ThreadLoadTask> thread_load_tasks;
-	static HashMap<int, String> thread_waiting_on;
+	static HashMap<String, ThreadLoadTask *> unregistered_load_tasks; // By ThreadLoadTask::unregistered_key.
+	static HashMap<int, String> thread_waiting_on; // A key of one of the two maps above.
 	static LocalVector<int> yielders;
 	static bool cleaning_tasks;
 
