@@ -2234,7 +2234,7 @@ private:
 
 	int frame = 0;
 	TightLocalVector<Frame> frames;
-	uint64_t frames_drawn = 0;
+	SafeNumeric<uint64_t> frames_drawn; // Only the render thread changes it; the threads that create buffers read it.
 
 	// texture_create() (p_data_mipmaps -1) and texture_create_streamed().
 	RID _texture_create_internal(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data, int32_t p_data_mipmaps);
@@ -2357,7 +2357,7 @@ public:
 
 	DriverWorkarounds get_driver_workarounds() const;
 
-	uint64_t get_frames_drawn() const { return frames_drawn; }
+	uint64_t get_frames_drawn() const { return frames_drawn.get(); }
 
 	bool is_composite_alpha_supported() const;
 

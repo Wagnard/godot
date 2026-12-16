@@ -325,7 +325,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 	}
 
 	if (!p_acceleration_structure->scratch_buffer) {
-		p_acceleration_structure->scratch_buffer = driver->buffer_create(scratch_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+		p_acceleration_structure->scratch_buffer = driver->buffer_create(scratch_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
 
 		buffer_memory.add(scratch_size);
@@ -359,7 +359,7 @@ Error RenderingDevice::_acceleration_structure_scratch_allocate(uint64_t p_size,
 		capacity += existing;
 	}
 	const uint64_t chunk_size = MAX(MAX(size, AS_SCRATCH_MIN_CHUNK_SIZE), MAX(scratch.next_chunk_size, capacity));
-	const RDD::BufferID buffer = driver->buffer_create(chunk_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	const RDD::BufferID buffer = driver->buffer_create(chunk_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!buffer, ERR_CANT_CREATE);
 	buffer_memory.add(chunk_size);
 	scratch.next_chunk_size = 0;
@@ -811,7 +811,7 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_FAIL_COND_V(err != OK, err);
 
 	draw_graph->add_blas_build(blas->driver_id, scratch_buffer, scratch_offset, blas->draw_tracker, blas->draw_trackers);
-	driver->acceleration_structure_debug_record_build(blas->driver_id, false, frames_drawn);
+	driver->acceleration_structure_debug_record_build(blas->driver_id, false, frames_drawn.get());
 
 	blas->invalidated = false;
 	blas->build_serial = ++acceleration_structure_build_serial;
@@ -836,7 +836,7 @@ Error RenderingDevice::blas_update(RID p_blas) {
 	ERR_FAIL_COND_V(err != OK, err);
 
 	draw_graph->add_blas_update(blas->driver_id, scratch_buffer, scratch_offset, blas->draw_tracker, blas->draw_trackers);
-	driver->acceleration_structure_debug_record_build(blas->driver_id, true, frames_drawn);
+	driver->acceleration_structure_debug_record_build(blas->driver_id, true, frames_drawn.get());
 
 	blas->invalidated = false;
 	blas->build_serial = ++acceleration_structure_build_serial;
@@ -875,7 +875,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	}
 
 	draw_graph->add_tlas_build(tlas->driver_id, tlas->scratch_buffer, build.instance_buffer, build.instance_offset, build.instance_count, blases, tlas->draw_tracker, draw_trackers);
-	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
+	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn.get());
 	tlas->build_serial = ++acceleration_structure_build_serial;
 
 	return OK;
@@ -896,12 +896,12 @@ Error RenderingDevice::_tlas_write_instances(AccelerationStructure *p_tlas, RID 
 	for (uint32_t i = 0; i < p_tlas->instance_buffers.size(); i++) {
 		AccelerationStructure::InstanceBuffer &instance_buffer = p_tlas->instance_buffers[i];
 
-		if ((frames_drawn - instance_buffer.frame_used) >= frames.size()) {
-			instance_buffer.frame_used = frames_drawn;
+		if ((frames_drawn.get() - instance_buffer.frame_used) >= frames.size()) {
+			instance_buffer.frame_used = frames_drawn.get();
 			instance_buffer.used_size = 0;
 		}
 
-		if (frames_drawn == instance_buffer.frame_used && (instance_buffer.used_size + instance_buffer_used_size) <= instance_buffer_size) {
+		if (frames_drawn.get() == instance_buffer.frame_used && (instance_buffer.used_size + instance_buffer_used_size) <= instance_buffer_size) {
 			instance_buffer_offset = instance_buffer.used_size;
 			instance_buffer.used_size += instance_buffer_used_size;
 			instance_buffer_index = i;
@@ -910,7 +910,7 @@ Error RenderingDevice::_tlas_write_instances(AccelerationStructure *p_tlas, RID 
 	}
 
 	if (instance_buffer_index == UINT32_MAX) {
-		RDD::BufferID instance_buffer_driver_id = driver->buffer_create(instance_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+		RDD::BufferID instance_buffer_driver_id = driver->buffer_create(instance_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn.get());
 		ERR_FAIL_COND_V(!instance_buffer_driver_id, ERR_CANT_CREATE);
 
 		uint8_t *data_ptr = driver->buffer_map(instance_buffer_driver_id);
@@ -923,7 +923,7 @@ Error RenderingDevice::_tlas_write_instances(AccelerationStructure *p_tlas, RID 
 
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
-		instance_buffer.frame_used = frames_drawn;
+		instance_buffer.frame_used = frames_drawn.get();
 		instance_buffer.used_size = 0;
 		instance_buffer.data_ptr = data_ptr;
 
@@ -1126,7 +1126,7 @@ Error RenderingDevice::tlas_build_from_buffer(RID p_tlas, RID p_instance_buffer,
 	_check_transfer_worker_buffer(instance_buffer);
 
 	draw_graph->add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer->driver_id, 0, p_instance_count, blases, tlas->draw_tracker, draw_trackers);
-	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
+	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn.get());
 
 	tlas->invalidated = false;
 	tlas->build_serial = build_serial;
@@ -1171,7 +1171,7 @@ Error RenderingDevice::_acceleration_structure_scratch_reallocate(uint64_t p_siz
 		scratch.size = 0;
 	}
 
-	scratch.buffer = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	scratch.buffer = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!scratch.buffer, ERR_CANT_CREATE);
 	scratch.size = p_size;
 	scratch.used = 0;
@@ -1238,7 +1238,7 @@ Error RenderingDevice::_blas_batch_add(RID p_blas, bool p_refit) {
 	build.acceleration_structure = blas->driver_id;
 	Error err = _acceleration_structure_batch_push(build);
 	ERR_FAIL_COND_V(err != OK, err);
-	driver->acceleration_structure_debug_record_build(blas->driver_id, refit, frames_drawn);
+	driver->acceleration_structure_debug_record_build(blas->driver_id, refit, frames_drawn.get());
 
 	blas->invalidated = false;
 	blas->build_serial = acceleration_structure_build_serial;
@@ -1267,7 +1267,7 @@ Error RenderingDevice::_tlas_batch_add(RID p_tlas, Span<AccelerationStructureIns
 		tlas->invalidated = true;
 		return err;
 	}
-	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
+	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn.get());
 
 	tlas->build_serial = acceleration_structure_build_serial;
 	return OK;
@@ -1350,7 +1350,7 @@ void RenderingDevice::tlas_get_stale_blases(RID p_tlas, LocalVector<RID> &r_stal
 /**********************************/
 
 RDD::BufferID RenderingDevice::_hit_sbt_buffer_create(uint32_t p_buffer_size) {
-	RDD::BufferID buffer = driver->buffer_create(p_buffer_size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	RDD::BufferID buffer = driver->buffer_create(p_buffer_size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	if (buffer) {
 		buffer_memory.add(p_buffer_size);
 	}
@@ -1687,7 +1687,7 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 Error RenderingDevice::_insert_staging_block(StagingBuffers &p_staging_buffers) {
 	StagingBufferBlock block;
 
-	block.driver_id = driver->buffer_create(p_staging_buffers.block_size, p_staging_buffers.usage_bits, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+	block.driver_id = driver->buffer_create(p_staging_buffers.block_size, p_staging_buffers.usage_bits, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!block.driver_id, ERR_CANT_CREATE);
 #if DEV_ENABLED
 	driver->set_object_name(RDD::OBJECT_TYPE_BUFFER, block.driver_id, "Staging");
@@ -1716,7 +1716,7 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 		r_alloc_offset = 0;
 
 		// See if we can use current block.
-		if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used == frames_drawn) {
+		if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used == frames_drawn.get()) {
 			// We used this block this frame, let's see if there is still room.
 
 			uint32_t write_from = p_staging_buffers.blocks[p_staging_buffers.current].fill_amount;
@@ -1747,13 +1747,13 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 
 				// Before doing anything, though, let's check that we didn't manage to fill all blocks.
 				// Possible in a single frame.
-				if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used == frames_drawn) {
+				if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used == frames_drawn.get()) {
 					// Guess we did.. ok, let's see if we can insert a new block.
 					if ((uint64_t)p_staging_buffers.blocks.size() * p_staging_buffers.block_size < p_staging_buffers.max_size) {
 						// We can, so we are safe.
 						RETURN_IF_ERROR(_insert_staging_block(p_staging_buffers));
 						// Claim for this frame.
-						p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
+						p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn.get();
 					} else {
 						// Ok, worst case scenario, all the staging buffers belong to this frame
 						// and this frame is not even done.
@@ -1768,9 +1768,9 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 				}
 			}
 
-		} else if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used <= frames_drawn - frames.size()) {
+		} else if (p_staging_buffers.blocks[p_staging_buffers.current].frame_used <= frames_drawn.get() - frames.size()) {
 			// This is an old block, which was already processed, let's reuse.
-			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
+			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn.get();
 			p_staging_buffers.blocks.write[p_staging_buffers.current].fill_amount = 0;
 		} else {
 			// This block may still be in use, let's not touch it unless we have to, so.. can we create a new one?
@@ -1778,7 +1778,7 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 				// We are still allowed to create a new block, so let's do that and insert it for current pos.
 				RETURN_IF_ERROR(_insert_staging_block(p_staging_buffers));
 				// Claim for this frame.
-				p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
+				p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn.get();
 			} else {
 				// Oops, we are out of room and we can't create more.
 				// Let's flush older frames.
@@ -1812,7 +1812,7 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 			}
 
 			// Claim for current frame.
-			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
+			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn.get();
 		} break;
 		case STAGING_REQUIRED_ACTION_STALL_PREVIOUS: {
 			const uint64_t stall_begin_usec = frame_stats.enabled ? OS::get_singleton()->get_ticks_usec() : 0;
@@ -1824,7 +1824,7 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 			for (int i = 0; i < p_staging_buffers.blocks.size(); i++) {
 				// Clear all blocks but the ones from this frame.
 				int block_idx = (i + p_staging_buffers.current) % p_staging_buffers.blocks.size();
-				if (p_staging_buffers.blocks[block_idx].frame_used == frames_drawn) {
+				if (p_staging_buffers.blocks[block_idx].frame_used == frames_drawn.get()) {
 					break; // Ok, we reached something from this frame, abort.
 				}
 
@@ -1833,7 +1833,7 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 			}
 
 			// Claim for current frame.
-			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
+			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn.get();
 		} break;
 		default: {
 			DEV_ASSERT(false && "Unknown required action.");
@@ -1888,7 +1888,7 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 	copy_bytes_count += p_size;
 
 	if (p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
-		uint8_t *dst_data = driver->buffer_persistent_map_advance(p_buffer->driver_id, frames_drawn);
+		uint8_t *dst_data = driver->buffer_persistent_map_advance(p_buffer->driver_id, frames_drawn.get());
 
 		memcpy(dst_data + p_offset, p_data, p_size);
 		direct_copy_count++;
@@ -2151,7 +2151,7 @@ Vector<Vector<uint8_t>> RenderingDevice::buffers_get_data(Span<RID> p_buffers) {
 RDD::BufferID RenderingDevice::_buffer_get_data_record(Buffer *p_buffer, uint32_t p_offset, uint32_t p_size) {
 	_check_transfer_worker_buffer(p_buffer);
 
-	RDD::BufferID tmp_buffer = driver->buffer_create(p_buffer->size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+	RDD::BufferID tmp_buffer = driver->buffer_create(p_buffer->size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!tmp_buffer, RDD::BufferID());
 
 	RDD::BufferCopyRegion region;
@@ -2299,7 +2299,7 @@ uint8_t *RenderingDevice::buffer_persistent_map_advance(RID p_buffer) {
 	Buffer *buffer = _get_buffer_from_owner(p_buffer);
 	ERR_FAIL_NULL_V_MSG(buffer, nullptr, "Buffer argument is not a valid buffer of any type.");
 	direct_copy_count++;
-	return driver->buffer_persistent_map_advance(buffer->driver_id, frames_drawn);
+	return driver->buffer_persistent_map_advance(buffer->driver_id, frames_drawn.get());
 }
 
 void RenderingDevice::buffer_flush(RID p_buffer) {
@@ -2353,7 +2353,7 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 
 	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn.get());
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Storage buffers are assumed to be mutable.
@@ -2388,7 +2388,7 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 	Buffer texture_buffer;
 	texture_buffer.size = size_bytes;
 	BitField<RDD::BufferUsageBits> usage = (RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_TEXEL_BIT);
-	texture_buffer.driver_id = driver->buffer_create(size_bytes, usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	texture_buffer.driver_id = driver->buffer_create(size_bytes, usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!texture_buffer.driver_id, RID());
 
 	// Texture buffers are assumed to be immutable unless they don't have initial data.
@@ -3478,7 +3478,7 @@ void RenderingDevice::_texture_create_reinterpret_buffer(Texture *p_texture) {
 	uint32_t pixel_bytes = get_image_format_pixel_size(p_texture->format);
 	uint32_t row_pitch = STEPIFY(p_texture->width * pixel_bytes, row_pitch_step);
 	uint64_t buffer_size = STEPIFY(pixel_bytes * row_pitch * p_texture->height * p_texture->depth, transfer_alignment);
-	p_texture->shared_fallback->buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	p_texture->shared_fallback->buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	buffer_memory.add(driver->buffer_get_allocation_size(p_texture->shared_fallback->buffer));
 
 	RDG::ResourceTracker *tracker = RDG::resource_tracker_create();
@@ -3636,7 +3636,7 @@ Vector<uint8_t> RenderingDevice::texture_get_data(RID p_texture, uint32_t p_laye
 			copy_region.texture_region_size.z = MAX(1u, tex->depth >> i);
 		}
 
-		RDD::BufferID tmp_buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+		RDD::BufferID tmp_buffer = driver->buffer_create(buffer_size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn.get());
 		ERR_FAIL_COND_V(!tmp_buffer, Vector<uint8_t>());
 
 		if (_texture_make_mutable(tex, p_texture)) {
@@ -4949,7 +4949,7 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 
 	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn.get());
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
@@ -5176,7 +5176,7 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 
 	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
-	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
+	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn.get());
 	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
@@ -5449,7 +5449,7 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 
 	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn.get());
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Uniform buffers are assumed to be immutable unless they don't have initial data.
@@ -6269,7 +6269,7 @@ Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPip
 	uint32_t miss_sbt_size = p_miss_shader_count * shader_group_stride;
 
 	r_sbt_buffer.size = miss_sbt_offset + miss_sbt_size;
-	r_sbt_buffer.driver_id = driver->buffer_create(r_sbt_buffer.size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	r_sbt_buffer.driver_id = driver->buffer_create(r_sbt_buffer.size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!r_sbt_buffer.driver_id, ERR_CANT_CREATE);
 
 	thread_local LocalVector<uint8_t> sbt_data;
@@ -8952,7 +8952,7 @@ Error RenderingDevice::_reserve_transfer_worker_staging(TransferWorker *p_transf
 			}
 
 			uint32_t new_staging_buffer_size = Math::next_power_of_2(expected_buffer_size);
-			transfer_worker->staging_buffer = driver->buffer_create(new_staging_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+			transfer_worker->staging_buffer = driver->buffer_create(new_staging_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn.get());
 			ERR_FAIL_COND_V(!transfer_worker->staging_buffer, ERR_CANT_CREATE);
 			transfer_worker->staging_buffer_size_allocated = new_staging_buffer_size;
 		}
@@ -10024,7 +10024,7 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 
 	// Begin recording on the frame's command buffers.
 	GodotProfileZoneGrouped(_profile_zone, "driver->begin_segment");
-	driver->begin_segment(frame, frames_drawn++);
+	driver->begin_segment(frame, frames_drawn.postincrement());
 	GodotProfileZoneGrouped(_profile_zone, "driver->command_buffer_begin");
 	driver->command_buffer_begin(frames[frame].command_buffer);
 
@@ -10750,10 +10750,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	}
 
 	// Start from frame count, so everything else is immediately old.
-	frames_drawn = frames.size();
+	frames_drawn.set(frames.size());
 
 	// Initialize recording on the first frame.
-	driver->begin_segment(frame, frames_drawn++);
+	driver->begin_segment(frame, frames_drawn.postincrement());
 	driver->command_buffer_begin(frames[0].command_buffer);
 
 	// Create draw graph and start it initialized as well.
