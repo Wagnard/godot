@@ -1212,11 +1212,9 @@ void MeshStorage::update_mesh_instances() {
 	while (dirty_mesh_instance_weights.first()) {
 		MeshInstance *mi = dirty_mesh_instance_weights.first()->self();
 
-		if (mi->blend_weights_buffer.is_valid()) {
-			RD::get_singleton()->buffer_update(mi->blend_weights_buffer, 0, mi->blend_weights.size() * sizeof(float), mi->blend_weights.ptr());
-		}
+		// Weights whose upload failed stay dirty: mesh_instance_check_for_update() asks for them, and for the deformation, again.
+		mi->weights_dirty = mi->blend_weights_buffer.is_valid() && RD::get_singleton()->buffer_update(mi->blend_weights_buffer, 0, mi->blend_weights.size() * sizeof(float), mi->blend_weights.ptr()) != OK;
 		dirty_mesh_instance_weights.remove(&mi->weight_update_list);
-		mi->weights_dirty = false;
 	}
 	if (dirty_mesh_instance_arrays.first() == nullptr) {
 		return; //nothing to do
@@ -1603,6 +1601,13 @@ void MeshStorage::_multimesh_free(RID p_rid) {
 	_update_dirty_multimeshes();
 	multimesh_allocate_data(p_rid, 0, RSE::MULTIMESH_TRANSFORM_2D);
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
+	if (multimesh->dirty) { // Its upload failed: it is still in the list.
+		MultiMesh **link = &multimesh_dirty_list;
+		while (*link != multimesh) {
+			link = &(*link)->dirty_list;
+		}
+		*link = multimesh->dirty_list;
+	}
 	multimesh->dependency.deleted_notify(p_rid);
 	multimesh_owner.free(p_rid);
 }
@@ -1709,7 +1714,10 @@ void MeshStorage::_multimesh_enable_motion_vectors(MultiMesh *multimesh) {
 	} else if (!multimesh->data_cache.is_empty()) {
 		// Simply upload the data cached in the CPU, which should already be doubled in size.
 		ERR_FAIL_COND(multimesh->data_cache.size() * sizeof(float) != size_t(new_buffer_size));
-		RD::get_singleton()->buffer_update(new_buffer, 0, new_buffer_size, multimesh->data_cache.ptr());
+		if (RD::get_singleton()->buffer_update(new_buffer, 0, new_buffer_size, multimesh->data_cache.ptr()) != OK) {
+			multimesh->uploaded_region_count = 0; // _update_dirty_multimeshes() sends both halves.
+			_multimesh_mark_all_dirty(multimesh, true, false);
+		}
 	}
 
 	if (multimesh->buffer.is_valid()) {
@@ -2278,13 +2286,14 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		}
 	}
 
+	bool uploaded;
 	{
 		const float *r = p_buffer.ptr();
-		RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_current_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r);
+		uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_current_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r) == OK;
 		if (multimesh->motion_vectors_enabled && !used_motion_vectors) {
 			// Motion vectors were just enabled, and the other half of the buffer will be empty.
 			// Need to ensure that both halves are filled for correct operation.
-			RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_previous_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r);
+			uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_previous_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r) == OK && uploaded;
 		}
 		multimesh->buffer_set = true;
 		multimesh->data_change_version++;
@@ -2317,9 +2326,10 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	}
 
 	if (multimesh->data_cache.is_empty()) {
-		if (multimesh->local_data_requested) {
+		if (multimesh->local_data_requested || !uploaded) {
 			// The path tracer waits for a copy of the buffer (multimesh_get_local_data_ptr_async()) that this call makes
-			// stale: a buffer set every frame would never be traced. The data is here; it keeps a CPU copy from now on.
+			// stale: a buffer set every frame would never be traced. Or the upload failed: _update_dirty_multimeshes() sends the
+			// copy until it succeeds. The data is here; it keeps a CPU copy from now on.
 			// The previous instances are the current ones for this first frame (no motion), copied below.
 			_multimesh_make_local_from(multimesh, nullptr, 0);
 			if (multimesh->motion_vectors_enabled) {
@@ -2333,6 +2343,9 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		float *cache_data = multimesh->data_cache.ptrw();
 		memcpy(cache_data + (multimesh->motion_vectors_current_offset * multimesh->stride_cache), p_buffer.ptr(), p_buffer.size() * sizeof(float));
 		_multimesh_mark_all_dirty(multimesh, true, true); //update AABB
+		if (!uploaded) {
+			multimesh->uploaded_region_count = 0; // Either half may have failed: both are sent.
+		}
 	} else if (multimesh->mesh.is_valid()) {
 		//if we have a mesh set, we need to re-generate the AABB from the new data
 		const float *data = p_buffer.ptr();
@@ -2448,8 +2461,10 @@ MeshStorage::MultiMeshInterpolator *MeshStorage::_multimesh_get_interpolator(RID
 }
 
 void MeshStorage::_update_dirty_multimeshes() {
+	MultiMesh *failed_list = nullptr; // Those whose upload failed stay dirty: they are sent again with the next frame.
 	while (multimesh_dirty_list) {
 		MultiMesh *multimesh = multimesh_dirty_list;
+		bool uploaded = true;
 
 		if (multimesh->data_cache.size()) { //may have been cleared, so only process if it exists
 
@@ -2472,12 +2487,12 @@ void MeshStorage::_update_dirty_multimeshes() {
 				const uint32_t shown_from = multimesh->uploaded_region_count * region_size;
 				const uint32_t shown_to = MIN(visible_region_count * region_size, multimesh->instances * (uint32_t)multimesh->stride_cache * (uint32_t)sizeof(float));
 				const uint8_t *shown_data = (const uint8_t *)data + shown_from;
-				RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data);
+				uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data) == OK;
 				if (multimesh->motion_vectors_enabled) {
 					const uint32_t other_offset = (multimesh->instances - multimesh->motion_vectors_current_offset) * multimesh->stride_cache;
-					RD::get_singleton()->buffer_update(multimesh->buffer, other_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data);
+					uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, other_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data) == OK && uploaded;
 				}
-				for (uint32_t i = multimesh->uploaded_region_count; i < visible_region_count; i++) {
+				for (uint32_t i = multimesh->uploaded_region_count; uploaded && i < visible_region_count; i++) {
 					if (multimesh->data_cache_dirty_regions[i]) {
 						multimesh->data_cache_dirty_regions[i] = false;
 						multimesh->data_cache_dirty_region_count--;
@@ -2486,14 +2501,16 @@ void MeshStorage::_update_dirty_multimeshes() {
 				total_dirty_regions = multimesh->data_cache_dirty_region_count;
 			}
 			// The hidden regions are not kept up to date below.
-			multimesh->uploaded_region_count = visible_region_count;
+			if (uploaded) {
+				multimesh->uploaded_region_count = visible_region_count;
+			}
 
 			if (total_dirty_regions != 0) {
 				uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, (int)MULTIMESH_DIRTY_REGION_SIZE);
 
 				if (total_dirty_regions > 32 || total_dirty_regions > visible_region_count / 2) {
 					//if there too many dirty regions, or represent the majority of regions, just copy all, else transfer cost piles up too much
-					RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float), MIN(visible_region_count * region_size, multimesh->instances * (uint32_t)multimesh->stride_cache * (uint32_t)sizeof(float)), data);
+					uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float), MIN(visible_region_count * region_size, multimesh->instances * (uint32_t)multimesh->stride_cache * (uint32_t)sizeof(float)), data) == OK && uploaded;
 				} else {
 					//not that many regions? update them all
 					for (uint32_t i = 0; i < visible_region_count; i++) {
@@ -2501,13 +2518,15 @@ void MeshStorage::_update_dirty_multimeshes() {
 							uint32_t offset = i * region_size;
 							uint32_t size = multimesh->stride_cache * (uint32_t)multimesh->instances * (uint32_t)sizeof(float);
 							uint32_t region_start_index = multimesh->stride_cache * MULTIMESH_DIRTY_REGION_SIZE * i;
-							RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float) + offset, MIN(region_size, size - offset), &data[region_start_index]);
+							uploaded = RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float) + offset, MIN(region_size, size - offset), &data[region_start_index]) == OK && uploaded;
 						}
 					}
 				}
 
-				memset(multimesh->data_cache_dirty_regions, 0, data_cache_dirty_region_count * sizeof(bool));
-				multimesh->data_cache_dirty_region_count = 0;
+				if (uploaded) {
+					memset(multimesh->data_cache_dirty_regions, 0, data_cache_dirty_region_count * sizeof(bool));
+					multimesh->data_cache_dirty_region_count = 0;
+				}
 			}
 
 			if (multimesh->aabb_dirty) {
@@ -2522,11 +2541,16 @@ void MeshStorage::_update_dirty_multimeshes() {
 
 		multimesh_dirty_list = multimesh->dirty_list;
 
-		multimesh->dirty_list = nullptr;
-		multimesh->dirty = false;
+		if (uploaded) {
+			multimesh->dirty_list = nullptr;
+			multimesh->dirty = false;
+		} else {
+			multimesh->dirty_list = failed_list;
+			failed_list = multimesh;
+		}
 	}
 
-	multimesh_dirty_list = nullptr;
+	multimesh_dirty_list = failed_list;
 }
 
 /* SKELETON API */
@@ -2542,6 +2566,13 @@ void MeshStorage::skeleton_free(RID p_rid) {
 	_update_dirty_skeletons();
 	skeleton_allocate_data(p_rid, 0);
 	Skeleton *skeleton = skeleton_owner.get_or_null(p_rid);
+	if (skeleton->dirty) { // Its upload failed: it is still in the list.
+		Skeleton **link = &skeleton_dirty_list;
+		while (*link != skeleton) {
+			link = &(*link)->dirty_list;
+		}
+		*link = skeleton->dirty_list;
+	}
 	skeleton->dependency.deleted_notify(p_rid);
 	skeleton_owner.free(p_rid);
 }
@@ -2706,11 +2737,15 @@ void MeshStorage::skeleton_set_base_transform_2d(RID p_skeleton, const Transform
 }
 
 void MeshStorage::_update_dirty_skeletons() {
+	Skeleton *failed_list = nullptr; // Those whose upload failed stay dirty: they are sent again with the next frame.
 	while (skeleton_dirty_list) {
 		Skeleton *skeleton = skeleton_dirty_list;
 
-		if (skeleton->size) {
-			RD::get_singleton()->buffer_update(skeleton->buffer, 0, skeleton->data.size() * sizeof(float), skeleton->data.ptr());
+		if (skeleton->size && RD::get_singleton()->buffer_update(skeleton->buffer, 0, skeleton->data.size() * sizeof(float), skeleton->data.ptr()) != OK) {
+			skeleton_dirty_list = skeleton->dirty_list;
+			skeleton->dirty_list = failed_list;
+			failed_list = skeleton;
+			continue;
 		}
 
 		skeleton_dirty_list = skeleton->dirty_list;
@@ -2723,7 +2758,7 @@ void MeshStorage::_update_dirty_skeletons() {
 		skeleton->dirty_list = nullptr;
 	}
 
-	skeleton_dirty_list = nullptr;
+	skeleton_dirty_list = failed_list;
 }
 
 void MeshStorage::skeleton_update_dependency(RID p_skeleton, DependencyTracker *p_instance) {
