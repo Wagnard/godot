@@ -198,6 +198,17 @@ void probe_path_store(vec3 p_radiance) {
 	probe_data[RT_PROBE_MAX + (gl_LaunchIDEXT.y * RT_PROBE_RAYS + gl_LaunchIDEXT.x) * 2u] = vec4(p_radiance, 0.0);
 }
 
+/// Where the front layer ray of a camera ray starts: raster clips the transparent surfaces at the near plane, so one nearer to
+/// a perspective camera is not drawn, and it must not hide the drawn one behind it. front_layer_rect leaves out the same ones
+/// (RenderRaytracing::build_tlas()). An orthogonal camera's rays start on that plane (camera_ray()).
+float front_layer_tmin(vec3 p_direction) {
+	if (scene_data_block.data.projection_matrix[3][3] != 0.0) {
+		return 0.001;
+	}
+	const vec3 camera_back = vec3(scene_data_block.data.inv_view_matrix[0].z, scene_data_block.data.inv_view_matrix[1].z, scene_data_block.data.inv_view_matrix[2].z);
+	return max(scene_data_block.data.z_near / dot(p_direction, -normalize(camera_back)), 0.001);
+}
+
 #ifdef RT_DEBUG_ENABLED
 /// View 23: what transparency costs the camera ray, as NVIDIA's heatmap draws its peeled layers (49a825dc52
 /// scene_raytracing_raygen.glsl:406-413), green (none) to yellow (2) to red (4 or more): its pass-through hits (points a
@@ -252,10 +263,11 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 		}
 	} else
 #endif
-			if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(p_origin, p_direction, max(opaque_t, 0.001))) {
+			if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(p_origin, p_direction, max(opaque_t, front_layer_tmin(p_direction)))) {
+		const float front_tmin = front_layer_tmin(p_direction);
 		payload.packed_bounces_flags = set_front_layer_ray(0u);
 		payload.hit_t = opaque_t;
-		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, p_origin, 0.001, p_direction, max(opaque_t, 0.001), 0);
+		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, p_origin, front_tmin, p_direction, max(opaque_t, front_tmin), 0);
 		if (!is_path_terminated(payload.packed_bounces_flags) && (hit_unpack(payload).flags & HIT_FLAG_PASS_THROUGH) == 0u) {
 			layers += 1.0;
 		}
@@ -415,9 +427,10 @@ void main() {
 	const uint frame_index = uint(get_rt_param(RT_PARAM_FRAME_INDEX));
 	const uint max_bounces = RT_GET_MAX_BOUNCES();
 	const float opaque_t = imageLoad(front_layer_opaque_t_image, ivec2(pixel)).x;
+	const float front_tmin = front_layer_tmin(direction.xyz);
 
 	vec4 front_layer = vec4(0.0);
-	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(origin.xyz, direction.xyz, max(opaque_t, 0.001))) {
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && rt_ray_is_finite(origin.xyz, direction.xyz, max(opaque_t, front_tmin))) {
 		uint front_rng_state = init_rng(pixel, frame_index, samples_per_pixel);
 		payload.packed_bounces_flags = set_front_layer_ray(0u);
 		payload.hit_t = opaque_t; // Read by the hit shaders as DEPTH_TEXTURE (rt_depth_buffer_value()).
@@ -427,7 +440,7 @@ void main() {
 		// call, for every pixel, depending on unrelated code after it (PT-VK-FRONT-LAYER-PAYLOAD-WA.md, the defect of
 		// PT-VK-SER-PAYLOAD-WA.md). A miss runs no shader.
 		hitObjectEXT front_hit_object;
-		hitObjectTraceRayEXT(front_hit_object, tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
+		hitObjectTraceRayEXT(front_hit_object, tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, front_tmin, direction.xyz, max(opaque_t, front_tmin), 0);
 		const bool front_hit = hitObjectIsHitEXT(front_hit_object);
 		if (front_hit) {
 			hitObjectExecuteShaderEXT(front_hit_object, 0);
@@ -435,7 +448,7 @@ void main() {
 		HitRecord fr = hit_unpack(payload);
 		fr.hit_t = front_hit ? hitObjectGetRayTMaxEXT(front_hit_object) : 0.0;
 #else
-		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, 0.001, direction.xyz, max(opaque_t, 0.001), 0);
+		traceRayEXT(tlas, RT_RAY_FLAGS, RT_MASK_FRONT_LAYER, 0, 0, 0, origin.xyz, front_tmin, direction.xyz, max(opaque_t, front_tmin), 0);
 		const bool front_hit = !is_path_terminated(payload.packed_bounces_flags);
 		const HitRecord fr = hit_unpack(payload);
 #endif

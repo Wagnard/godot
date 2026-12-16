@@ -5521,7 +5521,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	};
 
 	// The pixels that p_aabb covers once transformed by p_transform, none when it is out of the view: its edges clipped by the
-	// near plane, then projected, without the jitter, which the margin covers.
+	// near plane, where the front layer rays start (front_layer_tmin()), then projected, without the jitter, which the margin covers.
 	const Rect2i view_rect = p_render_data->render_buffers.is_valid() ? Rect2i(Point2i(), p_render_data->render_buffers->get_internal_size()) : Rect2i();
 	auto screen_bounds = [&](const AABB &p_aabb, const Transform3D &p_transform) -> Rect2i {
 		static constexpr real_t MARGIN = 2.0; // The jitter, and the rounding.
