@@ -2582,7 +2582,6 @@ void MaterialStorage::shader_embedded_set_unlock() {
 
 void MaterialStorage::_material_rt_invalidate(Material *p_material) {
 	p_material->rt_invalidation_counter++;
-	material_rt_version++;
 }
 
 void MaterialStorage::_material_uniform_set_erased(void *p_material) {

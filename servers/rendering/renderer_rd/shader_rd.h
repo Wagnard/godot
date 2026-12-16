@@ -34,6 +34,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 
@@ -63,7 +64,8 @@ private:
 	Vector<bool> variants_enabled;
 	Vector<uint32_t> variant_to_group;
 	HashMap<int, LocalVector<int>> group_to_variant_map;
-	Vector<bool> group_enabled;
+	int group_count = 0; // 64 at most: a bit each in the masks below and in Version.
+	SafeNumeric<uint64_t> enabled_groups; // enable_group() adds to it while other threads compile their versions.
 	// Groups compiled only for the versions that ask for them (version_request_group()), as Unreal compiles a material's
 	// permutations only for the passes it can be drawn in (FMaterialShaderType::ShouldCompilePermutation()). Enabling
 	// such a group (enable_group()) compiles it for the versions that asked; a version asking later compiles it then.
@@ -94,11 +96,18 @@ private:
 
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
+		Vector<uint8_t> variant_states; // VariantState. Each variant's task writes its own element of these three.
 
 		bool valid;
 		bool dirty;
 		bool initialize_needed;
 		bool embedded;
+	};
+
+	enum VariantState : uint8_t {
+		VARIANT_STATE_NONE, // Disabled, a placeholder, or failed.
+		VARIANT_STATE_LOADED, // From the shader cache.
+		VARIANT_STATE_COMPILED, // Not in the shader cache yet.
 	};
 
 	struct CompileData {
@@ -111,20 +120,25 @@ private:
 
 	void _initialize_version(Version *p_version);
 	void _clear_version(Version *p_version);
+	void _free_variants(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
+	void _compile_late_group(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
+	_FORCE_INLINE_ bool _is_group_enabled(int p_group) const {
+		return enabled_groups.get() & (uint64_t(1) << p_group);
+	}
 	// Whether the group is compiled for this version: enabled, and asked for when it is on demand.
 	_FORCE_INLINE_ bool _is_group_compiled_for(const Version *p_version, int p_group) const {
-		return group_enabled[p_group] && (!(on_demand_groups & (uint64_t(1) << p_group)) || (p_version->requested_groups & (uint64_t(1) << p_group)));
+		return _is_group_enabled(p_group) && (!(on_demand_groups & (uint64_t(1) << p_group)) || (p_version->requested_groups & (uint64_t(1) << p_group)));
 	}
 	static void _free_variant(RID p_variant);
 	static void _free_variant_on_render_thread(RID p_variant);
 
 	RID_Owner<Version, true> version_owner;
-	Mutex versions_mutex;
-	HashMap<RID, Mutex *> version_mutexes;
+	Mutex versions_mutex; // Taken before a version's mutex, never after.
+	HashMap<RID, Mutex *> version_mutexes; // The versions that exist: complete, and not being freed.
 
 	struct StageTemplate {
 		struct Chunk {
@@ -226,7 +240,7 @@ public:
 
 		if (version->dirty) {
 			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
+			for (int i = 0; i < group_count; i++) {
 				if (!_is_group_compiled_for(version, i)) {
 					_allocate_placeholders(version, i);
 					continue;

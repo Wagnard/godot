@@ -356,7 +356,6 @@ private:
 	SelfList<Material>::List material_update_list;
 	Mutex material_update_list_mutex;
 
-	uint64_t material_rt_version = 0;
 	void _material_rt_invalidate(Material *p_material);
 
 	static void _material_uniform_set_erased(void *p_material);
@@ -625,9 +624,6 @@ public:
 			_material_rt_invalidate(material);
 		}
 	}
-
-	// Advances whenever any material's rt_invalidation_counter changes.
-	uint64_t material_get_rt_version() const { return material_rt_version; }
 
 	// CPU copy of the global uniform buffer, four floats per element; instance uniforms start at their shader_uniforms_offset.
 	_FORCE_INLINE_ Span<const float> global_shader_uniforms_get_values() const {
