@@ -1831,8 +1831,8 @@ const float *MeshStorage::multimesh_get_local_data_ptr_async(RID p_multimesh) {
 		return multimesh->data_cache.ptr();
 	}
 	if (!multimesh->local_data_requested) {
-		multimesh->local_data_requested = true;
-		RD::get_singleton()->buffer_get_data_async(multimesh->buffer, callable_mp_static(&MeshStorage::_multimesh_local_data_arrived).bind(p_multimesh, multimesh->buffer, multimesh->gpu_data_version));
+		// Refused, nothing will arrive: asked again next time.
+		multimesh->local_data_requested = RD::get_singleton()->buffer_get_data_async(multimesh->buffer, callable_mp_static(&MeshStorage::_multimesh_local_data_arrived).bind(p_multimesh, multimesh->buffer, multimesh->gpu_data_version)) == OK;
 	}
 	return nullptr;
 }

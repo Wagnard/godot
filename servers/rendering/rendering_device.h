@@ -304,6 +304,11 @@ private:
 		uint32_t frame_local_count = 0;
 		Callable callback;
 		uint32_t size = 0;
+		// When the staging buffers fill up midway, the frame is flushed and the read goes on in the next one. The parts read
+		// before the last flush are requests without a callback, that write to partial_data; the last one gets their data.
+		uint32_t data_offset = 0;
+		Vector<uint8_t> data;
+		Vector<uint8_t> *partial_data = nullptr;
 	};
 
 	Error _buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data);
@@ -537,6 +542,9 @@ public:
 		uint32_t depth = 0;
 		uint32_t mipmaps = 0;
 		RDD::DataFormat format = RDD::DATA_FORMAT_MAX;
+		// As in BufferGetDataRequest.
+		Vector<uint8_t> data;
+		Vector<uint8_t> *partial_data = nullptr;
 	};
 
 public:
@@ -2277,6 +2285,14 @@ public:
 	void wait_for_frame_threads();
 	void _execute_frame(bool p_present);
 	void _execute_frame_slot(uint32_t p_frame, bool p_present);
+	// The asynchronous reads whose data is in, until their callbacks are called.
+	struct ArrivedRead {
+		Callable callback;
+		Vector<uint8_t> data;
+	};
+	LocalVector<ArrivedRead> arrived_reads;
+	void _call_arrived_reads();
+
 	void _stall_for_frame(uint32_t p_frame);
 	void _stall_for_previous_frames();
 	void _flush_and_stall_for_all_frames(bool p_begin_frame = true, const char *p_caller = "");

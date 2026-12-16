@@ -419,7 +419,11 @@ void TextureStreaming::_feedback_frame_done_callback_render_thread() {
 
 	// Submit the current feedback buffer
 	MaterialFeedbackBuffer *mb = feedback_buffer_owner.get_or_null(current_feedback_buffer);
-	RD::get_singleton()->buffer_get_data_async(mb->buffer, callable_mp(this, &TextureStreaming::_feedback_handle_data).bind(current_feedback_buffer));
+	if (RD::get_singleton()->buffer_get_data_async(mb->buffer, callable_mp(this, &TextureStreaming::_feedback_handle_data).bind(current_feedback_buffer)) != OK) {
+		// Nothing will arrive, and only what arrives puts the buffer back in the pool: without it the feedback would stop.
+		MutexLock lock(buffer_pool_mutex);
+		buffer_pool.push_back(current_feedback_buffer);
+	}
 	feedback_buffer_last_submit_ticks = current_ticks;
 
 	// Swap to the next buffer

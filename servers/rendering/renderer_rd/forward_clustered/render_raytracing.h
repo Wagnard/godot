@@ -1339,6 +1339,7 @@ private:
 	uint64_t displace_guard_serial = 0;
 	HashMap<uint64_t, LocalVector<RID>> displace_guard_pending; // Per readback, the deformed handle of each job.
 	static RenderRaytracing *displace_guard_target;
+	void _displace_guard_read_back(RID p_buffer, uint32_t p_size, const LocalVector<RID> &p_handles);
 	static void _displace_guard_arrived_static(const Vector<uint8_t> &p_data, uint64_t p_serial);
 	void _displace_guard_arrived(const Vector<uint8_t> &p_data, uint64_t p_serial);
 	// rendering/pathtracing/vertex_capture_mode: the surfaces whose vertex() output comes from the raster vertex shader

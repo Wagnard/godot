@@ -460,7 +460,9 @@ void ShadowWatch::watch_screen(const RenderDataRD *p_render_data, RID p_depth, R
 void ShadowWatch::_read_back() {
 	const WatchedRender &render = *current;
 	current = nullptr;
-	RD::get_singleton()->buffer_get_data_async(results, callable_mp_static(&ShadowWatch::_results_arrived_static).bind(current_serial), render.slot * SLOT_UINTS * sizeof(uint32_t), SLOT_UINTS * sizeof(uint32_t));
+	if (RD::get_singleton()->buffer_get_data_async(results, callable_mp_static(&ShadowWatch::_results_arrived_static).bind(current_serial), render.slot * SLOT_UINTS * sizeof(uint32_t), SLOT_UINTS * sizeof(uint32_t)) != OK) {
+		pending.erase(current_serial); // Nothing will arrive.
+	}
 }
 
 void ShadowWatch::_results_arrived_static(const Vector<uint8_t> &p_data, uint64_t p_serial) {

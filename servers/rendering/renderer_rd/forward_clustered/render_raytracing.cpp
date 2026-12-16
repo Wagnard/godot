@@ -2507,9 +2507,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		}
 		if (!capture_guard_handles.is_empty()) {
 			capture_guard_handles.resize(captures.size());
-			displace_guard_serial++;
-			displace_guard_pending.insert(displace_guard_serial, capture_guard_handles);
-			rd->buffer_get_data_async(vertex_capture_guard_buffer, callable_mp_static(&RenderRaytracing::_displace_guard_arrived_static).bind(displace_guard_serial), 0, capture_guard_size);
+			_displace_guard_read_back(vertex_capture_guard_buffer, capture_guard_size, capture_guard_handles);
 		}
 		jobs = compute_jobs;
 		job_data = compute_job_data;
@@ -2601,12 +2599,27 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 	}
 	rd->compute_list_end();
 	if (!guard_handles.is_empty()) {
-		// Read when the GPU is done with the frame, without waiting for it.
-		displace_guard_serial++;
-		displace_guard_pending.insert(displace_guard_serial, guard_handles);
-		rd->buffer_get_data_async(displace_guard_buffer, callable_mp_static(&RenderRaytracing::_displace_guard_arrived_static).bind(displace_guard_serial), 0, guard_size);
+		_displace_guard_read_back(displace_guard_buffer, guard_size, guard_handles);
 	}
 	RD::get_singleton()->draw_command_end_label();
+}
+
+// Read when the GPU is done with the frame, without waiting for it.
+void RenderRaytracing::_displace_guard_read_back(RID p_buffer, uint32_t p_size, const LocalVector<RID> &p_handles) {
+	displace_guard_serial++;
+	if (RD::get_singleton()->buffer_get_data_async(p_buffer, callable_mp_static(&RenderRaytracing::_displace_guard_arrived_static).bind(displace_guard_serial), 0, p_size) == OK) {
+		displace_guard_pending.insert(displace_guard_serial, p_handles);
+		return;
+	}
+	// Refused, nothing will arrive: whether vertex() turned points on or off is not known. Built, not refit, at the next frame
+	// and until an evaluation is read back.
+	for (const RID &handle : p_handles) {
+		RTDeformedCacheEntry *entry = handle.is_valid() ? deformed_pool.get_or_null(handle) : nullptr;
+		if (entry) {
+			entry->displaced_inactive_unknown = true;
+			entry->displaced_guard_rebuild = true;
+		}
+	}
 }
 
 void RenderRaytracing::_displace_guard_arrived_static(const Vector<uint8_t> &p_data, uint64_t p_serial) {
@@ -3079,10 +3092,12 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 	for (const Work &w : work) {
 		RTOmmEntry &entry = *w.entry;
 		if (w.estimate) {
-			// Read when the GPU is done with the frame, without waiting for it.
-			entry.bake_state = RTOmmEntry::BAKE_ESTIMATING;
-			omm_estimates_pending.insert(entry.bake_serial, w.key);
-			rd->buffer_get_data_async(entry.cost_buffer, callable_mp_static(&RenderRaytracing::_omm_estimate_arrived_static).bind(entry.bake_serial), 0, entry.job.triangle_count * sizeof(uint32_t));
+			// Read when the GPU is done with the frame, without waiting for it. Refused, nothing will arrive: still queued, its
+			// estimate pass runs again.
+			if (rd->buffer_get_data_async(entry.cost_buffer, callable_mp_static(&RenderRaytracing::_omm_estimate_arrived_static).bind(entry.bake_serial), 0, entry.job.triangle_count * sizeof(uint32_t)) == OK) {
+				entry.bake_state = RTOmmEntry::BAKE_ESTIMATING;
+				omm_estimates_pending.insert(entry.bake_serial, w.key);
+			}
 			continue;
 		}
 		entry.next_micro = w.first + w.count;
