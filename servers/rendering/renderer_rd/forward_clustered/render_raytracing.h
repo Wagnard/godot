@@ -1401,7 +1401,10 @@ private:
 	LocalVector<uint32_t> decal_grid;
 	LocalVector<uint32_t> light_grid;
 	LocalVector<uint32_t> sbt_offsets; // 0 = default material hit group
-	uint32_t front_layer_instance_count = 0;
+	uint32_t front_layer_instance_count = 0; // 0 too when none of them can be on screen (front_layer_rect).
+	// The pixels of the view the front layer surfaces can cover, empty without any: the front layer pass traces there only.
+	// From the bounds of what is traced, the whole view where they do not hold (a deformed surface).
+	Rect2i front_layer_rect;
 	uint32_t procedural_instance_masks = 0; // RT_INSTANCE_MASK_PROCEDURAL_* bits of this frame's instances.
 	// Counts the build_tlas() calls: a front layer surface the raygen peels is stamped with the build that put it in the TLAS
 	// (GeometryInstanceSurfaceDataCache::rt_peeled_build).

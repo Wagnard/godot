@@ -58,6 +58,8 @@ layout(set = 0, binding = 6, std140) uniform RaytracingParams {
 	mat4 curr_clip_from_camera_relative;
 	// RendererRD::camera_background_reprojection(), for rt_background_motion_vector().
 	mat3 background_reprojection;
+	// The pixels the front layer surfaces can cover: the first one, and past the last one (RenderRaytracing::front_layer_rect).
+	uvec4 front_layer_rect;
 };
 
 float get_rt_param(uint idx) {

@@ -986,6 +986,7 @@ void RenderRaytracing::prepare_frame() {
 	instance_flags.clear();
 	instance_masks.clear();
 	front_layer_instance_count = 0;
+	front_layer_rect = Rect2i();
 	procedural_instance_masks = 0;
 	mm_displace_requests.clear();
 	sbt_offsets.clear();
@@ -5525,6 +5526,42 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		return rt_triangle_facing(cull_mode, p_instance_mirror != (p_tlas_transform.basis.determinant() < 0), screen_mirrored);
 	};
 
+	// The pixels that p_aabb covers once transformed by p_transform, none when it is out of the view: its edges clipped by the
+	// near plane, then projected, without the jitter, which the margin covers.
+	const Rect2i view_rect = p_render_data->render_buffers.is_valid() ? Rect2i(Point2i(), p_render_data->render_buffers->get_internal_size()) : Rect2i();
+	auto screen_bounds = [&](const AABB &p_aabb, const Transform3D &p_transform) -> Rect2i {
+		static constexpr real_t MARGIN = 2.0; // The jitter, and the rounding.
+		const Transform3D &camera = p_render_data->scene_data->cam_transform;
+		const real_t z_near = p_render_data->scene_data->z_near;
+		Vector2 from = view_rect.size;
+		Vector2 to;
+		auto add_point = [&](const Vector3 &p_view_point) {
+			const Vector4 clip = p_render_data->scene_data->cam_projection.xform(Vector4(p_view_point.x, p_view_point.y, p_view_point.z, 1.0));
+			const Vector2 pixel = Vector2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) * view_rect.size;
+			from = from.min(pixel);
+			to = to.max(pixel);
+		};
+		Vector3 corners[8];
+		for (int i = 0; i < 8; i++) {
+			corners[i] = camera.xform_inv(p_transform.xform(p_aabb.get_endpoint(i)));
+		}
+		for (int i = 0; i < 8; i++) {
+			const real_t depth = -corners[i].z - z_near;
+			if (depth >= 0.0) {
+				add_point(corners[i]);
+			}
+			for (int axis = 1; axis < 8; axis <<= 1) { // AABB::get_endpoint(): one bit per axis.
+				const real_t other_depth = -corners[i | axis].z - z_near;
+				if (!(i & axis) && (depth >= 0.0) != (other_depth >= 0.0)) {
+					add_point(corners[i].lerp(corners[i | axis], depth / (depth - other_depth)));
+				}
+			}
+		}
+		from = (from - Vector2(MARGIN, MARGIN)).floor().max(Vector2());
+		to = (to + Vector2(MARGIN, MARGIN)).ceil().min(view_rect.size);
+		return from.x < to.x && from.y < to.y ? Rect2i(from, to - from) : Rect2i();
+	};
+
 	// -----------------------------------------------------------------------
 	// Phase 1: CPU / buffer-update work
 	// -----------------------------------------------------------------------
@@ -6302,6 +6339,20 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				const uint8_t shadow_copy = transparent_shadow ? (RT_INSTANCE_MASK_TRANSPARENT_SHADOW | (instance_mask(inst) & RT_INSTANCE_MASK_DOUBLE_SIDED_SHADOW)) : 0;
 				instance_masks.push_back(RT_INSTANCE_MASK_FRONT_LAYER | shadow_copy);
 				front_layer_instance_count++;
+				if (front_layer_rect != view_rect) {
+					// The bounds that raster culls it by, and its mesh's where it is traced (a billboard turned; a compressed mesh from
+					// its unit cube). vertex() may move a displaced one's vertices out of both: anywhere, as long as raster draws it.
+					Rect2i rect = screen_bounds(inst->transformed_aabb, Transform3D());
+					if (surf_data->geometry.flags & RT_GEOM_FLAG_DEFORMED) {
+						rect = rect.has_area() ? view_rect : rect;
+					} else {
+						const Rect2i traced = screen_bounds(surf_data->is_compressed ? AABB(Vector3(), Vector3(1, 1, 1)) : mesh_storage->mesh_surface_get_aabb(mesh_surface), final_transform);
+						rect = rect.has_area() && traced.has_area() ? rect.merge(traced) : (traced.has_area() ? traced : rect);
+					}
+					if (rect.has_area()) {
+						front_layer_rect = front_layer_rect.has_area() ? front_layer_rect.merge(rect) : rect;
+					}
+				}
 				if (p_rt_flags & SceneShaderRaytracing::RT_FLAG_TRANSPARENCY_PEELING) {
 					// rendering/pathtracing/max_transparency_layers: the camera rays peel it, by its blend mode, and the raster
 					// transparent pass leaves it out (RenderForwardClusteredPT::_render_scene()). Out of the TLAS (its hit
@@ -6325,6 +6376,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 			surf = surf->next;
 		}
+	}
+
+	if (!front_layer_rect.has_area() && !(p_rt_flags & SceneShaderRaytracing::RT_FLAG_TRANSPARENCY_PEELING)) {
+		front_layer_instance_count = 0; // All of them off screen: nothing for the front layer pass.
 	}
 
 	// -----------------------------------------------------------------------
@@ -7952,8 +8007,9 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			float prev_clip_from_camera_relative[16];
 			float curr_clip_from_camera_relative[16];
 			float background_reprojection[12];
+			uint32_t front_layer_rect[4];
 		} rt_ubo = {};
-		static_assert(sizeof(rt_ubo) == 60 * sizeof(float));
+		static_assert(sizeof(rt_ubo) == 64 * sizeof(float));
 
 		if (p_render_data && p_render_data->environment.is_valid()) {
 			RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
@@ -7970,6 +8026,10 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		// [3] = DLSS_RR_ENABLED, [14] = LIGHT_COUNT, [15] = FRAME_INDEX
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_FRAME_INDEX] = float(p_state->frame_counter++);
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_FRONT_LAYER_COUNT] = float(front_layer_instance_count);
+		rt_ubo.front_layer_rect[0] = front_layer_rect.position.x;
+		rt_ubo.front_layer_rect[1] = front_layer_rect.position.y;
+		rt_ubo.front_layer_rect[2] = front_layer_rect.get_end().x;
+		rt_ubo.front_layer_rect[3] = front_layer_rect.get_end().y;
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_PROCEDURAL_MASKS] = float(procedural_instance_masks);
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_ENV_SAMPLING] = sky_sampling ? 1.0 : 0.0;
 		uint32_t rt_param_flags = 0;

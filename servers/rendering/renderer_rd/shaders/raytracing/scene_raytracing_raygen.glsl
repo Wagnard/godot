@@ -402,6 +402,10 @@ void main() {
 		return;
 	}
 #endif
+	if (any(lessThan(pixel, front_layer_rect.xy)) || any(greaterThanEqual(pixel, front_layer_rect.zw))) {
+		imageStore(front_layer_image, ivec2(pixel), vec4(0.0)); // No such surface there: no ray.
+		return;
+	}
 	vec4 origin;
 	vec4 direction;
 	camera_ray(pixel, origin, direction);
