@@ -49,7 +49,6 @@
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_sky_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_sky_sampling.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_tlas_expand.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_volumetric_fog.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
 
@@ -1212,25 +1211,6 @@ public:
 private:
 	void _displace_merged_multimeshes();
 
-	// The volumetric fog applied over the traced color.
-	struct VolumetricFogShader {
-		struct PushConstant {
-			float inv_projection[16];
-			int32_t size[2];
-			float inv_length;
-			float detail_spread;
-			uint32_t legacy_blending;
-			uint32_t pad[3]; // The debug variant's view in pad[0] (raytracing_volumetric_fog.glsl MODE_DEBUG).
-		};
-		RaytracingVolumetricFogShaderRD shader;
-		RID version;
-		RID version_shader;
-		RID pipeline;
-		// Environment.RT_DEBUG_VOLUMETRIC_FOG and RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE: the fog instead of the color.
-		RID debug_version_shader;
-		RID debug_pipeline;
-	} volumetric_fog_shader;
-
 	// DLSS Ray Reconstruction's guides taken from the color before the transparent pass: that color, and the diffuse albedo
 	// where the camera rays missed, from the drawn background.
 	struct SkyGuideShader {
@@ -1268,17 +1248,29 @@ private:
 	// Builds p_state's sky sampling distribution from the radiance octmap (Environment.pathtracing_sky_sampling).
 	void build_sky_sampling(RTViewportState *p_state, RID p_radiance_texture, bool p_octmap_array, float p_border_size);
 
-	// The path traced color into the scene's color buffer, with the raster's background where the camera rays missed.
+	// The path traced color, the volumetric fog over it, into the scene's color buffer, with the raster's background where the
+	// camera rays missed.
 	struct OutputCopyShader {
+		enum Mode {
+			MODE_COPY,
+			MODE_VOLUMETRIC_FOG,
+			MODE_VOLUMETRIC_FOG_DEBUG, // Environment.RT_DEBUG_VOLUMETRIC_FOG and RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE.
+			MODE_MAX,
+		};
 		struct PushConstant {
+			float inv_projection[16];
 			int32_t size[2];
 			uint32_t keep_background;
 			float alpha_multiplier;
+			float fog_inv_length;
+			float fog_detail_spread;
+			uint32_t fog_legacy_blending;
+			uint32_t fog_debug_view;
 		};
 		RaytracingOutputCopyShaderRD shader;
 		RID version;
-		RID version_shader;
-		RID pipeline;
+		RID version_shader[MODE_MAX];
+		RID pipeline[MODE_MAX];
 	} output_copy_shader;
 
 	// Each lobe's light of the primary surfaces multiplied back by its albedo onto the path traced output (nrd_composite()).
@@ -1619,8 +1611,7 @@ public:
 	// writes the reactive alpha, as the raster's opaque pass (0) and transparent pass do when the color's alpha is the
 	// upscaler's reactive mask (RenderForwardClustered::_render_scene(), apply_alpha_multiplier): the raygen writes 1 minus
 	// the reactive alpha of the layers it peeled (1 without), and the hit is opaque (alpha 1) otherwise.
-	void copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier);
-	void apply_volumetric_fog(const RenderDataRD *p_render_data, bool p_legacy_blending);
+	void copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier, bool p_legacy_fog_blending);
 	void dlss_rr_write_guides_before_transparency(const RenderDataRD *p_render_data);
 	void free_viewport_state(RenderSceneBuffersRD *p_render_buffers);
 

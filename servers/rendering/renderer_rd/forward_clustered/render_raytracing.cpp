@@ -107,16 +107,6 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 		tlas_expand_shader.particles_pipeline = RD::get_singleton()->compute_pipeline_create(tlas_expand_shader.particles_version_shader);
 	}
 
-	Vector<String> fog_modes;
-	fog_modes.push_back("\n");
-	fog_modes.push_back("\n#define MODE_DEBUG\n"); // Environment.RT_DEBUG_VOLUMETRIC_FOG and RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE.
-	volumetric_fog_shader.shader.initialize(fog_modes);
-	volumetric_fog_shader.version = volumetric_fog_shader.shader.version_create();
-	volumetric_fog_shader.version_shader = volumetric_fog_shader.shader.version_get_shader(volumetric_fog_shader.version, 0);
-	volumetric_fog_shader.pipeline = RD::get_singleton()->compute_pipeline_create(volumetric_fog_shader.version_shader);
-	volumetric_fog_shader.debug_version_shader = volumetric_fog_shader.shader.version_get_shader(volumetric_fog_shader.version, 1);
-	volumetric_fog_shader.debug_pipeline = RD::get_singleton()->compute_pipeline_create(volumetric_fog_shader.debug_version_shader);
-
 	Vector<String> sky_guide_modes;
 	sky_guide_modes.push_back("\n");
 	sky_guide_shader.shader.initialize(sky_guide_modes);
@@ -136,11 +126,15 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	}
 
 	Vector<String> output_copy_modes;
-	output_copy_modes.push_back("\n");
+	output_copy_modes.push_back("\n"); // MODE_COPY
+	output_copy_modes.push_back("\n#define MODE_VOLUMETRIC_FOG\n"); // MODE_VOLUMETRIC_FOG
+	output_copy_modes.push_back("\n#define MODE_VOLUMETRIC_FOG\n#define MODE_VOLUMETRIC_FOG_DEBUG\n"); // MODE_VOLUMETRIC_FOG_DEBUG
 	output_copy_shader.shader.initialize(output_copy_modes);
 	output_copy_shader.version = output_copy_shader.shader.version_create();
-	output_copy_shader.version_shader = output_copy_shader.shader.version_get_shader(output_copy_shader.version, 0);
-	output_copy_shader.pipeline = RD::get_singleton()->compute_pipeline_create(output_copy_shader.version_shader);
+	for (int i = 0; i < OutputCopyShader::MODE_MAX; i++) {
+		output_copy_shader.version_shader[i] = output_copy_shader.shader.version_get_shader(output_copy_shader.version, i);
+		output_copy_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(output_copy_shader.version_shader[i]);
+	}
 
 	Vector<String> nrd_composite_modes;
 	nrd_composite_modes.push_back("\n");
@@ -205,7 +199,6 @@ RenderRaytracing::~RenderRaytracing() {
 			RD::get_singleton()->free_rid(buffer);
 		}
 	}
-	volumetric_fog_shader.shader.version_free(volumetric_fog_shader.version);
 	sky_guide_shader.shader.version_free(sky_guide_shader.version);
 	sky_sampling_shader.shader.version_free(sky_sampling_shader.version);
 	output_copy_shader.shader.version_free(output_copy_shader.version);
@@ -8538,57 +8531,6 @@ void RenderRaytracing::get_buffers_read_by_address(LocalVector<RID> &r_buffers) 
 // Output copy
 // ---------------------------------------------------------------------------
 
-void RenderRaytracing::apply_volumetric_fog(const RenderDataRD *p_render_data, bool p_legacy_blending) {
-	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
-	ERR_FAIL_COND(rb.is_null());
-	// Environment.RT_DEBUG_VOLUMETRIC_FOG and RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE: the fog this pass applies, instead of the
-	// color; magenta without volumetric fog.
-	static constexpr int DEBUG_VOLUMETRIC_FOG = 25; // Environment::RT_DEBUG_VOLUMETRIC_FOG.
-	static constexpr int DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE = 26; // Environment::RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE.
-	uint32_t debug_view = 0;
-	if (p_render_data->environment.is_valid()) {
-		const int debug_mode = RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_debug_mode(p_render_data->environment);
-		if (debug_mode == DEBUG_VOLUMETRIC_FOG || debug_mode == DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE) {
-			debug_view = uint32_t(debug_mode);
-		} else if (debug_mode != 0 && debug_mode != RS::PT_DEBUG_TIMING_HEATMAP) {
-			// The other debug views show what the rays meet, without the fog (as NVIDIA's, whose fog is the path's).
-			return;
-		}
-	}
-	if ((!rb->has_custom_data(RB_SCOPE_FOG) && debug_view == 0) || !rt_has_texture(rb.ptr()) || !rt_has_depth_texture(rb.ptr())) {
-		return;
-	}
-	Ref<RendererRD::Fog::VolumetricFog> fog;
-	if (rb->has_custom_data(RB_SCOPE_FOG)) {
-		fog = rb->get_custom_data(RB_SCOPE_FOG);
-	}
-
-	// The same parameters as the scene shader's (RenderForwardClustered::_setup_environment()).
-	VolumetricFogShader::PushConstant push_constant = {};
-	RendererRD::MaterialStorage::store_camera(p_render_data->scene_data->get_cam_projection().inverse(), push_constant.inv_projection);
-	const Size2i size = rb->get_internal_size();
-	push_constant.size[0] = size.width;
-	push_constant.size[1] = size.height;
-	push_constant.inv_length = fog.is_valid() && fog->length > 0.0 ? 1.0 / fog->length : 1.0;
-	push_constant.detail_spread = fog.is_valid() && fog->spread > 0.0 ? 1.0 / fog->spread : 1.0;
-	push_constant.legacy_blending = p_legacy_blending;
-	push_constant.pad[0] = fog.is_valid() ? debug_view : 1u; // 1: raytracing_volumetric_fog.glsl's DEBUG_NO_FOG.
-
-	RD::Uniform color(RD::UNIFORM_TYPE_IMAGE, 0, rt_get_texture(rb.ptr()));
-	RD::Uniform depth(RD::UNIFORM_TYPE_IMAGE, 1, rt_get_depth_texture(rb.ptr()));
-	RD::Uniform fog_map(RD::UNIFORM_TYPE_TEXTURE, 2, fog.is_valid() ? fog->fog_map : RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE));
-	RD::Uniform sampler(RD::UNIFORM_TYPE_SAMPLER, 3, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
-
-	const RID shader_version = debug_view != 0 ? volumetric_fog_shader.debug_version_shader : volumetric_fog_shader.version_shader;
-	RD *rd = RD::get_singleton();
-	RD::ComputeListID compute_list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(compute_list, debug_view != 0 ? volumetric_fog_shader.debug_pipeline : volumetric_fog_shader.pipeline);
-	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(shader_version, 0, color, depth, fog_map, sampler), 0);
-	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(VolumetricFogShader::PushConstant));
-	rd->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
-	rd->compute_list_end();
-}
-
 void RenderRaytracing::dlss_rr_write_guides_before_transparency(const RenderDataRD *p_render_data) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
@@ -8617,12 +8559,27 @@ void RenderRaytracing::dlss_rr_write_guides_before_transparency(const RenderData
 	rd->compute_list_end();
 }
 
-void RenderRaytracing::copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier) {
+void RenderRaytracing::copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier, bool p_legacy_fog_blending) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
 	if (!rt_has_texture(rb.ptr()) || !rt_has_depth_texture(rb.ptr())) {
 		return;
+	}
+
+	// The volumetric fog over the traced color. Environment.RT_DEBUG_VOLUMETRIC_FOG and
+	// RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE: that fog instead of the color, magenta without volumetric fog.
+	static constexpr int DEBUG_VOLUMETRIC_FOG = 25; // Environment::RT_DEBUG_VOLUMETRIC_FOG.
+	static constexpr int DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE = 26; // Environment::RT_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE.
+	OutputCopyShader::Mode mode = rb->has_custom_data(RB_SCOPE_FOG) ? OutputCopyShader::MODE_VOLUMETRIC_FOG : OutputCopyShader::MODE_COPY;
+	int debug_mode = 0;
+	if (p_render_data->environment.is_valid()) {
+		debug_mode = RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_debug_mode(p_render_data->environment);
+		if (debug_mode == DEBUG_VOLUMETRIC_FOG || debug_mode == DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE) {
+			mode = OutputCopyShader::MODE_VOLUMETRIC_FOG_DEBUG;
+		} else if (debug_mode != 0 && debug_mode != RS::PT_DEBUG_TIMING_HEATMAP) {
+			mode = OutputCopyShader::MODE_COPY; // The other debug views show what the rays meet, without the fog (as NVIDIA's, whose fog is the path's).
+		}
 	}
 
 	OutputCopyShader::PushConstant push_constant = {};
@@ -8632,15 +8589,36 @@ void RenderRaytracing::copy_output_texture(const RenderDataRD *p_render_data, bo
 	push_constant.keep_background = p_keep_background ? 1 : 0;
 	push_constant.alpha_multiplier = p_apply_alpha_multiplier ? 0.0f : 1.0f;
 
+	RID fog_texture = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+	if (mode != OutputCopyShader::MODE_COPY) {
+		Ref<RendererRD::Fog::VolumetricFog> fog;
+		if (rb->has_custom_data(RB_SCOPE_FOG)) {
+			fog = rb->get_custom_data(RB_SCOPE_FOG);
+			fog_texture = fog->fog_map;
+		}
+		// The same parameters as the scene shader's (RenderForwardClustered::_setup_environment()).
+		RendererRD::MaterialStorage::store_camera(p_render_data->scene_data->get_cam_projection().inverse(), push_constant.inv_projection);
+		push_constant.fog_inv_length = fog.is_valid() && fog->length > 0.0 ? 1.0 / fog->length : 1.0;
+		push_constant.fog_detail_spread = fog.is_valid() && fog->spread > 0.0 ? 1.0 / fog->spread : 1.0;
+		push_constant.fog_legacy_blending = p_legacy_fog_blending;
+		push_constant.fog_debug_view = fog.is_valid() ? debug_mode : 1; // 1: raytracing_output_copy.glsl's DEBUG_NO_FOG.
+	}
+
 	RD::Uniform source(RD::UNIFORM_TYPE_TEXTURE, 0, rt_get_texture(rb.ptr()));
 	RD::Uniform depth(RD::UNIFORM_TYPE_IMAGE, 1, rt_get_depth_texture(rb.ptr()));
+	RD::Uniform fog_map(RD::UNIFORM_TYPE_TEXTURE, 3, fog_texture);
+	RD::Uniform fog_sampler(RD::UNIFORM_TYPE_SAMPLER, 4, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED));
 
 	RD *rd = RD::get_singleton();
 	RD::ComputeListID compute_list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(compute_list, output_copy_shader.pipeline);
+	rd->compute_list_bind_compute_pipeline(compute_list, output_copy_shader.pipeline[mode]);
 	for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 		RD::Uniform dest(RD::UNIFORM_TYPE_IMAGE, 2, rb->get_internal_texture(v));
-		rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(output_copy_shader.version_shader, 0, source, depth, dest), 0);
+		if (mode == OutputCopyShader::MODE_COPY) {
+			rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(output_copy_shader.version_shader[mode], 0, source, depth, dest), 0);
+		} else {
+			rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(output_copy_shader.version_shader[mode], 0, source, depth, dest, fog_map, fog_sampler), 0);
+		}
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(OutputCopyShader::PushConstant));
 		rd->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
 	}
