@@ -3348,9 +3348,18 @@ void RenderingDeviceGraph::add_draw_list_end() {
 		trackers[i] = resource_tracker;
 	}
 
+	// The driver reads the clear values by the render pass' attachments (VkRenderPassBeginInfo::pClearValues, "indexed by attachment
+	// number"), where the framebuffer's unused ones, without a tracker, are left out (RenderingDevice::_render_pass_create()): the
+	// attachments after one of them were cleared with their neighbor's value.
 	RDD::RenderPassClearValue *clear_values = command->clear_values();
+	uint32_t clear_value_index = 0;
 	for (uint32_t i = 0; i < command->clear_values_count; i++) {
-		clear_values[i] = draw_instruction_list.attachment_clear_values[i];
+		if (i >= trackers_count || framebuffer_cache->trackers[i] != nullptr) {
+			clear_values[clear_value_index++] = draw_instruction_list.attachment_clear_values[i];
+		}
+	}
+	while (clear_value_index < command->clear_values_count) {
+		clear_values[clear_value_index++] = RDD::RenderPassClearValue();
 	}
 
 	{
