@@ -92,6 +92,7 @@ frame_history;
 #define PARTICLE_FLAG_ACTIVE uint(1)
 #define PARTICLE_FLAG_STARTED uint(2)
 #define PARTICLE_FLAG_TRAILED uint(4)
+#define PARTICLE_FLAG_RESTARTED uint(8) // Since the instances were last copied (STARTED: in the last step).
 #define PARTICLE_FRAME_MASK uint(0xFFFF)
 #define PARTICLE_FRAME_SHIFT uint(16)
 
@@ -184,6 +185,9 @@ layout(push_constant, std430) uniform Params {
 	bool sub_emitter_mode;
 	bool can_emit;
 	bool trail_pass;
+
+	bool first_step; // The first one since the instances were last copied.
+	uint pad[3];
 }
 params;
 
@@ -324,6 +328,9 @@ void main() {
 
 	} else {
 		PARTICLE.flags &= ~PARTICLE_FLAG_STARTED;
+		if (params.first_step) {
+			PARTICLE.flags &= ~PARTICLE_FLAG_RESTARTED;
+		}
 	}
 
 	bool collided = false;
@@ -344,7 +351,7 @@ void main() {
 			int src_index = atomicAdd(src_particles.particle_count, -1) - 1;
 
 			if (src_index >= 0) {
-				PARTICLE.flags = (PARTICLE_FLAG_ACTIVE | PARTICLE_FLAG_STARTED | (FRAME.cycle << PARTICLE_FRAME_SHIFT));
+				PARTICLE.flags = (PARTICLE_FLAG_ACTIVE | PARTICLE_FLAG_STARTED | PARTICLE_FLAG_RESTARTED | (FRAME.cycle << PARTICLE_FRAME_SHIFT));
 				restart = true;
 
 				if (bool(src_particles.data[src_index].flags & EMISSION_FLAG_HAS_POSITION)) {
@@ -431,7 +438,7 @@ void main() {
 		}
 
 		if (restart) {
-			PARTICLE.flags = FRAME.emitting ? (PARTICLE_FLAG_ACTIVE | PARTICLE_FLAG_STARTED | (FRAME.cycle << PARTICLE_FRAME_SHIFT)) : 0;
+			PARTICLE.flags = FRAME.emitting ? (PARTICLE_FLAG_ACTIVE | PARTICLE_FLAG_STARTED | PARTICLE_FLAG_RESTARTED | (FRAME.cycle << PARTICLE_FRAME_SHIFT)) : 0;
 			restart_position = true;
 			restart_rotation_scale = true;
 			restart_velocity = true;

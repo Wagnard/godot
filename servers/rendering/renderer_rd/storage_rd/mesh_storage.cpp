@@ -1174,6 +1174,12 @@ void MeshStorage::_mesh_instance_remove_surface(MeshInstance *mi, int p_surface)
 void MeshStorage::mesh_instance_check_for_update(RID p_mesh_instance) {
 	MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
 
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (mi->checked_frame != frame) { // Several views and shadows ask for it in one frame.
+		mi->previous_checked_frame = mi->checked_frame;
+		mi->checked_frame = frame;
+	}
+
 	bool needs_update = mi->dirty;
 
 	if (mi->weights_dirty && !mi->weight_update_list.in_list()) {
@@ -1234,9 +1240,10 @@ void MeshStorage::update_mesh_instances() {
 
 			mi->surfaces[i].previous_buffer = mi->surfaces[i].current_buffer;
 
-			if (uses_motion_vectors && mi->surfaces[i].last_change && (frame - mi->surfaces[i].last_change) <= 2) {
-				// Use a 2-frame tolerance so that stepped skeletal animations have correct motion vectors
-				// (stepped animation is common for distant NPCs).
+			if (uses_motion_vectors && mi->surfaces[i].last_change && mi->previous_checked_frame && (frame - mi->previous_checked_frame) <= 2) {
+				// The mesh was drawn until now as this buffer has it, whatever the age of that pose: an animation stepped less
+				// often than the frames (distant NPCs, animations in physics steps on a fast display) moves from it. A mesh
+				// back after being out of every view moves from nowhere. 2 frames: for a viewport drawn every other frame.
 				uint32_t new_buffer_index = mi->surfaces[i].current_buffer ^ 1;
 
 				if (mi->surfaces[i].uniform_set[new_buffer_index].is_null()) {
@@ -1811,9 +1818,12 @@ void MeshStorage::_multimesh_make_local_from(MultiMesh *multimesh, const uint8_t
 	memset(multimesh->data_cache_dirty_regions, 0, data_cache_dirty_region_count * sizeof(bool));
 	multimesh->data_cache_dirty_region_count = 0;
 
+	// The two halves read back may differ anywhere: the buffer was written whole, one half at a time.
+	const bool halves_differ = multimesh->motion_vectors_enabled && p_data;
 	multimesh->previous_data_cache_dirty_regions = memnew_arr(bool, data_cache_dirty_region_count);
-	memset(multimesh->previous_data_cache_dirty_regions, 0, data_cache_dirty_region_count * sizeof(bool));
-	multimesh->previous_data_cache_dirty_region_count = 0;
+	memset(multimesh->previous_data_cache_dirty_regions, halves_differ ? 1 : 0, data_cache_dirty_region_count * sizeof(bool));
+	multimesh->previous_data_cache_dirty_region_count = halves_differ ? data_cache_dirty_region_count : 0;
+	multimesh->uploaded_region_count = data_cache_dirty_region_count;
 }
 
 const float *MeshStorage::multimesh_get_local_data_ptr_async(RID p_multimesh) {
@@ -1875,16 +1885,23 @@ void MeshStorage::_multimesh_update_motion_vectors_data_cache(MultiMesh *multime
 			uint8_t *data = (uint8_t *)multimesh->data_cache.ptrw();
 			uint32_t current_ofs = multimesh->motion_vectors_current_offset * multimesh->stride_cache * sizeof(float);
 			uint32_t previous_ofs = multimesh->motion_vectors_previous_offset * multimesh->stride_cache * sizeof(float);
-			uint32_t visible_instances = multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
-			uint32_t visible_region_count = visible_instances == 0 ? 0 : Math::division_round_up(visible_instances, (uint32_t)MULTIMESH_DIRTY_REGION_SIZE);
+			uint32_t region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
 			uint32_t region_size = multimesh->stride_cache * MULTIMESH_DIRTY_REGION_SIZE * sizeof(float);
 			uint32_t size = multimesh->stride_cache * (uint32_t)multimesh->instances * (uint32_t)sizeof(float);
-			for (uint32_t i = 0; i < visible_region_count; i++) {
+			// Hidden instances included: this half is what instance_get_transform() reads, and what is drawn once they are shown.
+			for (uint32_t i = 0; i < region_count; i++) {
 				if (multimesh->previous_data_cache_dirty_regions[i]) {
 					uint32_t offset = i * region_size;
 					memcpy(data + current_ofs + offset, data + previous_ofs + offset, MIN(region_size, size - offset));
+					multimesh->previous_data_cache_dirty_regions[i] = false;
+					// The halves are equal now, but not in the buffer.
+					if (!multimesh->data_cache_dirty_regions[i]) {
+						multimesh->data_cache_dirty_regions[i] = true;
+						multimesh->data_cache_dirty_region_count++;
+					}
 				}
 			}
+			multimesh->previous_data_cache_dirty_region_count = 0;
 		}
 	}
 }
@@ -1902,6 +1919,10 @@ void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool 
 	if (!multimesh->data_cache_dirty_regions[region_index]) {
 		multimesh->data_cache_dirty_regions[region_index] = true;
 		multimesh->data_cache_dirty_region_count++;
+	}
+	if (multimesh->motion_vectors_enabled && !multimesh->previous_data_cache_dirty_regions[region_index]) {
+		multimesh->previous_data_cache_dirty_regions[region_index] = true;
+		multimesh->previous_data_cache_dirty_region_count++;
 	}
 
 	if (p_aabb) {
@@ -1923,6 +1944,10 @@ void MeshStorage::_multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, b
 			if (!multimesh->data_cache_dirty_regions[i]) {
 				multimesh->data_cache_dirty_regions[i] = true;
 				multimesh->data_cache_dirty_region_count++;
+			}
+			if (multimesh->motion_vectors_enabled && !multimesh->previous_data_cache_dirty_regions[i]) {
+				multimesh->previous_data_cache_dirty_regions[i] = true;
+				multimesh->previous_data_cache_dirty_region_count++;
 			}
 		}
 	}
@@ -2288,6 +2313,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		multimesh->previous_data_cache_dirty_regions = memnew_arr(bool, region_count);
 		memset(multimesh->previous_data_cache_dirty_regions, 0, region_count * sizeof(bool));
 		multimesh->previous_data_cache_dirty_region_count = 0;
+		multimesh->uploaded_region_count = region_count;
 	}
 
 	if (multimesh->data_cache.is_empty()) {
@@ -2364,12 +2390,8 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 	}
 
 	if (multimesh->data_cache.size()) {
-		// There is a data cache, but we may need to update some sections.
+		// There is a data cache: _update_dirty_multimeshes() uploads the regions this shows.
 		_multimesh_mark_all_dirty(multimesh, false, true);
-		int start = multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
-		for (int i = start; i < p_visible; i++) {
-			_multimesh_mark_dirty(multimesh, i, true);
-		}
 	}
 
 	multimesh->visible_instances = p_visible;
@@ -2435,23 +2457,47 @@ void MeshStorage::_update_dirty_multimeshes() {
 			uint32_t buffer_offset = multimesh->motion_vectors_current_offset * multimesh->stride_cache;
 			const float *data = multimesh->data_cache.ptr() + buffer_offset;
 
-			uint32_t total_dirty_regions = multimesh->data_cache_dirty_region_count + multimesh->previous_data_cache_dirty_region_count;
-			if (multimesh->data_cache_dirty_region_count != 0) {
-				// The previous frame's regions alone are uploaded again unchanged.
+			const uint32_t visible_region_count = visible_instances == 0 ? 0 : Math::division_round_up(visible_instances, (uint32_t)MULTIMESH_DIRTY_REGION_SIZE);
+			const uint32_t region_size = multimesh->stride_cache * MULTIMESH_DIRTY_REGION_SIZE * sizeof(float);
+
+			uint32_t total_dirty_regions = multimesh->data_cache_dirty_region_count;
+			const bool regions_shown = multimesh->uploaded_region_count < visible_region_count;
+			if (total_dirty_regions != 0 || regions_shown) {
 				multimesh->data_change_version++;
 			}
+
+			if (regions_shown) {
+				// Regions that were hidden: the buffer missed what changed meanwhile, in both halves. They were not drawn in the
+				// previous frame, so they have no motion.
+				const uint32_t shown_from = multimesh->uploaded_region_count * region_size;
+				const uint32_t shown_to = MIN(visible_region_count * region_size, multimesh->instances * (uint32_t)multimesh->stride_cache * (uint32_t)sizeof(float));
+				const uint8_t *shown_data = (const uint8_t *)data + shown_from;
+				RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data);
+				if (multimesh->motion_vectors_enabled) {
+					const uint32_t other_offset = (multimesh->instances - multimesh->motion_vectors_current_offset) * multimesh->stride_cache;
+					RD::get_singleton()->buffer_update(multimesh->buffer, other_offset * sizeof(float) + shown_from, shown_to - shown_from, shown_data);
+				}
+				for (uint32_t i = multimesh->uploaded_region_count; i < visible_region_count; i++) {
+					if (multimesh->data_cache_dirty_regions[i]) {
+						multimesh->data_cache_dirty_regions[i] = false;
+						multimesh->data_cache_dirty_region_count--;
+					}
+				}
+				total_dirty_regions = multimesh->data_cache_dirty_region_count;
+			}
+			// The hidden regions are not kept up to date below.
+			multimesh->uploaded_region_count = visible_region_count;
+
 			if (total_dirty_regions != 0) {
 				uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, (int)MULTIMESH_DIRTY_REGION_SIZE);
-				uint32_t visible_region_count = visible_instances == 0 ? 0 : Math::division_round_up(visible_instances, (uint32_t)MULTIMESH_DIRTY_REGION_SIZE);
 
-				uint32_t region_size = multimesh->stride_cache * MULTIMESH_DIRTY_REGION_SIZE * sizeof(float);
 				if (total_dirty_regions > 32 || total_dirty_regions > visible_region_count / 2) {
 					//if there too many dirty regions, or represent the majority of regions, just copy all, else transfer cost piles up too much
 					RD::get_singleton()->buffer_update(multimesh->buffer, buffer_offset * sizeof(float), MIN(visible_region_count * region_size, multimesh->instances * (uint32_t)multimesh->stride_cache * (uint32_t)sizeof(float)), data);
 				} else {
 					//not that many regions? update them all
 					for (uint32_t i = 0; i < visible_region_count; i++) {
-						if (multimesh->data_cache_dirty_regions[i] || multimesh->previous_data_cache_dirty_regions[i]) {
+						if (multimesh->data_cache_dirty_regions[i]) {
 							uint32_t offset = i * region_size;
 							uint32_t size = multimesh->stride_cache * (uint32_t)multimesh->instances * (uint32_t)sizeof(float);
 							uint32_t region_start_index = multimesh->stride_cache * MULTIMESH_DIRTY_REGION_SIZE * i;
@@ -2460,10 +2506,7 @@ void MeshStorage::_update_dirty_multimeshes() {
 					}
 				}
 
-				memcpy(multimesh->previous_data_cache_dirty_regions, multimesh->data_cache_dirty_regions, data_cache_dirty_region_count * sizeof(bool));
 				memset(multimesh->data_cache_dirty_regions, 0, data_cache_dirty_region_count * sizeof(bool));
-
-				multimesh->previous_data_cache_dirty_region_count = multimesh->data_cache_dirty_region_count;
 				multimesh->data_cache_dirty_region_count = 0;
 			}
 

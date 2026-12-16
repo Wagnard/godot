@@ -208,6 +208,9 @@ private:
 		uint64_t skeleton_version = 0;
 		bool dirty = false;
 		bool weights_dirty = false;
+		// The frame that last asked for it (mesh_instance_check_for_update()) and the one before.
+		uint64_t checked_frame = 0;
+		uint64_t previous_checked_frame = 0;
 		SelfList<MeshInstance> weight_update_list;
 		SelfList<MeshInstance> array_update_list;
 		Transform2D canvas_item_transform_2d;
@@ -255,10 +258,14 @@ private:
 		Vector<float> data_cache; //used if individual setting is used
 		uint64_t gpu_data_version = 0; // Bumped when the buffer changes while there is no data_cache.
 		bool local_data_requested = false; // An asynchronous copy of the buffer into data_cache is on its way.
+		// Regions of the current half of data_cache still to upload.
 		bool *data_cache_dirty_regions = nullptr;
 		uint32_t data_cache_dirty_region_count = 0;
+		// With motion vectors, regions whose two halves differ: the next swap copies them into the half that becomes current.
 		bool *previous_data_cache_dirty_regions = nullptr;
 		uint32_t previous_data_cache_dirty_region_count = 0;
+		// Regions the buffer holds the data of; the ones after them were hidden when they last changed.
+		uint32_t uploaded_region_count = 0;
 
 		RID buffer; //storage buffer
 		RID uniform_set_3d;

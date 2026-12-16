@@ -239,6 +239,7 @@ private:
 		uint32_t instance_motion_vectors_previous_offset = 0;
 		uint64_t instance_motion_vectors_last_change = -1;
 		bool instance_motion_vectors_enabled = false;
+		bool processed_since_copy = false; // Particles were processed since they were last copied to the instance buffer.
 
 		bool clear = true;
 
@@ -272,6 +273,8 @@ private:
 		}
 	};
 
+	static bool _particles_copy_depends_on_view(const Particles *p_particles);
+	void _particles_swap_motion_vectors_offsets(Particles *p_particles);
 	void _particles_process(Particles *p_particles, double p_delta);
 	void _particles_allocate_emission_buffer(Particles *particles);
 	void _particles_ensure_unused_emission_buffer(Particles *particles);
@@ -290,6 +293,9 @@ private:
 			uint32_t sub_emitter_mode;
 			uint32_t can_emit;
 			uint32_t trail_pass;
+
+			uint32_t first_step;
+			uint32_t pad[3];
 		};
 
 		ParticlesShaderRD shader;
@@ -319,14 +325,15 @@ private:
 			struct {
 				uint32_t order_by_lifetime : 1;
 				uint32_t copy_mode_2d : 1;
+				uint32_t processed : 1;
 			};
 
 			float inv_emission_transform[12];
 
 			uint32_t align_src;
 			uint32_t align_axis;
-			uint32_t pad1;
-			uint32_t pad2;
+			uint32_t motion_vectors_previous_offset;
+			uint32_t pad;
 		};
 
 		enum {

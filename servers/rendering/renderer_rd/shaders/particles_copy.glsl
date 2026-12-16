@@ -9,6 +9,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define PARTICLE_FLAG_ACTIVE uint(1)
 #define PARTICLE_FLAG_STARTED uint(2)
 #define PARTICLE_FLAG_TRAILED uint(4)
+#define PARTICLE_FLAG_RESTARTED uint(8)
 
 struct ParticleData {
 	mat4 xform;
@@ -47,6 +48,7 @@ trail_bind_poses;
 
 #define PARAMS_FLAG_ORDER_BY_LIFETIME 1
 #define PARAMS_FLAG_COPY_MODE_2D 2
+#define PARAMS_FLAG_PROCESSED 4 // Particles were processed since the last copy: PARTICLE_FLAG_RESTARTED speaks of this one.
 
 layout(push_constant, std430) uniform Params {
 	vec3 sort_direction;
@@ -69,8 +71,8 @@ layout(push_constant, std430) uniform Params {
 
 	uint align_channel_filter;
 	uint align_axis;
-	uint pad1;
-	uint pad2;
+	uint motion_vectors_previous_offset;
+	uint pad;
 }
 params;
 
@@ -89,6 +91,29 @@ params;
 #define ALIGN_AXIS_X 0
 #define ALIGN_AXIS_Y 1
 #define ALIGN_AXIS_Z 2
+
+#ifdef MODE_FILL_INSTANCES
+
+void write_instance(uint instance_index, uint particle, mat4 txform) {
+	if (bool(params.flags & PARAMS_FLAG_COPY_MODE_2D)) {
+		uint write_offset = instance_index * (2 + 1 + 1); //xform + color + custom
+
+		instances.data[write_offset + 0] = txform[0];
+		instances.data[write_offset + 1] = txform[1];
+		instances.data[write_offset + 2] = particles.data[particle].color;
+		instances.data[write_offset + 3] = particles.data[particle].custom;
+	} else {
+		uint write_offset = instance_index * (3 + 1 + 1); //xform + color + custom
+
+		instances.data[write_offset + 0] = txform[0];
+		instances.data[write_offset + 1] = txform[1];
+		instances.data[write_offset + 2] = txform[2];
+		instances.data[write_offset + 3] = particles.data[particle].color;
+		instances.data[write_offset + 4] = particles.data[particle].custom;
+	}
+}
+
+#endif // MODE_FILL_INSTANCES
 
 void main() {
 #ifdef MODE_FILL_SORT_BUFFER
@@ -332,22 +357,12 @@ void main() {
 	}
 	txform = transpose(txform);
 
-	uint instance_index = gl_GlobalInvocationID.x + params.motion_vectors_current_offset;
-	if (bool(params.flags & PARAMS_FLAG_COPY_MODE_2D)) {
-		uint write_offset = instance_index * (2 + 1 + 1); //xform + color + custom
+	write_instance(gl_GlobalInvocationID.x + params.motion_vectors_current_offset, particle, txform);
 
-		instances.data[write_offset + 0] = txform[0];
-		instances.data[write_offset + 1] = txform[1];
-		instances.data[write_offset + 2] = particles.data[particle].color;
-		instances.data[write_offset + 3] = particles.data[particle].custom;
-	} else {
-		uint write_offset = instance_index * (3 + 1 + 1); //xform + color + custom
-
-		instances.data[write_offset + 0] = txform[0];
-		instances.data[write_offset + 1] = txform[1];
-		instances.data[write_offset + 2] = txform[2];
-		instances.data[write_offset + 3] = particles.data[particle].color;
-		instances.data[write_offset + 4] = particles.data[particle].custom;
+	// A particle that restarted has no previous place: its slot held another one, whose last place (or, unused, infinity) gave it a
+	// motion across the screen. It starts still. A trail restarts with its first segment.
+	if (params.motion_vectors_previous_offset != params.motion_vectors_current_offset && bool(params.flags & PARAMS_FLAG_PROCESSED) && bool(particles.data[particle - particle % params.trail_size].flags & PARTICLE_FLAG_RESTARTED)) {
+		write_instance(gl_GlobalInvocationID.x + params.motion_vectors_previous_offset, particle, txform);
 	}
 
 #endif

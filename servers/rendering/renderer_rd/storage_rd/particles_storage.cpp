@@ -1135,7 +1135,7 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 		}
 	}
 
-	ParticlesShader::PushConstant push_constant;
+	ParticlesShader::PushConstant push_constant = {};
 
 	int process_amount = p_particles->amount;
 
@@ -1149,6 +1149,8 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 	push_constant.use_fractional_delta = p_particles->fractional_delta;
 	push_constant.sub_emitter_mode = !p_particles->emitting && p_particles->emission_buffer && (p_particles->emission_buffer->particle_count > 0 || p_particles->force_sub_emit);
 	push_constant.trail_pass = false;
+	push_constant.first_step = !p_particles->processed_since_copy;
+	p_particles->processed_since_copy = true;
 
 	p_particles->force_sub_emit = false; //reset
 
@@ -1236,6 +1238,32 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 	RD::get_singleton()->compute_list_end();
 }
 
+// Whether the instances are copied by particles_set_view_axis(), once the camera is known, instead of update_particles().
+bool ParticlesStorage::_particles_copy_depends_on_view(const Particles *p_particles) {
+	return p_particles->draw_order == RSE::PARTICLES_DRAW_ORDER_VIEW_DEPTH || p_particles->transform_align == RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD || p_particles->transform_align == RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY || p_particles->transform_align == RSE::PARTICLES_TRANSFORM_ALIGN_LOCAL_BILLBOARD;
+}
+
+// Swaps the halves of the instance buffer for motion vectors, right before the frame's first copy into it: the threaded cull queues
+// particles_set_view_axis() after the draw, and halves swapped before it would show their motion reversed. Motion vectors can
+// only be used when the draw order keeps the indices consistent across frames.
+void ParticlesStorage::_particles_swap_motion_vectors_offsets(Particles *p_particles) {
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (p_particles->instance_motion_vectors_last_change == frame) {
+		return; // Another view of the same frame.
+	}
+	const bool uses_motion_vectors = RSG::viewport->get_num_viewports_with_motion_vectors() > 0 || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
+	const bool index_draw_order = p_particles->draw_order == RSE::ParticlesDrawOrder::PARTICLES_DRAW_ORDER_INDEX;
+	p_particles->instance_motion_vectors_previous_offset = p_particles->instance_motion_vectors_current_offset;
+	if (uses_motion_vectors && index_draw_order && p_particles->instance_motion_vectors_enabled && (frame - p_particles->instance_motion_vectors_last_change) == 1) {
+		int total_amount = p_particles->amount;
+		if (p_particles->trails_enabled && p_particles->trail_bind_poses.size() > 1) {
+			total_amount *= p_particles->trail_bind_poses.size();
+		}
+		p_particles->instance_motion_vectors_current_offset = total_amount - p_particles->instance_motion_vectors_current_offset;
+	}
+	p_particles->instance_motion_vectors_last_change = frame;
+}
+
 void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p_axis, const Vector3 &p_up_axis) {
 	Particles *particles = particles_owner.get_or_null(p_particles);
 	// Not an error: the scene cull queues this call, so the particles may have been freed before it runs.
@@ -1243,7 +1271,7 @@ void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p
 		return;
 	}
 
-	if (particles->draw_order != RSE::PARTICLES_DRAW_ORDER_VIEW_DEPTH && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_LOCAL_BILLBOARD) {
+	if (!_particles_copy_depends_on_view(particles)) {
 		return;
 	}
 
@@ -1277,7 +1305,9 @@ void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p
 		}
 	}
 
-	ParticlesShader::CopyPushConstant copy_push_constant;
+	_particles_swap_motion_vectors_offsets(particles);
+
+	ParticlesShader::CopyPushConstant copy_push_constant = {};
 
 	if (particles->trails_enabled && particles->trail_bind_poses.size() > 1) {
 		int fixed_fps = 60.0;
@@ -1298,6 +1328,9 @@ void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p
 	copy_push_constant.lifetime_split = (MIN(int(particles->amount * particles->phase), particles->amount - 1) + 1) % particles->amount;
 	copy_push_constant.lifetime_reverse = particles->draw_order == RSE::PARTICLES_DRAW_ORDER_REVERSE_LIFETIME;
 	copy_push_constant.motion_vectors_current_offset = particles->instance_motion_vectors_current_offset;
+	copy_push_constant.motion_vectors_previous_offset = particles->instance_motion_vectors_previous_offset;
+	copy_push_constant.processed = particles->processed_since_copy;
+	particles->processed_since_copy = false;
 
 	copy_push_constant.frame_remainder = particles->interpolate ? particles->frame_remainder : 0.0;
 	copy_push_constant.total_particles = particles->amount;
@@ -1320,7 +1353,6 @@ void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p
 	copy_push_constant.align_mode = particles->transform_align;
 	copy_push_constant.align_src = particles->transform_align_src;
 	copy_push_constant.align_axis = uint32_t(particles->transform_align_axis);
-	copy_push_constant.pad2 = uint32_t(0);
 
 	if (do_sort) {
 		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -1479,8 +1511,6 @@ void ParticlesStorage::update_particles() {
 	}
 
 	RENDER_TIMESTAMP("Update GPUParticles");
-	uint32_t frame = RSG::rasterizer->get_frame_number();
-	bool uses_motion_vectors = RSG::viewport->get_num_viewports_with_motion_vectors() > 0 || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
 	while (particle_update_list.first()) {
 		//use transform feedback to process particles
 
@@ -1665,19 +1695,12 @@ void ParticlesStorage::update_particles() {
 			total_amount *= particles->trail_bind_poses.size();
 		}
 
-		// Swap offsets for motion vectors. Motion vectors can only be used when the draw order keeps the indices consistent across frames.
-		bool index_draw_order = particles->draw_order == RSE::ParticlesDrawOrder::PARTICLES_DRAW_ORDER_INDEX;
-		particles->instance_motion_vectors_previous_offset = particles->instance_motion_vectors_current_offset;
-		if (uses_motion_vectors && index_draw_order && particles->instance_motion_vectors_enabled && (frame - particles->instance_motion_vectors_last_change) == 1) {
-			particles->instance_motion_vectors_current_offset = total_amount - particles->instance_motion_vectors_current_offset;
-		}
-
-		particles->instance_motion_vectors_last_change = frame;
-
 		// Copy particles to instance buffer.
-		if (particles->draw_order != RSE::PARTICLES_DRAW_ORDER_VIEW_DEPTH && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY && particles->transform_align != RSE::PARTICLES_TRANSFORM_ALIGN_LOCAL_BILLBOARD) {
+		if (!_particles_copy_depends_on_view(particles)) {
 			//does not need view dependent operation, do copy here
-			ParticlesShader::CopyPushConstant copy_push_constant;
+			_particles_swap_motion_vectors_offsets(particles);
+
+			ParticlesShader::CopyPushConstant copy_push_constant = {};
 
 			// Affect 2D only.
 			if (particles->use_local_coords) {
@@ -1740,6 +1763,9 @@ void ParticlesStorage::update_particles() {
 			copy_push_constant.lifetime_split = (MIN(int(particles->amount * particles->phase), particles->amount - 1) + 1) % particles->amount;
 			copy_push_constant.lifetime_reverse = particles->draw_order == RSE::PARTICLES_DRAW_ORDER_REVERSE_LIFETIME;
 			copy_push_constant.motion_vectors_current_offset = particles->instance_motion_vectors_current_offset;
+			copy_push_constant.motion_vectors_previous_offset = particles->instance_motion_vectors_previous_offset;
+			copy_push_constant.processed = particles->processed_since_copy;
+			particles->processed_since_copy = false;
 
 			RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 			copy_push_constant.copy_mode_2d = particles->mode == RSE::PARTICLES_MODE_2D ? 1 : 0;
