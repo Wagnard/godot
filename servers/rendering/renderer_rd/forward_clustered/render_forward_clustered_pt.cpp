@@ -955,8 +955,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// DLSS RR's color before transparency guide: what the transparent pass is about to draw over. And its diffuse albedo
 	// where the camera rays missed: the background as drawn.
 	if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
-		raytracing->dlss_rr_write_background_albedo(p_render_data);
-		copy_effects->copy_to_rect(rb->get_internal_texture(), raytracing->dlss_rr_get_color_before_transparency(rb.ptr()), Rect2i(Point2i(), rb->get_internal_size()));
+		raytracing->dlss_rr_write_guides_before_transparency(p_render_data);
 	}
 
 	// Where raster makes the transparent pass' set (see setup_transparent_pass_sets()).
@@ -993,7 +992,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				// for that background's lighting. Their material pass (as SDFGI's: albedo, view normal, roughness, metallic,
 				// view depth) keeps the nearest card in a depth buffer of its own: it cuts out nothing, and must not write the
 				// scene's. PTRasterizedGuides then writes what the raygen would, where that card's depth is the scene's (their
-				// depth pass, before the sky, cut the cards out). After dlss_rr_write_background_albedo(), which writes the
+				// depth pass, before the sky, cut the cards out). After dlss_rr_write_guides_before_transparency(), which writes the
 				// background's albedo from the color where the camera rays missed: a card in front of the sky is drawn there.
 				if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr()) && _rr_rasterized_guides_enabled()) {
 					RENDER_TIMESTAMP("Rasterized Cards RR Guides");

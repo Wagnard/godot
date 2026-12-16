@@ -8589,7 +8589,7 @@ void RenderRaytracing::apply_volumetric_fog(const RenderDataRD *p_render_data, b
 	rd->compute_list_end();
 }
 
-void RenderRaytracing::dlss_rr_write_background_albedo(const RenderDataRD *p_render_data) {
+void RenderRaytracing::dlss_rr_write_guides_before_transparency(const RenderDataRD *p_render_data) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 	if (!dlss_rr_has_buffers(rb.ptr()) || !rt_has_depth_texture(rb.ptr())) {
@@ -8606,11 +8606,12 @@ void RenderRaytracing::dlss_rr_write_background_albedo(const RenderDataRD *p_ren
 	// are that surface's, its albedo included.
 	RD::Uniform depth(RD::UNIFORM_TYPE_IMAGE, 1, dlss_rr_get_depth(rb.ptr()));
 	RD::Uniform albedo(RD::UNIFORM_TYPE_IMAGE, 2, dlss_rr_get_diffuse_albedo(rb.ptr()));
+	RD::Uniform color_before_transparency(RD::UNIFORM_TYPE_IMAGE, 3, dlss_rr_get_color_before_transparency(rb.ptr()));
 
 	RD *rd = RD::get_singleton();
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(compute_list, sky_guide_shader.pipeline);
-	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(sky_guide_shader.version_shader, 0, color, depth, albedo), 0);
+	rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(sky_guide_shader.version_shader, 0, color, depth, albedo, color_before_transparency), 0);
 	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SkyGuideShader::PushConstant));
 	rd->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
 	rd->compute_list_end();

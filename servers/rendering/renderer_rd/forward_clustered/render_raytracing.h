@@ -1231,7 +1231,8 @@ private:
 		RID debug_pipeline;
 	} volumetric_fog_shader;
 
-	// DLSS Ray Reconstruction's diffuse albedo where the camera rays missed, from the drawn background.
+	// DLSS Ray Reconstruction's guides taken from the color before the transparent pass: that color, and the diffuse albedo
+	// where the camera rays missed, from the drawn background.
 	struct SkyGuideShader {
 		struct PushConstant {
 			int32_t size[2];
@@ -1620,7 +1621,7 @@ public:
 	// the reactive alpha of the layers it peeled (1 without), and the hit is opaque (alpha 1) otherwise.
 	void copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier);
 	void apply_volumetric_fog(const RenderDataRD *p_render_data, bool p_legacy_blending);
-	void dlss_rr_write_background_albedo(const RenderDataRD *p_render_data);
+	void dlss_rr_write_guides_before_transparency(const RenderDataRD *p_render_data);
 	void free_viewport_state(RenderSceneBuffersRD *p_render_buffers);
 
 	// Raytracing output textures (stored on the render buffers via named scopes).
