@@ -62,8 +62,9 @@ private:
 	Mutex compiled_queue_mutex;
 	RBSet<uint32_t> compilation_set;
 	// The pool frees a task only when its ID is waited for, and a task may still use this object after it published its
-	// pipeline: an ID stays in one of these two until its task is over (_add_new_pipelines_to_map(), clear_pipelines()) or
-	// wait_for_pipeline() takes it to wait for it. The tasks whose pipeline is in hash_map are in published_tasks.
+	// pipeline: an ID stays in one of these two until its task is over (_add_new_pipelines_to_map(), clear_pipelines()). Who
+	// waits for a pipeline never takes it: another thread may wait for the same one. The tasks whose pipeline is in hash_map
+	// are in published_tasks.
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	LocalVector<WorkerThreadPool::TaskID> published_tasks;
 	uint32_t unfinished_tasks = 0; // Those that may still use this object, whoever waits for them.
@@ -118,39 +119,26 @@ private:
 	}
 
 	// Compiles a submitted pipeline here if its task hasn't started yet, else waits for the running compilation.
-	// Without a key, a task not started yet is waited for instead. Returns false if the pipeline was never submitted.
-	bool _wait_for_compilation(uint32_t p_key_hash, const Key *p_key) {
-		WorkerThreadPool::TaskID task_id_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+	// Returns false if the pipeline was never submitted.
+	bool _wait_for_compilation(const Key &p_key, uint32_t p_key_hash) {
 		{
 			MutexLock local_lock(local_mutex);
 			if (!compilation_set.has(p_key_hash)) {
 				return false;
 			}
 
-			if (!started_compilations.has(p_key_hash)) {
-				if (p_key != nullptr) {
-					started_compilations.insert(p_key_hash);
-					running_compilations.insert(p_key_hash);
-				} else {
-					HashMap<uint32_t, WorkerThreadPool::TaskID>::Iterator task_it = compilation_tasks.find(p_key_hash);
-					if (task_it != compilation_tasks.end()) {
-						task_id_to_wait = task_it->value;
-						compilation_tasks.remove(task_it);
-					}
-				}
-			} else {
+			if (started_compilations.has(p_key_hash)) {
 				while (running_compilations.has(p_key_hash)) {
 					compilations_condition.wait(local_lock);
 				}
 				return true;
 			}
+
+			started_compilations.insert(p_key_hash);
+			running_compilations.insert(p_key_hash);
 		}
 
-		if (p_key != nullptr) {
-			_compile_and_finish(*p_key, p_key_hash);
-		} else if (task_id_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
-			_wait_for_task(task_id_to_wait);
-		}
+		_compile_and_finish(p_key, p_key_hash);
 		return true;
 	}
 
@@ -226,7 +214,7 @@ private:
 			_wait_for_task(task_id);
 		}
 
-		// The tasks other threads took the ID of (wait_for_pipeline()) and the compilations that run in other threads.
+		// The tasks whose ID another call took, or that the pool refused to wait for, and the compilations that run in other threads.
 		MutexLock local_lock(local_mutex);
 		while (unfinished_tasks > 0 || !running_compilations.is_empty()) {
 			compilations_condition.wait(local_lock);
@@ -321,8 +309,9 @@ public:
 		compilation_tasks.insert(p_key_hash, task_id);
 	}
 
-	void wait_for_pipeline(uint32_t p_key_hash) {
-		_wait_for_compilation(p_key_hash, nullptr);
+	// For a pipeline given to compile_pipeline(): returns once it is compiled, by this thread if its task has not started yet.
+	void wait_for_pipeline(const Key &p_key, uint32_t p_key_hash) {
+		_wait_for_compilation(p_key, p_key_hash);
 	}
 
 	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
@@ -344,7 +333,7 @@ public:
 			return RID();
 		}
 
-		if (!_wait_for_compilation(p_key_hash, &p_key)) {
+		if (!_wait_for_compilation(p_key, p_key_hash)) {
 			return RID(); // Refused, not failed: a later call compiles it.
 		}
 		_add_new_pipelines_to_map();
