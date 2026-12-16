@@ -1501,9 +1501,14 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifndef USE_SHADOW_TO_OPACITY
 
+	// The material pass seen from a camera (VoxelGI's dynamic objects, DLSS-RR's guides of the rasterized cards) tests the depth:
+	// a hole must not hide what is behind it. Over UV2 (the lightmapper) every texel keeps its material, with an alpha of 0.
 #ifdef ALPHA_SCISSOR_USED
 #ifdef MODE_RENDER_MATERIAL
 	if (alpha < alpha_scissor_threshold) {
+		if (!bool(scene_data.flags & SCENE_DATA_FLAGS_USE_UV2_MATERIAL)) {
+			discard;
+		}
 		alpha = 0.0;
 	} else {
 		alpha = 1.0;
@@ -1561,6 +1566,9 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 object_pos = (inverse(read_model_matrix) * inv_view_matrix * vec4(vertex, 1.0)).xyz;
 #ifdef MODE_RENDER_MATERIAL
 	if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
+		if (!bool(scene_data.flags & SCENE_DATA_FLAGS_USE_UV2_MATERIAL)) {
+			discard;
+		}
 		alpha = 0.0;
 	} else {
 		alpha = 1.0;

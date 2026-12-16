@@ -1012,9 +1012,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			if (rasterized_count > 0) {
 				// DLSS-RR's guides where the cards are: the path tracer wrote those of what is behind them, and RR took a card
 				// for that background's lighting. Their material pass (as SDFGI's: albedo, view normal, roughness, metallic,
-				// view depth) keeps the nearest card in a depth buffer of its own: it cuts out nothing, and must not write the
-				// scene's. PTRasterizedGuides then writes what the raygen would, where that card's depth is the scene's (their
-				// depth pass, before the sky, cut the cards out). After dlss_rr_write_guides_before_transparency(), which writes the
+				// view depth) keeps the nearest card, cut out, in a depth buffer of its own: it must not write the scene's.
+				// PTRasterizedGuides then writes what the raygen would, where that card's depth is the scene's (their depth pass,
+				// before the sky). After dlss_rr_write_guides_before_transparency(), which writes the
 				// background's albedo from the color where the camera rays missed: a card in front of the sky is drawn there.
 				if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr()) && _rr_rasterized_guides_enabled()) {
 					RENDER_TIMESTAMP("Rasterized Cards RR Guides");
