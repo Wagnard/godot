@@ -1657,19 +1657,17 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 		driver->buffer_unmap(p_buffer->driver_id);
 	} else {
 		// Otherwise, use a transfer worker.
-		uint32_t transfer_worker_offset;
-		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
+		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align);
+		uint32_t transfer_worker_offset = 0;
+		uint8_t *data_ptr = nullptr;
+		Error err = _reserve_transfer_worker_staging(transfer_worker, p_data.size(), p_required_align, transfer_worker_offset, p_buffer->transfer_worker_operation, data_ptr);
+		if (unlikely(err != OK)) {
+			_release_transfer_worker(transfer_worker);
+			return err;
+		}
 		p_buffer->transfer_worker_index = transfer_worker->index;
 
-		{
-			MutexLock lock(transfer_worker->operations_mutex);
-			p_buffer->transfer_worker_operation = ++transfer_worker->operations_counter;
-		}
-
 		// Copy to the worker's staging buffer.
-		uint8_t *data_ptr = driver->buffer_map(transfer_worker->staging_buffer);
-		ERR_FAIL_NULL_V(data_ptr, ERR_CANT_CREATE);
-
 		memcpy(data_ptr + transfer_worker_offset, p_data.ptr(), p_data.size());
 		driver->buffer_unmap(transfer_worker->staging_buffer);
 
@@ -2363,7 +2361,12 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		Error err = _buffer_initialize(&buffer, p_data);
+		if (unlikely(err != OK)) {
+			RDG::resource_tracker_free(buffer.draw_tracker);
+			driver->buffer_free(buffer.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The buffer's data could not be uploaded.");
+		}
 	}
 
 	buffer_memory.add(buffer.size);
@@ -2401,7 +2404,11 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&texture_buffer, p_data);
+		Error err = _buffer_initialize(&texture_buffer, p_data);
+		if (unlikely(err != OK)) {
+			driver->buffer_free(texture_buffer.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The buffer's data could not be uploaded.");
+		}
 	}
 
 	buffer_memory.add(size_bytes);
@@ -2641,24 +2648,63 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 		_texture_make_mutable(&texture, RID());
 	}
 
-	texture_memory.add(driver->texture_get_allocation_size(texture.driver_id));
-
-	RID id = texture_owner.make_rid(texture);
-#ifdef DEV_ENABLED
-	set_resource_name(id, "RID:" + itos(id.get_id()));
-#endif
-
 	if (data.size()) {
 		const bool use_general_in_copy_queues = driver->api_trait_get(RDD::API_TRAIT_USE_GENERAL_IN_COPY_QUEUES);
 		const RDD::TextureLayout dst_layout = use_general_in_copy_queues ? RDD::TEXTURE_LAYOUT_GENERAL : RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL;
-		for (uint32_t i = 0; i < format.array_layers; i++) {
-			_texture_initialize(id, i, data[i], data_mipmaps, dst_layout, immediate_flush);
+
+		// One worker for every layer. The texture only remembers one: the copies made by others were neither submitted nor waited
+		// for at its first use, nor when it was freed.
+		TransferWorker *transfer_worker = _acquire_transfer_worker(data[0].size(), _texture_alignment(&texture));
+		Error err = OK;
+		for (uint32_t i = 0; i < format.array_layers && err == OK; i++) {
+			err = _texture_initialize(&texture, i, data[i], data_mipmaps, dst_layout, transfer_worker);
+		}
+
+		// If the texture does not have a tracker, it means it must be transitioned to the sampling state. Only once every layer is
+		// recorded: this barrier must not outlive a texture that could not be made.
+		if (err == OK && texture.draw_tracker == nullptr && driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
+			RDD::TextureBarrier tb;
+			tb.texture = texture.driver_id;
+			tb.src_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
+			tb.prev_layout = dst_layout;
+			tb.next_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			tb.subresources.aspect = texture.barrier_aspect_flags;
+			tb.subresources.mipmap_count = data_mipmaps;
+			tb.subresources.base_layer = 0;
+			tb.subresources.layer_count = format.array_layers;
+			transfer_worker->texture_barriers.push_back(tb);
+		}
+
+		if (immediate_flush || unlikely(err != OK)) {
+			// After an error, the layers already recorded are copied to a texture about to be freed.
+			if (transfer_worker->recording) {
+				_end_transfer_worker(transfer_worker);
+				_submit_transfer_worker(transfer_worker);
+			}
+			if (transfer_worker->submitted) {
+				_wait_for_transfer_worker(transfer_worker);
+			}
+		}
+
+		_release_transfer_worker(transfer_worker);
+
+		if (unlikely(err != OK)) {
+			RDG::resource_tracker_free(texture.draw_tracker);
+			driver->texture_free(texture.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The texture's data could not be uploaded.");
 		}
 
 		if (texture.draw_tracker != nullptr) {
 			texture.draw_tracker->usage = use_general_in_copy_queues ? RDG::RESOURCE_USAGE_GENERAL : RDG::RESOURCE_USAGE_COPY_TO;
 		}
 	}
+
+	texture_memory.add(driver->texture_get_allocation_size(texture.driver_id));
+
+	RID id = texture_owner.make_rid(texture);
+#ifdef DEV_ENABLED
+	set_resource_name(id, "RID:" + itos(id.get_id()));
+#endif
 
 	return id;
 }
@@ -3001,15 +3047,8 @@ uint32_t RenderingDevice::_texture_alignment(Texture *p_texture) const {
 	return least_common_multiple(alignment, driver->api_trait_get(RDD::API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT));
 }
 
-Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, bool p_immediate_flush) {
-	Texture *texture = texture_owner.get_or_null(p_texture);
-	ERR_FAIL_NULL_V(texture, ERR_INVALID_PARAMETER);
-
-	if (texture->owner != RID()) {
-		p_texture = texture->owner;
-		texture = texture_owner.get_or_null(texture->owner);
-		ERR_FAIL_NULL_V(texture, ERR_BUG); // This is a bug.
-	}
+Error RenderingDevice::_texture_initialize(Texture *p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, TransferWorker *p_transfer_worker) {
+	Texture *texture = p_texture; // Being created: it has no RID yet.
 
 	uint32_t layer_count = _texture_layer_count(texture);
 	ERR_FAIL_COND_V(p_layer >= layer_count, ERR_INVALID_PARAMETER);
@@ -3032,24 +3071,19 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 	// The algorithm operates on two passes, one to figure out the total size the staging buffer will require to allocate and another one where the copy is actually performed.
 	uint32_t staging_worker_offset = 0;
 	uint32_t staging_local_offset = 0;
-	TransferWorker *transfer_worker = nullptr;
+	TransferWorker *transfer_worker = p_transfer_worker;
 	const uint8_t *read_ptr = p_data.ptr();
 	uint8_t *write_ptr = nullptr;
 	for (uint32_t pass = 0; pass < 2; pass++) {
 		const bool copy_pass = (pass == 1);
 		if (copy_pass) {
-			transfer_worker = _acquire_transfer_worker(staging_local_offset, required_align, staging_worker_offset);
+			Error err = _reserve_transfer_worker_staging(transfer_worker, staging_local_offset, required_align, staging_worker_offset, texture->transfer_worker_operation, write_ptr);
+			if (unlikely(err != OK)) {
+				return err;
+			}
 			texture->transfer_worker_index = transfer_worker->index;
 
-			{
-				MutexLock lock(transfer_worker->operations_mutex);
-				texture->transfer_worker_operation = ++transfer_worker->operations_counter;
-			}
-
 			staging_local_offset = 0;
-
-			write_ptr = driver->buffer_map(transfer_worker->staging_buffer);
-			ERR_FAIL_NULL_V(write_ptr, ERR_CANT_CREATE);
 
 			if (driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
 				// Transition the texture to the optimal layout.
@@ -3120,28 +3154,6 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 
 		if (copy_pass) {
 			driver->buffer_unmap(transfer_worker->staging_buffer);
-
-			// If the texture does not have a tracker, it means it must be transitioned to the sampling state.
-			if (texture->draw_tracker == nullptr && driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
-				RDD::TextureBarrier tb;
-				tb.texture = texture->driver_id;
-				tb.src_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
-				tb.prev_layout = p_dst_layout;
-				tb.next_layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-				tb.subresources.aspect = texture->barrier_aspect_flags;
-				tb.subresources.mipmap_count = p_data_mipmaps;
-				tb.subresources.base_layer = p_layer;
-				tb.subresources.layer_count = 1;
-				transfer_worker->texture_barriers.push_back(tb);
-			}
-
-			if (p_immediate_flush) {
-				_end_transfer_worker(transfer_worker);
-				_submit_transfer_worker(transfer_worker);
-				_wait_for_transfer_worker(transfer_worker);
-			}
-
-			_release_transfer_worker(transfer_worker);
 		}
 	}
 
@@ -4947,7 +4959,12 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		Error err = _buffer_initialize(&buffer, p_data);
+		if (unlikely(err != OK)) {
+			RDG::resource_tracker_free(buffer.draw_tracker);
+			driver->buffer_free(buffer.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The buffer's data could not be uploaded.");
+		}
 	}
 
 	buffer_memory.add(buffer.size);
@@ -5169,7 +5186,11 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&index_buffer, p_data);
+		Error err = _buffer_initialize(&index_buffer, p_data);
+		if (unlikely(err != OK)) {
+			driver->buffer_free(index_buffer.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The buffer's data could not be uploaded.");
+		}
 	}
 
 	buffer_memory.add(index_buffer.size);
@@ -5438,7 +5459,12 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		Error err = _buffer_initialize(&buffer, p_data);
+		if (unlikely(err != OK)) {
+			RDG::resource_tracker_free(buffer.draw_tracker);
+			driver->buffer_free(buffer.driver_id);
+			ERR_FAIL_V_MSG(RID(), "The buffer's data could not be uploaded.");
+		}
 	}
 
 	buffer_memory.add(buffer.size);
@@ -8802,7 +8828,7 @@ static uint32_t _get_alignment_offset(uint32_t p_offset, uint32_t p_required_ali
 	return alignment_offset;
 }
 
-RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset) {
+RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align) {
 	// Find the first worker that is not currently executing anything and has enough size for the transfer.
 	// If no workers are available, we make a new one. If we're not allowed to make new ones, we wait until one of them is available.
 	TransferWorker *transfer_worker = nullptr;
@@ -8890,14 +8916,17 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 		}
 	}
 
+	return transfer_worker;
+}
+
+Error RenderingDevice::_reserve_transfer_worker_staging(TransferWorker *p_transfer_worker, uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset, uint64_t &r_operation, uint8_t *&r_staging_ptr) {
+	TransferWorker *transfer_worker = p_transfer_worker;
 	if (transfer_worker->submitted) {
 		// Wait for the worker if the command buffer was submitted but it hasn't finished processing yet.
 		_wait_for_transfer_worker(transfer_worker);
 	}
 
 	uint32_t alignment_offset = _get_alignment_offset(transfer_worker->staging_buffer_size_in_use, p_required_align);
-	transfer_worker->max_transfer_size = MAX(transfer_worker->max_transfer_size, p_transfer_size);
-
 	uint32_t required_size = transfer_worker->staging_buffer_size_in_use + p_transfer_size + alignment_offset;
 	if (required_size > transfer_worker->staging_buffer_size_allocated) {
 		// If there's not enough bytes to use on the staging buffer, we submit everything pending from the worker and wait for the work to be finished.
@@ -8914,17 +8943,26 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 
 		// If the staging buffer can't fit the transfer, we recreate the buffer.
 		const uint32_t expected_buffer_size_minimum = 16 * 1024;
-		uint32_t expected_buffer_size = MAX(transfer_worker->max_transfer_size, expected_buffer_size_minimum);
+		uint32_t expected_buffer_size = MAX(MAX(transfer_worker->max_transfer_size, p_transfer_size), expected_buffer_size_minimum);
 		if (expected_buffer_size > transfer_worker->staging_buffer_size_allocated) {
 			if (transfer_worker->staging_buffer.id != 0) {
 				driver->buffer_free(transfer_worker->staging_buffer);
+				transfer_worker->staging_buffer = RDD::BufferID();
+				transfer_worker->staging_buffer_size_allocated = 0;
 			}
 
 			uint32_t new_staging_buffer_size = Math::next_power_of_2(expected_buffer_size);
-			transfer_worker->staging_buffer_size_allocated = new_staging_buffer_size;
 			transfer_worker->staging_buffer = driver->buffer_create(new_staging_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+			ERR_FAIL_COND_V(!transfer_worker->staging_buffer, ERR_CANT_CREATE);
+			transfer_worker->staging_buffer_size_allocated = new_staging_buffer_size;
 		}
 	}
+
+	r_staging_ptr = driver->buffer_map(transfer_worker->staging_buffer);
+	ERR_FAIL_NULL_V(r_staging_ptr, ERR_CANT_CREATE);
+
+	// Only what could be allocated: the next transfers ask for at least that much.
+	transfer_worker->max_transfer_size = MAX(transfer_worker->max_transfer_size, p_transfer_size);
 
 	// Add the alignment before storing the offset that will be returned.
 	transfer_worker->staging_buffer_size_in_use += alignment_offset;
@@ -8939,7 +8977,12 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 		transfer_worker->recording = true;
 	}
 
-	return transfer_worker;
+	{
+		MutexLock lock(transfer_worker->operations_mutex);
+		r_operation = ++transfer_worker->operations_counter;
+	}
+
+	return OK;
 }
 
 void RenderingDevice::_release_transfer_worker(TransferWorker *p_transfer_worker) {
@@ -8978,12 +9021,14 @@ void RenderingDevice::_wait_for_transfer_worker(TransferWorker *p_transfer_worke
 	p_transfer_worker->staging_buffer_size_in_use = 0;
 	p_transfer_worker->submitted = false;
 
+	// Before the operations count as processed: the render thread then skips this worker (_submit_transfer_workers()) and takes
+	// the barriers published so far, which must include those of the textures it is about to use.
+	_flush_barriers_for_transfer_worker(p_transfer_worker);
+
 	{
 		MutexLock lock(p_transfer_worker->operations_mutex);
 		p_transfer_worker->operations_processed = p_transfer_worker->operations_submitted;
 	}
-
-	_flush_barriers_for_transfer_worker(p_transfer_worker);
 }
 
 void RenderingDevice::_flush_barriers_for_transfer_worker(TransferWorker *p_transfer_worker) {
@@ -9089,7 +9134,9 @@ void RenderingDevice::_free_transfer_workers() {
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		driver->fence_free(worker->command_fence);
-		driver->buffer_free(worker->staging_buffer);
+		if (worker->staging_buffer) {
+			driver->buffer_free(worker->staging_buffer);
+		}
 		driver->command_pool_free(worker->command_pool);
 		memdelete(worker);
 	}

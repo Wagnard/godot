@@ -515,7 +515,8 @@ public:
 	uint32_t _texture_layer_count(Texture *p_texture) const;
 	uint32_t _texture_alignment(Texture *p_texture) const;
 	// p_data holds the texture's first p_data_mipmaps levels: only those are written and transitioned.
-	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
+	struct TransferWorker;
+	Error _texture_initialize(Texture *p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, TransferWorker *p_transfer_worker);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
 	void _texture_free_shared_fallback(Texture *p_texture);
@@ -2058,7 +2059,12 @@ private:
 	BinaryMutex transfer_worker_pool_texture_barriers_mutex;
 	ConditionVariable transfer_worker_pool_condition;
 
-	TransferWorker *_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset);
+	// Who acquires a worker releases it, whatever fails in between: the render thread waits for a worker's thread_mutex. A
+	// resource made of several transfers makes them all with one worker: it only remembers one worker and its last operation.
+	TransferWorker *_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align);
+	// Staging space for one more transfer of an acquired worker, mapped (the caller unmaps the staging buffer), with the worker's
+	// command buffer recording. On error nothing is mapped and the worker can still be used.
+	Error _reserve_transfer_worker_staging(TransferWorker *p_transfer_worker, uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset, uint64_t &r_operation, uint8_t *&r_staging_ptr);
 	void _release_transfer_worker(TransferWorker *p_transfer_worker);
 	void _end_transfer_worker(TransferWorker *p_transfer_worker);
 	void _submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores = VectorView<RDD::SemaphoreID>());
