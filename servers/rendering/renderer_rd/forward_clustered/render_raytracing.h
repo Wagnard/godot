@@ -208,10 +208,11 @@ struct RT_TlasExpandJob {
 	uint32_t mm_offset;
 	uint32_t mm_prev_offset;
 	uint32_t first_slot;
-	uint32_t first_motion;
+	uint32_t first_motion; // RT_EXPAND_NO_MOTION where neither the node nor its instances moved.
 	uint32_t template_index;
 };
 static_assert(sizeof(RT_TlasExpandJob) == 192, "RT_TlasExpandJob must be 192 bytes for std430");
+static constexpr uint32_t RT_EXPAND_NO_MOTION = 0xFFFFFFFFu; // raytracing_tlas_expand.glsl NO_MOTION.
 
 // A job's GPUParticles3D data (raytracing_tlas_expand.glsl PARTICLES variant, ExpandParticles, std430); zero for a
 // MultiMesh's job. rendering/pathtracing/trace_gpu_particles.
@@ -1079,6 +1080,7 @@ class RenderRaytracing {
 		uint32_t sbt_offset = 0;
 		uint32_t flags = 0;
 		uint8_t mask = 0;
+		bool has_motion = true; // False: neither the node nor its instances moved, no motion transform is written.
 	};
 	RID tlas_expand_particles_buffer; // RT_TlasExpandParticles, one per job, in the frames with particle jobs.
 	uint32_t tlas_expand_particles_capacity = 0;

@@ -20,6 +20,8 @@ layout(buffer_reference, std430) readonly buffer MultiMeshBuffer {
 	float v[];
 };
 
+#define NO_MOTION 0xFFFFFFFFu // RT_EXPAND_NO_MOTION.
+
 struct ExpandJob {
 	vec4 node[3]; // The MultiMesh node's transform, three rows.
 	vec4 prev_node[3]; // In the previous frame.
@@ -31,7 +33,7 @@ struct ExpandJob {
 	uint mm_offset; // The instances drawn this frame start there in the buffer.
 	uint mm_prev_offset; // Their previous transforms; mm_offset when they did not move.
 	uint first_slot; // Of the job's first instance.
-	uint first_motion; // Its motion transform.
+	uint first_motion; // Its motion transform; NO_MOTION where neither the node nor its instances moved.
 	uint template_index; // Of its geometry and material records.
 };
 
@@ -259,6 +261,10 @@ void main() {
 	}
 
 	// Its motion, as raster's motion vectors see it (its previous transform equals the current one when it did not move).
+	if (jobs[j].first_motion == NO_MOTION) {
+		motion_indices[slot] = -1; // As the instances the CPU writes: the hits compute no motion (rt_geometry_has_motion()).
+		return;
+	}
 	const uint motion = jobs[j].first_motion + index;
 	motion_indices[slot] = int(motion);
 	const mat4 previous_rows = transpose(previous);

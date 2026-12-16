@@ -4577,8 +4577,9 @@ Error RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
 			material_data.ptr(), material_data.size() * sizeof(RT_MaterialData), (material_data.size() + expanded) * sizeof(RT_MaterialData));
 	update_or_grow(p_state->motion_index_buffer, p_state->motion_index_buffer_capacity,
 			motion_indices.ptr(), motion_indices.size() * sizeof(int32_t), (motion_indices.size() + expanded) * sizeof(int32_t));
+	// At least one: the GPU's expansion binds the buffer in a frame where nothing moved too.
 	update_or_grow(p_state->motion_transform_buffer, p_state->motion_transform_buffer_capacity,
-			motion_transforms.ptr(), motion_transforms.size() * sizeof(RT_InstanceMotionData), (motion_transforms.size() + tlas_expand_motion_count) * sizeof(RT_InstanceMotionData));
+			motion_transforms.ptr(), motion_transforms.size() * sizeof(RT_InstanceMotionData), MAX(motion_transforms.size() + tlas_expand_motion_count, 1u) * sizeof(RT_InstanceMotionData));
 	return err;
 }
 
@@ -6502,6 +6503,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				uint32_t mm_prev_offset = 0;
 				const bool mm_moved = mesh_storage->_multimesh_get_motion_vectors_offsets(pending.mm_rid, mm_motion_current_offset, mm_prev_offset) && mm_prev_offset != job.data.mm_offset;
 				job.data.mm_prev_offset = mm_moved ? mm_prev_offset : job.data.mm_offset;
+				job.has_motion = mm_moved || pending.transform_moved;
 			}
 			job.data.template_index = tlas_expand_geometry_templates.size();
 			tlas_expand_geometry_templates.push_back(mm_geometry);
@@ -6840,9 +6842,13 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	// The GPU's instances, records and motion transforms follow the CPU's.
 	for (TlasExpandJob &job : tlas_expand_jobs) {
 		job.data.first_slot = blass.size() + tlas_expand_instance_count;
-		job.data.first_motion = motion_transforms.size() + tlas_expand_motion_count;
 		tlas_expand_instance_count += job.count;
-		tlas_expand_motion_count += job.count;
+		if (job.has_motion) {
+			job.data.first_motion = motion_transforms.size() + tlas_expand_motion_count;
+			tlas_expand_motion_count += job.count;
+		} else {
+			job.data.first_motion = RT_EXPAND_NO_MOTION;
+		}
 	}
 
 	// Phase 3: BLAS / TLAS build.
