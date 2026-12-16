@@ -194,8 +194,6 @@ void FSR3UpscalerEffect::upscale(const Parameters &p_params) {
 	payload->ffx_context = context->ffx_context;
 	payload->vulkan = context->vulkan;
 	payload->params = p_params;
-	payload->reset = context->reset || p_params.reset;
-	context->reset = false;
 	payload->color = _resolve_texture(p_params.color);
 	payload->depth = _resolve_texture(p_params.depth);
 	payload->velocity = _resolve_texture(p_params.velocity);
@@ -257,6 +255,9 @@ static FSRUpscalerVulkan::Texture fsr3_vulkan_texture(const FSR3UpscalerEffect::
 void FSR3UpscalerEffect::_upscale_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
 	CallbackPayload *payload = (CallbackPayload *)p_userdata;
 	void *native_command_buffer = p_driver->command_buffer_get_native_handle(p_command_buffer);
+	FSR3UpscalerContext *context = payload->params.context;
+	const bool reset = payload->params.reset || context->history_lost;
+	bool dispatched = false;
 #ifdef FSR3_VULKAN_ENABLED
 	if (payload->vulkan) {
 		FSRUpscalerVulkan::DispatchParams dispatch;
@@ -266,8 +267,8 @@ void FSR3UpscalerEffect::_upscale_graph_callback(RenderingDeviceDriver *p_driver
 		dispatch.motion_vectors = fsr3_vulkan_texture(payload->velocity);
 		dispatch.reactive = fsr3_vulkan_texture(payload->reactive);
 		dispatch.output = fsr3_vulkan_texture(payload->output);
-		fsr3_fill_dispatch(dispatch, payload->params, payload->reset);
-		FSRUpscalerVulkan::dispatch(payload->ffx_context, dispatch);
+		fsr3_fill_dispatch(dispatch, payload->params, reset);
+		dispatched = FSRUpscalerVulkan::dispatch(payload->ffx_context, dispatch);
 	}
 #endif
 #ifdef D3D12_ENABLED
@@ -279,9 +280,10 @@ void FSR3UpscalerEffect::_upscale_graph_callback(RenderingDeviceDriver *p_driver
 		dispatch.motion_vectors_resource = payload->velocity.image;
 		dispatch.reactive_resource = payload->reactive.image;
 		dispatch.output_resource = payload->output.image;
-		fsr3_fill_dispatch(dispatch, payload->params, payload->reset);
-		FSRUpscalerD3D12::dispatch(payload->ffx_context, dispatch);
+		fsr3_fill_dispatch(dispatch, payload->params, reset);
+		dispatched = FSRUpscalerD3D12::dispatch(payload->ffx_context, dispatch);
 	}
 #endif
+	context->history_lost = !dispatched;
 	memdelete(payload);
 }

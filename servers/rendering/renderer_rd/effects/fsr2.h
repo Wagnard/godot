@@ -120,6 +120,7 @@ public:
 	Scratch scratch;
 	FfxFsr2Context fsr_context;
 	FfxFsr2ContextDescription fsr_desc;
+	bool history_lost = false; // A dispatch failed: the next one starts again.
 
 	~FSR2Context();
 };

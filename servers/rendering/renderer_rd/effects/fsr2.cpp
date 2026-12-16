@@ -856,7 +856,7 @@ void FSR2Effect::upscale(const Parameters &p_params) {
 	dispatch_desc.jitterOffset.y = p_params.jitter.y;
 	dispatch_desc.motionVectorScale.x = float(p_params.internal_size.width);
 	dispatch_desc.motionVectorScale.y = float(p_params.internal_size.height);
-	dispatch_desc.reset = p_params.reset_accumulation;
+	dispatch_desc.reset = p_params.reset_accumulation || p_params.context->history_lost;
 	dispatch_desc.renderSize.width = p_params.internal_size.width;
 	dispatch_desc.renderSize.height = p_params.internal_size.height;
 	dispatch_desc.enableSharpening = (p_params.sharpness > 1e-6f);
@@ -878,5 +878,6 @@ void FSR2Effect::upscale(const Parameters &p_params) {
 	RendererRD::MaterialStorage::store_camera(p_params.reprojection, dispatch_desc.reprojectionMatrix);
 
 	FfxErrorCode result = ffxFsr2ContextDispatch(&p_params.context->fsr_context, &dispatch_desc);
+	p_params.context->history_lost = result != FFX_OK;
 	ERR_FAIL_COND(result != FFX_OK);
 }

@@ -43,7 +43,9 @@ public:
 	Size2i internal_size;
 	Size2i target_size;
 	RID reactive_mask;
-	bool reset = true; // The first dispatch has no history.
+	// The first dispatch, and the one after a dispatch that failed, have no history. Only for the dispatch's callback, which may
+	// run on another thread; the destructor waits for the recorded ones.
+	bool history_lost = true;
 
 	~FSR3UpscalerContext();
 };
@@ -100,7 +102,6 @@ private:
 		void *ffx_context = nullptr;
 		bool vulkan = false;
 		Parameters params;
-		bool reset = false;
 		ResolvedTexture color;
 		ResolvedTexture depth;
 		ResolvedTexture velocity;

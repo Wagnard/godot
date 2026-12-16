@@ -556,6 +556,10 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 	const DLSSContext::Parameters &p_params = p_payload.params;
 	DLSSContextInner *context = p_payload.context;
 
+	// Lost until this frame's evaluation succeeds, whichever call below fails first: the next evaluation then starts again.
+	const bool history_lost = context->history_lost;
+	context->history_lost = true;
+
 	void *nativeCmdlist = RD::get_singleton()->get_device_driver()->command_buffer_get_native_handle(cmdid);
 
 	// Helper function for tagging resources, resolved when the callback was recorded.
@@ -719,8 +723,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		// switched on or off, a raster frame while its shaders compile) starts again instead of going on from the last frame it saw
 		// (sl::Constants::reset: "previous frame has no connection to the current one").
 		const bool feature_changed = context->evaluated && context->evaluated_rr != use_dlss_rr;
-		context->constants.reset = p_params.reset_accumulation || feature_changed || context->history_lost ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-		context->history_lost = true; // Until this frame's evaluation succeeds, below.
+		context->constants.reset = p_params.reset_accumulation || feature_changed || history_lost ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		sl::Result result = StreamlineContext::get().slSetConstants(context->constants, *p_payload.frame_token, context->viewport);
 		if (result == sl::Result::eErrorDuplicatedConstants) {
 			// Each draw normally gets its own token (get_frame_token_for_draw()); should one still be reused,
