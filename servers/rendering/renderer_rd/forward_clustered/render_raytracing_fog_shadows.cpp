@@ -43,7 +43,7 @@ bool RTFogShadows::is_enabled() {
 	return GLOBAL_GET_CACHED(bool, "rendering/pathtracing/volumetric_fog_shadows") && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY);
 }
 
-void RTFogShadows::initialize(bool p_bake) {
+void RTFogShadows::initialize() {
 	if (shader_version.is_valid() || !RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
 		return;
 	}
@@ -52,26 +52,23 @@ void RTFogShadows::initialize(bool p_bake) {
 	ERR_FAIL_NULL(fog);
 
 	// Per group of the raster fog's shader (memory model, image atomics), without and with opacity micromaps, each
-	// without and with SDFGI's light injection (ENABLE_SDFGI, as the raster fog's DENSITY_WITH_SDFGI): VARIANTS_PER_GROUP.
+	// without and with SDFGI's light injection (ENABLE_SDFGI, as the raster fog's DENSITY_WITH_SDFGI): VARIANTS_PER_GROUP. The
+	// variants without and with opacity micromaps are two groups: only the device's is compiled, and the shader baker enables
+	// the other one (enable_for_baking()).
 	Vector<ShaderRD::VariantDefine> variants;
 	for (int group = 0; group < RendererRD::Fog::get_process_shader_group_count(); group++) {
 		const String defines = RendererRD::Fog::get_process_shader_group_define(group) + "\n#define MODE_DENSITY\n#define USE_RAY_QUERY_SHADOWS\n";
-		variants.push_back(ShaderRD::VariantDefine(group, defines, false));
-		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define RT_OPACITY_MICROMAPS\n", false));
-		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define ENABLE_SDFGI\n", false));
-		variants.push_back(ShaderRD::VariantDefine(group, defines + "#define RT_OPACITY_MICROMAPS\n#define ENABLE_SDFGI\n", false));
+		variants.push_back(ShaderRD::VariantDefine(group * 2, defines, false));
+		variants.push_back(ShaderRD::VariantDefine(group * 2 + 1, defines + "#define RT_OPACITY_MICROMAPS\n", false));
+		variants.push_back(ShaderRD::VariantDefine(group * 2, defines + "#define ENABLE_SDFGI\n", false));
+		variants.push_back(ShaderRD::VariantDefine(group * 2 + 1, defines + "#define RT_OPACITY_MICROMAPS\n#define ENABLE_SDFGI\n", false));
 	}
 	shader.initialize(variants, fog->get_process_shader_defines());
 
 	const int group = RendererRD::Fog::get_process_shader_group();
 	const bool opacity_micromaps = RD::get_singleton()->has_feature(RD::SUPPORTS_OPACITY_MICROMAP);
 	variant = group * VARIANTS_PER_GROUP + (opacity_micromaps ? 1 : 0);
-	if (!p_bake) {
-		for (int i = 0; i < variants.size(); i++) {
-			shader.set_variant_enabled(i, i == variant || i == variant + SDFGI_VARIANT_OFFSET);
-		}
-	}
-	shader.enable_group(group);
+	shader.enable_group(shader.get_variant_to_group(variant));
 	shader_version = shader.version_create();
 
 	RID shader_rd = _get_shader_rd();
@@ -90,6 +87,12 @@ void RTFogShadows::initialize(bool p_bake) {
 		sc.int_value = i + 1;
 		pipelines[i].create_compute_pipeline(shader_rd, { sc });
 		sdfgi_pipelines[i].create_compute_pipeline(sdfgi_shader_rd, { sc });
+	}
+}
+
+void RTFogShadows::enable_for_baking() {
+	if (is_supported()) {
+		shader.enable_group(shader.get_variant_to_group(variant) ^ 1);
 	}
 }
 

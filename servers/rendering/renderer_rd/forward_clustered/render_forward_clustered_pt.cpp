@@ -1532,12 +1532,19 @@ bool RenderForwardClusteredPT::setup_raytracing_for_shader_baker() {
 	if (!finite_layer) {
 		finite_layer = memnew(RendererRD::FiniteLayer);
 	}
-	// The volumetric fog's ray query shader (rendering/pathtracing/volumetric_fog_shadows), both opacity micromap variants:
-	// the editor's device is not the player's.
+	// The ray query shaders of the volumetric fog (rendering/pathtracing/volumetric_fog_shadows) and of the rasterized views'
+	// shadow mask (Viewport.ray_traced_shadows), each with both opacity micromap variants: the editor's device is not the
+	// player's. This editor may have made them already, for its own views.
 	if (!fog_shadows) {
 		fog_shadows = memnew(RTFogShadows);
-		fog_shadows->initialize(true);
+		fog_shadows->initialize();
 	}
+	fog_shadows->enable_for_baking();
+	if (!raster_shadows) {
+		raster_shadows = memnew(RTRasterShadows);
+		raster_shadows->initialize();
+	}
+	raster_shadows->enable_for_baking();
 	// The vertex capture variant of every material, where the project captures (rendering/pathtracing/vertex_capture_mode)
 	// and the device can (vertex pipeline stores: Vulkan).
 	if (int32_t(GLOBAL_GET("rendering/pathtracing/vertex_capture_mode")) != 2) {

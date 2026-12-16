@@ -51,6 +51,8 @@ public:
 	static constexpr uint32_t MAX_LIGHTS = 16;
 
 	void initialize();
+	// Compiles the variant of the other devices too (opacity micromaps or not), for the shader baker.
+	void enable_for_baking();
 	bool is_supported() const { return shader_version.is_valid(); }
 
 	// Traces the mask of p_render_data->raster_rt_shadow_lights after its TLAS build and returns it. Where it cannot run (no
@@ -88,7 +90,7 @@ private:
 
 	RasterRtShadowsShaderRD shader;
 	RID shader_version;
-	// The variant of the device: with RT_OPACITY_MICROMAPS where the TLAS can hold opacity micromaps.
+	// The variant of the device, and its shader group: with RT_OPACITY_MICROMAPS where the TLAS can hold opacity micromaps.
 	int variant = 0;
 	PipelineDeferredRD pipeline;
 

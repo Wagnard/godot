@@ -48,8 +48,9 @@ class RTFogShadows {
 public:
 	static constexpr uint32_t MAX_POSITIONAL_SHADOW_RAYS = 4;
 
-	// p_bake: both opacity micromap variants, for the shader baker; otherwise the device's only.
-	void initialize(bool p_bake = false);
+	void initialize();
+	// Compiles the variants of the other devices too (opacity micromaps or not), for the shader baker.
+	void enable_for_baking();
 	bool is_supported() const { return shader_version.is_valid(); }
 
 	static bool is_enabled();
@@ -71,7 +72,8 @@ private:
 	};
 	static_assert(sizeof(ParamsUBO) == 80);
 
-	// Per shader group: without and with opacity micromaps, then the same two with SDFGI's light injection.
+	// Per shader group of the raster fog: without and with opacity micromaps, then the same two with SDFGI's light injection.
+	// Two groups of this shader: without opacity micromaps, with them.
 	static constexpr int VARIANTS_PER_GROUP = 4;
 	static constexpr int SDFGI_VARIANT_OFFSET = 2;
 

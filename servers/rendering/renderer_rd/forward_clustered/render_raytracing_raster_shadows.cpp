@@ -58,16 +58,15 @@ void RTRasterShadows::initialize() {
 		return;
 	}
 
-	// Without and with opacity micromaps (a ray query meeting one without being allowed to is undefined in DXR).
-	Vector<String> variants;
-	variants.push_back("");
-	variants.push_back("\n#define RT_OPACITY_MICROMAPS\n");
+	// Without and with opacity micromaps (a ray query meeting one without being allowed to is undefined in DXR), each in a
+	// group of its own: only the device's is compiled, and the shader baker enables the other one (enable_for_baking()).
+	Vector<ShaderRD::VariantDefine> variants;
+	variants.push_back(ShaderRD::VariantDefine(0, "", false));
+	variants.push_back(ShaderRD::VariantDefine(1, "\n#define RT_OPACITY_MICROMAPS\n", false));
 	shader.initialize(variants);
 
 	variant = RD::get_singleton()->has_feature(RD::SUPPORTS_OPACITY_MICROMAP) ? 1 : 0;
-	for (int i = 0; i < variants.size(); i++) {
-		shader.set_variant_enabled(i, i == variant);
-	}
+	shader.enable_group(variant);
 	shader_version = shader.version_create();
 
 	const RID shader_rd = _get_shader_rd();
@@ -78,6 +77,12 @@ void RTRasterShadows::initialize() {
 		return;
 	}
 	pipeline.create_compute_pipeline(shader_rd);
+}
+
+void RTRasterShadows::enable_for_baking() {
+	if (is_supported()) {
+		shader.enable_group(1 - variant);
+	}
 }
 
 RID RTRasterShadows::_get_shader_rd() {
