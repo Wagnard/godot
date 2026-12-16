@@ -7145,6 +7145,8 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 				e *= 1.0f / (Math::PI * 4.0f);
 			} else if (p_type == RSE::LIGHT_SPOT) {
 				e *= 1.0f / Math::PI;
+			} else if (p_type == RSE::LIGHT_AREA) {
+				e *= 1.0f / (Math::PI * 2.0f);
 			}
 		} else {
 			e *= Math::PI;
@@ -7189,7 +7191,17 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		float dist_sq = MAX(to_light.dot(to_light), 0.01f);
 		Color color = ls->light_get_color(base);
 		// The energy the light is traced with (physical units included); a negative light counts by its magnitude.
-		float energy = Math::abs(compute_light_energy(base, ls->light_get_type(base)));
+		const RSE::LightType type = ls->light_get_type(base);
+		float energy = Math::abs(compute_light_energy(base, type));
+		if (type == RSE::LIGHT_AREA) {
+			const Vector2 size = ls->light_area_get_size(base);
+			if (size.x * size.x < 1e-7f || size.y * size.y < 1e-7f) {
+				return; // No surface to emit from, as in raster's light_process_area().
+			}
+			if (!ls->light_area_get_normalize_energy(base)) {
+				energy *= size.x * size.y;
+			}
+		}
 		float lum = color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
 
 		// Range factor: strongly prefer lights with a large influence radius.
@@ -7311,7 +7323,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ld.position[0] = xform.origin.x;
 		ld.position[1] = xform.origin.y;
 		ld.position[2] = xform.origin.z;
-		ld.type = (type == RSE::LIGHT_SPOT) ? RT_LIGHT_TYPE_SPOT : RT_LIGHT_TYPE_OMNI;
+		ld.type = type == RSE::LIGHT_SPOT ? RT_LIGHT_TYPE_SPOT : (type == RSE::LIGHT_AREA ? RT_LIGHT_TYPE_AREA : RT_LIGHT_TYPE_OMNI);
 
 		Color linear_col = ls->light_get_color(base).srgb_to_linear();
 		float energy = compute_light_energy(base, type) * positional_lights[i].distance_fade;
@@ -7354,6 +7366,42 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ld.projector_texture = 0;
 		ld.shadow_ray_masks = p_shadow_groups.shadow_ray_masks(ls->light_get_shadow_caster_mask(base));
 		ld.pad = 0;
+
+		if (type == RSE::LIGHT_AREA) {
+			// The rectangle, as raster's update_light_buffers() gives it to light_process_area(): its axes without the node's scale.
+			const Vector2 size = ls->light_area_get_size(base);
+			const Vector3 axis_x = xform.basis.get_column(0).normalized();
+			const Vector3 axis_y = xform.basis.get_column(1).normalized();
+			const Vector3 direction = -xform.basis.get_column(2).normalized();
+			for (int k = 0; k < 3; k++) {
+				ld.projector_uv_x[k] = axis_x[k];
+				ld.projector_uv_y[k] = axis_y[k];
+				ld.spot_direction[k] = direction[k];
+			}
+			ld.projector_uv_x[3] = size.x;
+			ld.projector_uv_y[3] = size.y;
+			if (range > 0.0f) {
+				// From the center, every point in range of the rectangle: for the light grid and the shaders' early test.
+				const float center_range = range + size.length() * 0.5f;
+				ld.max_range_squared = center_range * center_range;
+			}
+			if (ls->light_area_get_normalize_energy(base)) {
+				const float inv_surface_area = 1.0f / (size.x * size.y);
+				ld.emission[0] *= inv_surface_area;
+				ld.emission[1] *= inv_surface_area;
+				ld.emission[2] *= inv_surface_area;
+			}
+			const RID area_texture = ls->light_area_get_texture(base);
+			if (area_texture.is_valid() && bindless_block && bindless_block->is_initialized()) {
+				const RID texture = RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(area_texture, true);
+				if (texture.is_valid()) {
+					ld.projector_texture = bindless_block->add_texture(texture);
+				}
+			}
+			rt_light_count++;
+			continue;
+		}
+
 		// The projector, in the light's own frame as raster's light_process_omni() / light_process_spot() map it
 		// (scene_forward_lights_inc.glsl, through shadow_matrix): a spot's in its shadow camera's perspective, an omni
 		// light's panorama around it. The texture itself (sRGB, as raster's decal_atlas_srgb), not the atlas copy.

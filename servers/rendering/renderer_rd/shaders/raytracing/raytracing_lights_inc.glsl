@@ -8,6 +8,7 @@
 
 #define RT_LIGHT_TYPE_OMNI 0 // Point light with radius (soft shadows)
 #define RT_LIGHT_TYPE_DIRECTIONAL 1 // Sun/moon with angular size
+#define RT_LIGHT_TYPE_AREA 2 // Rectangle lit on one side (AreaLight3D)
 #define RT_LIGHT_TYPE_SPOT 3 // Spot light with cone falloff
 
 // ============================================================================
@@ -15,26 +16,27 @@
 // ============================================================================
 
 struct RTLightData {
-	vec3 position; // World pos (omni/spot) or direction (directional).
+	vec3 position; // World pos (omni/spot, an area light's center) or direction (directional).
 	uint type; // RT_LIGHT_TYPE_*.
 	vec3 emission; // HDR emission color (color * energy).
 	float radius; // Light size (omni/spot) or angular radius (directional).
 	float attenuation; // Attenuation exponent (2=inverse-square, 1=linear).
 	float inv_max_range; // 1/range (-1 = infinite).
-	float max_range_squared; // range^2 (0 = infinite).
+	float max_range_squared; // range^2 from the position (0 = infinite); an area light's range starts at its edges.
 	float specular_amount; // Godot specular multiplier [0..1].
 	float indirect_energy; // Godot indirect energy multiplier.
 	float inv_spot_attenuation; // Spot cone softness.
 	float cos_spot_angle; // Cosine of spot cone half-angle.
 	uint cull_mask; // Layers this light lights (Light3D.light_cull_mask).
-	vec3 spot_direction; // The light's -Z (normalized, world space): a spot's cone axis, an omni light's with a projector.
+	vec3 spot_direction; // The light's -Z (normalized, world space): a spot's cone axis, an area light's lit side, an omni light's with a projector.
 	float shadow_opacity; // 0 when the light casts no shadow (no shadow ray), as raster.
 	// Directional: world position (w = 1) to the UV of rt_directional_light_projector (raster's projector). Omni and spot
-	// with projector_texture: xyz the light's X and Y axes, projector_uv_x.w a spot's cot(spot angle).
+	// with projector_texture: xyz the light's X and Y axes, projector_uv_x.w a spot's cot(spot angle). Area: xyz its X and Y
+	// axes, w its width and height.
 	vec4 projector_uv_x;
 	vec4 projector_uv_y;
 	uint projector_enabled;
-	uint projector_texture; // Omni and spot: the projector in bindless_textures (sRGB view), 0 for none.
+	uint projector_texture; // The projector (omni, spot) or the area light's texture in bindless_textures (sRGB view), 0 for none.
 #ifdef RT_SHADOW_GROUPS
 	// Its shadow rays' instance inclusion mask (RTShadowGroups::shadow_ray_masks()): the low byte for every receiver, the
 	// next byte added for a SELF_SHADOWING one (rt_light_shadow_mask()).
@@ -207,6 +209,91 @@ float lights_get_attenuation(LightSample ls, float inv_max_range, float decay) {
 	}
 
 	return atten;
+}
+
+// ============================================================================
+// Area lights
+// ============================================================================
+
+// An area light's rectangle seen from a point: x and y along its axes from the point, z0 < 0 the distance to its plane.
+struct LightRect {
+	vec2 from;
+	vec2 to;
+	float z0;
+	float solid_angle; // 0 where the light is turned away from the point.
+	float attenuation; // Raster's (light_process_area()): from the rectangle's nearest point, without the inverse square the solid angle holds.
+};
+
+LightRect lights_area_rect(RTLightData p_light, vec3 p_to_light) {
+	LightRect r;
+	const vec2 center = vec2(dot(p_to_light, p_light.projector_uv_x.xyz), dot(p_to_light, p_light.projector_uv_y.xyz));
+	const vec2 size = vec2(p_light.projector_uv_x.w, p_light.projector_uv_y.w);
+	r.from = center - size * 0.5;
+	r.to = center + size * 0.5;
+	r.z0 = dot(p_to_light, p_light.spot_direction);
+	r.solid_angle = 0.0;
+	r.attenuation = 0.0;
+	if (r.z0 < 0.0) {
+		// Two triangles (Van Oosterom and Strackee 1983, "The Solid Angle of a Plane Triangle"): a triple product over a sum, and no
+		// difference of nearly equal angles where the light is small or far.
+		const vec3 a = vec3(r.from, r.z0);
+		const vec3 b = vec3(r.to.x, r.from.y, r.z0);
+		const vec3 c = vec3(r.to, r.z0);
+		const vec3 d = vec3(r.from.x, r.to.y, r.z0);
+		const float la = length(a);
+		const float lb = length(b);
+		const float lc = length(c);
+		const float ld = length(d);
+		const float triple = -r.z0 * size.x * size.y;
+		const float ac = dot(a, c);
+		r.solid_angle = 2.0 * (atan(triple, la * lb * lc + dot(a, b) * lc + dot(b, c) * la + ac * lb) + atan(triple, la * lc * ld + ac * ld + dot(c, d) * la + dot(a, d) * lc));
+
+		const vec3 nearest = vec3(clamp(vec2(0.0), r.from, r.to), r.z0);
+		LightSample ls_atten;
+		ls_atten.distance_sq = dot(nearest, nearest);
+		r.attenuation = lights_get_attenuation(ls_atten, p_light.inv_max_range, p_light.attenuation) * ls_atten.distance_sq;
+	}
+	return r;
+}
+
+// A point of the rectangle (its direction, its distance, its UV in the light's texture) and 1 / its density over the solid
+// angle: uniform in the solid angle (Urena, Fajardo and King 2013, "An Area-Preserving Parametrization for Spherical
+// Rectangles", as Cycles' area_light_rect_sample() and pbrt-v4's SampleSphericalRectangle()), and uniform on the rectangle
+// where it is small, whose angles have no precision left: there both are nearly the same.
+vec3 lights_sample_area(RTLightData p_light, LightRect p_rect, vec2 p_u, out float r_distance, out float r_inv_pdf, out vec2 r_uv) {
+	const vec2 size = p_rect.to - p_rect.from;
+	vec2 point = p_rect.from + p_u * size;
+	// The z of the normals of the planes through the point and each edge.
+	const vec4 edges = vec4(-p_rect.from.y, p_rect.to.x, p_rect.to.y, -p_rect.from.x);
+	const vec4 nz = edges / sqrt(edges * edges + p_rect.z0 * p_rect.z0);
+	const bool spherical = p_rect.solid_angle >= 1e-3;
+	if (spherical) {
+		const float au = p_u.x * p_rect.solid_angle + asin(clamp(-nz.z * nz.w, -1.0, 1.0)) + asin(clamp(-nz.w * nz.x, -1.0, 1.0));
+		const float sin_au = sin(au);
+		const float fu = (cos(au) * nz.x + nz.z) / (abs(sin_au) > 1e-7 ? sin_au : 1e-7);
+		const float cu = clamp((fu > 0.0 ? 1.0 : -1.0) / sqrt(fu * fu + nz.x * nz.x), -1.0, 1.0);
+		point.x = clamp(-(cu * p_rect.z0) / max(sqrt(1.0 - cu * cu), 1e-7), p_rect.from.x, p_rect.to.x);
+		const float d2 = point.x * point.x + p_rect.z0 * p_rect.z0;
+		const float h0 = p_rect.from.y / sqrt(d2 + p_rect.from.y * p_rect.from.y);
+		const float h1 = p_rect.to.y / sqrt(d2 + p_rect.to.y * p_rect.to.y);
+		const float hv = mix(h0, h1, p_u.y);
+		const float hv2 = hv * hv;
+		point.y = hv2 < 1.0 - 1e-6 ? clamp(hv * sqrt(d2 / (1.0 - hv2)), p_rect.from.y, p_rect.to.y) : (hv > 0.0 ? p_rect.to.y : p_rect.from.y);
+	}
+	r_distance = sqrt(dot(point, point) + p_rect.z0 * p_rect.z0);
+	r_inv_pdf = spherical ? p_rect.solid_angle : size.x * size.y * -p_rect.z0 / max(r_distance * r_distance * r_distance, 1e-20);
+	// As raster's: upright and not mirrored for who faces the light.
+	r_uv = vec2(1.0) - (point - p_rect.from) / size;
+	return (point.x * p_light.projector_uv_x.xyz + point.y * p_light.projector_uv_y.xyz + p_rect.z0 * p_light.spot_direction) / max(r_distance, 1e-7);
+}
+
+// AreaLight3D.area_texture, white when none, rgb * a as raster's fetch_ltc_lod(). Level 0: the points sampled filter it.
+vec3 lights_area_texture(RTLightData p_light, vec2 p_uv) {
+	if (p_light.projector_texture == 0u) {
+		return vec3(1.0);
+	}
+	const vec4 color = textureLod(sampler2D(bindless_textures[nonuniformEXT(p_light.projector_texture)], SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), p_uv, 0.0);
+	return color.rgb * color.a;
 }
 
 // Per-light specular multiplier.
@@ -430,6 +517,15 @@ float lights_target_weight(RTLightData p_light, vec3 p_hit_pos, vec3 p_N, bool p
 	} else if (p_light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
 		L = -normalize(p_light.position);
 		sin_size = sin(p_light.radius);
+	} else if (p_light.type == RT_LIGHT_TYPE_AREA) {
+		const vec3 to_light = p_light.position - p_hit_pos;
+		const LightRect rect = lights_area_rect(p_light, to_light);
+		weight *= rect.solid_angle * rect.attenuation;
+		L = to_light / max(length(to_light), 0.0001);
+		sin_size = 1.0;
+		// Out of range, turned away from the point, or every corner behind the surface.
+		const float highest = dot(p_N, to_light) + 0.5 * (abs(dot(p_N, p_light.projector_uv_x.xyz)) * p_light.projector_uv_x.w + abs(dot(p_N, p_light.projector_uv_y.xyz)) * p_light.projector_uv_y.w);
+		lit = weight > 0.0 && (p_has_backlight || highest > 0.0);
 	} else {
 		vec3 to_light = p_light.position - p_hit_pos;
 		float dist_sq = dot(to_light, to_light);
@@ -562,7 +658,7 @@ vec3 lights_evaluate_direct_lighting(
 			RTLightData test_light = rt_lights[idx];
 
 			// Range check for positional lights; a light lights only the layers of its cull mask.
-			bool is_positional = (test_light.type == RT_LIGHT_TYPE_OMNI || test_light.type == RT_LIGHT_TYPE_SPOT);
+			bool is_positional = test_light.type != RT_LIGHT_TYPE_DIRECTIONAL;
 			bool is_valid = !is_positional;
 			if ((test_light.cull_mask & layer_mask) == 0u) {
 				continue;
@@ -629,7 +725,7 @@ vec3 lights_evaluate_light(
 	vec3 result = vec3(0.0);
 	vec3 L = vec3(0.0, 0.0, 1.0);
 	float shadow_dist = 0.0; // The shadow ray's length.
-	float atten = 1.0; // Distance attenuation and spot cone (positional lights).
+	float atten = 1.0; // Distance attenuation and spot cone (positional lights), times 1 / the sample's density (area).
 	vec3 projector = vec3(0.0);
 	bool lit = false; // Whether the light can reach the point before its shadow ray.
 
@@ -690,6 +786,25 @@ vec3 lights_evaluate_light(
 			}
 		}
 	}
+	// === RECTANGLE LIGHT PATH (area) ===
+	else if (light.type == RT_LIGHT_TYPE_AREA) {
+		const LightRect rect = lights_area_rect(light, light.position - hit_pos);
+		if (rect.solid_angle > 0.0 && rect.attenuation > 0.0) {
+			float inv_pdf = 0.0;
+			vec2 uv = vec2(0.0);
+			L = lights_sample_area(light, rect, u, shadow_dist, inv_pdf, uv);
+			atten = rect.attenuation * inv_pdf;
+			if (RT_LIT_FROM_BEHIND(has_backlight, material) || dot(N, L) > 0.0) {
+				projector = lights_area_texture(light, uv);
+				lit = !all(lessThanEqual(projector, vec3(0.0)));
+			}
+#ifdef NRD_DIRECT_LIGHT
+			if (!lit) {
+				r_shadow_ray = vec4(L, shadow_dist); // As above.
+			}
+#endif
+		}
+	}
 	// === CONE LIGHT PATH (directional) ===
 	else {
 		LightSample ls = lights_prepare_sample(hit_pos, light);
@@ -705,7 +820,7 @@ vec3 lights_evaluate_light(
 	}
 
 	if (lit) {
-		const bool positional = light.type == RT_LIGHT_TYPE_OMNI || light.type == RT_LIGHT_TYPE_SPOT;
+		const bool positional = light.type != RT_LIGHT_TYPE_DIRECTIONAL;
 		bool through = has_backlight && dot(geometry_normal, L) < 0.0;
 		RT_SHADOW_VISIBILITY visibility = lights_shadow_visibility(light, through ? hit_pos_back : hit_pos, L, shadow_dist, p_shadow_ray_flags, rng_state RT_SHADOW_RECEIVER_ARG);
 #ifdef NRD_DIRECT_LIGHT

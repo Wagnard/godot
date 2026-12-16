@@ -237,32 +237,33 @@ static constexpr uint32_t RT_PARTICLE_INSTANCE_FLOATS = 20u;
 enum RTLightType : uint32_t {
 	RT_LIGHT_TYPE_OMNI = 0,
 	RT_LIGHT_TYPE_DIRECTIONAL = 1,
+	RT_LIGHT_TYPE_AREA = 2,
 	RT_LIGHT_TYPE_SPOT = 3,
 };
 
 // Must match GLSL RTLightData (std430, 128 bytes).
 struct alignas(16) RT_LightData {
-	float position[3]; // World position (omni/spot) or direction (directional, normalized).
+	float position[3]; // World position (omni/spot, an area light's center) or direction (directional, normalized).
 	uint32_t type;
 	float emission[3];
 	float radius;
 	float attenuation;
 	float inv_max_range; // 1.0/range, or -1.0 for infinite.
-	float max_range_squared; // range*range, or 0.0 for infinite.
+	float max_range_squared; // range*range from the position, or 0.0 for infinite (an area light's range starts at its edges).
 	float specular_amount;
 	float indirect_energy;
 	float inv_spot_attenuation;
 	float cos_spot_angle;
 	uint32_t cull_mask; // Light3D.light_cull_mask: the layers this light lights.
-	float spot_direction[3]; // The light's -Z: a spot's cone axis, and an omni light's with a projector.
+	float spot_direction[3]; // The light's -Z: a spot's cone axis, an area light's lit side, and an omni light's with a projector.
 	float shadow_opacity; // 0 without shadows: no shadow ray, as raster.
 	// Directional: world position (w = 1) to the UV of rt_directional_light_projector, when projector_enabled (as raster's
 	// DirectionalLightData, in world space). Omni and spot with projector_texture: xyz the light's X and Y axes, and
-	// projector_uv_x[3] a spot's cot(spot angle), its projector's perspective.
+	// projector_uv_x[3] a spot's cot(spot angle), its projector's perspective. Area: xyz its X and Y axes, w its width and height.
 	float projector_uv_x[4];
 	float projector_uv_y[4];
 	uint32_t projector_enabled;
-	uint32_t projector_texture; // Omni and spot: Light3D.light_projector in the bindless textures (sRGB), 0 for none.
+	uint32_t projector_texture; // Light3D.light_projector (omni, spot) or AreaLight3D.area_texture in the bindless textures (sRGB), 0 for none.
 	// Its shadow rays' instance inclusion mask: the low byte RT_INSTANCE_MASK_SHADOW and the shadow groups it casts the
 	// shadows of, the next byte the bits a SELF_SHADOWING receiver adds (RTShadowGroups::shadow_ray_masks(), RT_SHADOW_GROUPS).
 	uint32_t shadow_ray_masks;
