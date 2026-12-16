@@ -7160,7 +7160,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		RID light_instance;
 		float score;
 		float distance_fade; // Light3D.distance_fade_*: the light's energy.
-		float shadow_fade; // And its shadow's opacity.
+		float shadow_opacity; // 0: no shadow.
 	};
 
 	LocalVector<LightScore> positional_lights;
@@ -7179,13 +7179,13 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		Vector3 to_light = light_pos - cam_pos;
 		// The distance fade as raster's update_light_buffers() applies it (LightStorage::distance_fade_factor(), from the
 		// camera to the light): the energy fades from distance_fade_begin over distance_fade_length, past which raster
-		// drops the light, and the shadow's opacity from distance_fade_shadow over the same length.
+		// drops the light, and the shadow's opacity from distance_fade_shadow over the same length, unless
+		// rendering/pathtracing/force_light_shadows ignores it.
 		const float camera_distance = to_light.length();
 		const float distance_fade = ls->light_get_distance_fade(base, camera_distance);
 		if (distance_fade <= 0.0f) {
 			return;
 		}
-		const float shadow_fade = ls->light_is_distance_fade_enabled(base) ? RendererRD::LightStorage::distance_fade_factor(camera_distance, ls->light_get_distance_fade_shadow(base), ls->light_get_distance_fade_length(base)) : 1.0f;
 		float dist_sq = MAX(to_light.dot(to_light), 0.01f);
 		Color color = ls->light_get_color(base);
 		float energy = ls->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
@@ -7208,7 +7208,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ls_entry.light_instance = light_instance;
 		ls_entry.score = score;
 		ls_entry.distance_fade = distance_fade;
-		ls_entry.shadow_fade = shadow_fade;
+		ls_entry.shadow_opacity = ls->light_get_path_traced_shadow_opacity(base, camera_distance);
 		positional_lights.push_back(ls_entry);
 	};
 
@@ -7325,7 +7325,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		}
 		ld.specular_amount = ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) * 2.0f; // Matches rasterizer convention (light_storage.cpp), normalizes 0.5 default to 1.0.
 		ld.cull_mask = ls->light_get_cull_mask(base);
-		ld.shadow_opacity = ls->light_has_path_traced_shadow(base) ? ls->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) * positional_lights[i].shadow_fade : 0.0f;
+		ld.shadow_opacity = positional_lights[i].shadow_opacity;
 		ld.indirect_energy = ls->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY);
 
 		if (type == RSE::LIGHT_SPOT) {

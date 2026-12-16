@@ -50,6 +50,7 @@
 		<member name="distance_fade_shadow" type="float" setter="set_distance_fade_shadow" getter="get_distance_fade_shadow" default="50.0" keywords="lod_shadow">
 			The distance from the camera at which the light's shadow cuts off (in 3D units). Set this to a value lower than [member distance_fade_begin] + [member distance_fade_length] to further improve performance, as shadow rendering is often more expensive than light rendering itself.
 			[b]Note:[/b] Only effective for [OmniLight3D] and [SpotLight3D], and only when [member shadow_enabled] is [code]true[/code].
+			[b]Note:[/b] Ignored when path tracing while [member ProjectSettings.rendering/pathtracing/force_light_shadows] is [code]true[/code].
 		</member>
 		<member name="editor_only" type="bool" setter="set_editor_only" getter="is_editor_only" default="false">
 			If [code]true[/code], the light only appears in the editor and will not be visible at runtime. If [code]true[/code], the light will never be baked in [LightmapGI] regardless of its [member light_bake_mode].
@@ -129,6 +130,7 @@
 		</member>
 		<member name="shadow_enabled" type="bool" setter="set_shadow" getter="has_shadow" default="false">
 			If [code]true[/code], the light will cast real-time shadows. This has a significant performance cost. Only enable shadow rendering when it makes a noticeable difference in the scene's appearance, and consider using [member distance_fade_enabled] to hide the light when far away from the [Camera3D].
+			[b]Note:[/b] When path tracing, every light casts shadows whatever this property while [member ProjectSettings.rendering/pathtracing/force_light_shadows] is [code]true[/code] (the default). Untick [b]Path Tracer[/b] in [member shadow_renderers] to leave a light out.
 		</member>
 		<member name="shadow_normal_bias" type="float" setter="set_param" getter="get_param" default="2.0">
 			Offsets the lookup into the shadow map by the object's normal. This can be used to reduce self-shadowing artifacts without using [member shadow_bias]. In practice, this value should be tweaked along with [member shadow_bias] to reduce artifacts as much as possible.
@@ -141,7 +143,7 @@
 			[b]Note:[/b] Transparent surfaces in such a view trace the shadows of every light, and path traced views trace every light's shadow whatever this property.
 		</member>
 		<member name="shadow_renderers" type="int" setter="set_shadow_renderers" getter="get_shadow_renderers" enum="RenderingServer.ShadowRenderer" is_bitfield="true" default="3">
-			The renderers that draw this light's shadow while [member shadow_enabled] is [code]true[/code]. Unticking [b]Rasterizer[/b] skips shadow maps, ray query shadows and GI shadows entirely. Unticking [b]Path Tracer[/b] skips the path tracer's shadow rays, including the volumetric fog's shadows while the scene is path traced. [member shadow_opacity] and [member distance_fade_shadow] apply to both renderers.
+			The renderers that draw this light's shadow while [member shadow_enabled] is [code]true[/code] (for the path tracer, also while [member ProjectSettings.rendering/pathtracing/force_light_shadows] is [code]true[/code]). Unticking [b]Rasterizer[/b] skips shadow maps, ray query shadows and GI shadows entirely. Unticking [b]Path Tracer[/b] skips the path tracer's shadow rays, including the volumetric fog's shadows while the scene is path traced. [member shadow_opacity] and [member distance_fade_shadow] apply to both renderers.
 		</member>
 		<member name="shadow_reverse_cull_face" type="bool" setter="set_shadow_reverse_cull_face" getter="get_shadow_reverse_cull_face" default="false">
 			If [code]true[/code], reverses the backface culling of the mesh. This can be useful when you have a flat mesh that has a light behind it. If you need to cast a shadow on both sides of the mesh, set the mesh to use double-sided shadows with [constant GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED].

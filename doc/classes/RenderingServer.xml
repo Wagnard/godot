@@ -2390,7 +2390,7 @@
 			<param index="0" name="light" type="RID" />
 			<param index="1" name="renderers" type="int" enum="RenderingServer.ShadowRenderer" is_bitfield="true" />
 			<description>
-				Sets the renderers that draw this light's shadow while [method light_set_shadow] is enabled. Equivalent to [member Light3D.shadow_renderers].
+				Sets the renderers that draw this light's shadow while [method light_set_shadow] is enabled (for the path tracer, also while [member ProjectSettings.rendering/pathtracing/force_light_shadows] is [code]true[/code]). Equivalent to [member Light3D.shadow_renderers].
 			</description>
 		</method>
 		<method name="lightmap_create">

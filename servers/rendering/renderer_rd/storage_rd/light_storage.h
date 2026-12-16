@@ -92,8 +92,18 @@ private:
 
 		Dependency dependency;
 
-		bool has_shadow_in(RSE::ShadowRenderer p_renderer) const { return is_shadow_drawn_by(shadow, param[RSE::LIGHT_PARAM_SHADOW_OPACITY], shadow_renderers, p_renderer); }
+		bool has_shadow_in(RSE::ShadowRenderer p_renderer) const {
+			return is_shadow_drawn_by(shadow || is_shadow_forced_in(p_renderer), param[RSE::LIGHT_PARAM_SHADOW_OPACITY], shadow_renderers, p_renderer);
+		}
+		// Distance fade of the shadow's opacity, at p_distance from the camera.
+		float get_shadow_distance_fade(RSE::ShadowRenderer p_renderer, float p_distance) const {
+			return distance_fade && !is_shadow_forced_in(p_renderer) ? distance_fade_factor(p_distance, distance_fade_shadow, distance_fade_length) : 1.0f;
+		}
 	};
+
+	// rendering/pathtracing/force_light_shadows: the path tracer draws every light's shadow, Light3D.shadow_enabled or not and
+	// at every distance: both are there to spare the rasterizer's shadow maps.
+	static bool is_shadow_forced_in(RSE::ShadowRenderer p_renderer);
 
 	mutable RID_Owner<Light, true> light_owner;
 
@@ -657,7 +667,7 @@ public:
 		return light->has_shadow_in(RSE::SHADOW_RENDERER_RASTERIZER);
 	}
 
-	// Whether the path tracer draws this light's shadow (Light3D.shadow_renderers).
+	// Whether the path tracer draws this light's shadow (Light3D.shadow_renderers, rendering/pathtracing/force_light_shadows).
 	_FORCE_INLINE_ bool light_has_path_traced_shadow(RID p_light) const {
 		const Light *light = light_owner.get_or_null(p_light);
 		ERR_FAIL_NULL_V(light, false);
@@ -673,8 +683,7 @@ public:
 		if (!light->has_shadow_in(RSE::SHADOW_RENDERER_PATH_TRACER)) {
 			return 0.0f;
 		}
-		const float fade = light->distance_fade ? distance_fade_factor(p_distance, light->distance_fade_shadow, light->distance_fade_length) : 1.0f;
-		return light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * fade;
+		return light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * light->get_shadow_distance_fade(RSE::SHADOW_RENDERER_PATH_TRACER, p_distance);
 	}
 
 	virtual bool light_has_projector(RID p_light) const override {

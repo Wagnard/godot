@@ -3927,6 +3927,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/decals", PROPERTY_HINT_ENUM, "All Hits,Skip After Diffuse,Singular Only"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/max_transparency_layers", PROPERTY_HINT_RANGE, "0,64,1"), 0);
 	GLOBAL_DEF("rendering/pathtracing/shadow_groups", true);
+	GLOBAL_DEF("rendering/pathtracing/force_light_shadows", true);
 	GLOBAL_DEF("rendering/pathtracing/specular_energy_compensation", true);
 	GLOBAL_DEF("rendering/pathtracing/raster_brdf", true);
 	GLOBAL_DEF("rendering/pathtracing/ray_cones", true);

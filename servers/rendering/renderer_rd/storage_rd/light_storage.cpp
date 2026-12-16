@@ -370,6 +370,10 @@ bool LightStorage::light_get_shadow_ray_traced(RID p_light) const {
 	return light->shadow_ray_traced;
 }
 
+bool LightStorage::is_shadow_forced_in(RSE::ShadowRenderer p_renderer) {
+	return p_renderer == RSE::SHADOW_RENDERER_PATH_TRACER && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/force_light_shadows");
+}
+
 void LightStorage::light_set_shadow_renderers(RID p_light, BitField<RSE::ShadowRenderer> p_renderers) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -1132,21 +1136,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 		light_data.attenuation = light->param[RSE::LIGHT_PARAM_ATTENUATION];
 
-		// Reuse fade begin, fade length and distance for shadow LOD determination later.
-		float fade_begin = 0.0;
-		float fade_shadow = 0.0;
-		float fade_length = 0.0;
-
-		float fade = 1.0;
-		float shadow_opacity_fade = 1.0;
-		if (light->distance_fade) {
-			fade_begin = light->distance_fade_begin;
-			fade_shadow = light->distance_fade_shadow;
-			fade_length = light->distance_fade_length;
-
-			fade = distance_fade_factor(distance, fade_begin, fade_length);
-			shadow_opacity_fade = distance_fade_factor(distance, fade_shadow, fade_length);
-		}
+		const float fade = light->distance_fade ? distance_fade_factor(distance, light->distance_fade_begin, light->distance_fade_length) : 1.0f;
+		const float shadow_opacity_fade = light->get_shadow_distance_fade(p_render_data->shadow_renderer, distance);
 
 		float energy = sign * light->param[RSE::LIGHT_PARAM_ENERGY] * fade;
 
@@ -1270,13 +1261,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
 				has_shadow;
 
-		bool in_shadow_range = true;
-		if ((needs_shadow || ray_query_shadow) && light->distance_fade) {
-			if (distance > light->distance_fade_shadow + light->distance_fade_length) {
-				// Out of range, don't draw shadows to improve performance.
-				in_shadow_range = false;
-			}
-		}
+		// Out of range, don't draw shadows to improve performance.
+		const bool in_shadow_range = shadow_opacity_fade > 0.0;
 
 		if (needs_shadow && in_shadow_range) {
 			// fill in the shadow information
