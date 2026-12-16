@@ -136,6 +136,7 @@ public:
 		Vector<uint8_t> ubo_data[2]; // 0: linear buffer; 1: sRGB buffer.
 		RID uniform_buffer[2]; // 0: linear buffer; 1: sRGB buffer.
 		Vector<RID> texture_cache;
+		bool upload_failed = false; // The uniform buffer misses the last parameters: _update_queued_materials() sends them again.
 	};
 
 	struct Samplers {

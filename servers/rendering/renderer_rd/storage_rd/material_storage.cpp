@@ -1173,7 +1173,7 @@ void MaterialStorage::MaterialData::free_parameters_uniform_set(RID p_uniform_se
 }
 
 bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material) {
-	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
+	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size || (p_ubo_size && uniform_buffer[p_use_linear_color].is_null())) {
 		p_uniform_dirty = true;
 		if (uniform_buffer[p_use_linear_color].is_valid()) {
 			RD::get_singleton()->free_rid(uniform_buffer[p_use_linear_color]);
@@ -1197,7 +1197,9 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	//check whether buffer changed
 	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
 		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
-		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
+		if (uniform_buffer[p_use_linear_color].is_null() || RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw()) != OK) {
+			upload_failed = true;
+		}
 	}
 
 	uint32_t tex_uniform_count = 0U;
@@ -1230,6 +1232,10 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	if (!p_textures_dirty && uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) {
 		//no reason to update uniform set, only UBO (or nothing) was needed to update
 		return false;
+	}
+
+	if (p_ubo_size && uniform_buffer[p_use_linear_color].is_null()) {
+		return true; // It could not be created: no uniform set either, until it is (upload_failed).
 	}
 
 	Vector<RD::Uniform> uniforms;
@@ -2178,21 +2184,26 @@ void MaterialStorage::_update_global_shader_uniforms() {
 		uint32_t total_regions = 1 + (global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE);
 		if (total_regions / global_shader_uniforms.buffer_dirty_region_count <= 4) {
 			// 25% of regions dirty, just update all buffer
-			RD::get_singleton()->buffer_update(global_shader_uniforms.buffer, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size, global_shader_uniforms.buffer_values);
-			memset(global_shader_uniforms.buffer_dirty_regions, 0, sizeof(bool) * total_regions);
+			if (RD::get_singleton()->buffer_update(global_shader_uniforms.buffer, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size, global_shader_uniforms.buffer_values) == OK) {
+				memset(global_shader_uniforms.buffer_dirty_regions, 0, sizeof(bool) * total_regions);
+				global_shader_uniforms.buffer_dirty_region_count = 0;
+			}
 		} else {
 			uint32_t region_byte_size = sizeof(GlobalShaderUniforms::Value) * GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE;
+			uint32_t buffer_byte_size = sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size;
 
 			for (uint32_t i = 0; i < total_regions; i++) {
 				if (global_shader_uniforms.buffer_dirty_regions[i]) {
-					RD::get_singleton()->buffer_update(global_shader_uniforms.buffer, i * region_byte_size, region_byte_size, &global_shader_uniforms.buffer_values[i * GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE]);
-
-					global_shader_uniforms.buffer_dirty_regions[i] = false;
+					// The last region ends with the buffer, whose size is the project's.
+					const uint32_t offset = i * region_byte_size;
+					if (RD::get_singleton()->buffer_update(global_shader_uniforms.buffer, offset, MIN(region_byte_size, buffer_byte_size - offset), &global_shader_uniforms.buffer_values[i * GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE]) == OK) {
+						global_shader_uniforms.buffer_dirty_regions[i] = false;
+						global_shader_uniforms.buffer_dirty_region_count--;
+					}
 				}
 			}
 		}
-
-		global_shader_uniforms.buffer_dirty_region_count = 0;
+		// A region whose upload failed stays dirty: it is sent again with the next frame.
 	}
 
 	if (global_shader_uniforms.must_update_buffer_materials) {
@@ -2626,12 +2637,20 @@ void MaterialStorage::_update_queued_materials() {
 		Material *material = E->self();
 		copy.remove(E);
 		bool uniforms_changed = false;
+		bool upload_failed = false;
 
 		if (material->data) {
+			material->data->upload_failed = false;
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
+			upload_failed = material->data->upload_failed;
 		}
 		material->texture_dirty = false;
 		material->uniform_dirty = false;
+
+		if (upload_failed) {
+			// Nothing else would ask for them again before a parameter changes.
+			_material_queue_update(material, true, false);
+		}
 
 		if (uniforms_changed) {
 			//some implementations such as 3D renderer cache the material uniform set, so update is required
