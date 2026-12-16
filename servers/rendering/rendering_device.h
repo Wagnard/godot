@@ -378,6 +378,8 @@ public:
 #endif
 
 private:
+	struct TransferWorker;
+
 	/******************/
 	/**** CALLBACK ****/
 	/******************/
@@ -520,7 +522,6 @@ public:
 	uint32_t _texture_layer_count(Texture *p_texture) const;
 	uint32_t _texture_alignment(Texture *p_texture) const;
 	// p_data holds the texture's first p_data_mipmaps levels: only those are written and transitioned.
-	struct TransferWorker;
 	Error _texture_initialize(Texture *p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, uint32_t p_data_mipmaps, RDD::TextureLayout p_dst_layout, TransferWorker *p_transfer_worker);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
