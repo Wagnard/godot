@@ -48,6 +48,8 @@
 // kBufferTypeUIAlpha and DLSSGOptions::enableUserInterfaceRecomposition (bReserved16 in the bundled
 // headers) exist since Streamline 2.12, in the same struct version.
 static constexpr sl::BufferType DLSS_BUFFER_TYPE_UI_ALPHA = 69; // sl::kBufferTypeUIAlpha
+// Ray Reconstruction's responsivity mask: Streamline 2.12+ (DLSS-RR Integration Guide, 3.4.14), not in the bundled headers.
+static constexpr sl::BufferType DLSS_BUFFER_TYPE_RESPONSIVITY_MASK = 68; // sl::kBufferTypeResponsivityMask
 
 // GODOT_PARALLEL_RECORDING_STATS=1 prints where the DLSS callback's time goes.
 enum DLSSCallbackSection {
@@ -173,6 +175,7 @@ struct DLSSCallbackPayload {
 	DLSSResolvedTexture rr_color_before_transparency;
 	DLSSResolvedTexture rr_transparency_layer;
 	DLSSResolvedTexture rr_velocity; // Ray Reconstruction's own motion vectors, when it gets others than DLSS-G.
+	DLSSResolvedTexture rr_responsivity; // Ray Reconstruction's responsivity mask, D3D12 only.
 	// The compositor sets the HUD-less color and UI alpha after the 3D pass: they are captured when the frame's
 	// recording ends, or by the callback itself if the graph is replayed earlier (a flush).
 	bool hudless_final = false;
@@ -481,6 +484,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		if (p_params.dlss_rr_velocity.is_valid()) {
 			payload->rr_velocity = dlss_resolve_texture(p_params.dlss_rr_velocity);
 		}
+		if (p_params.dlss_rr_responsivity.is_valid()) {
+			payload->rr_responsivity = dlss_resolve_texture(p_params.dlss_rr_responsivity);
+		}
 		if (p_params.dlss_rr_transparency_layer.is_valid()) {
 			payload->rr_transparency_layer = dlss_resolve_texture(p_params.dlss_rr_transparency_layer);
 		}
@@ -488,7 +494,7 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	dlss_pending_payloads.push_back(payload);
 
 	// Inject DLSS into the render graph
-	RD::CallbackResource res[11]; // Color, output, depth, motion, the five DLSS-RR guides, its motion vectors and the transparency layer.
+	RD::CallbackResource res[12]; // Color, output, depth, motion, the five DLSS-RR guides, its motion vectors, responsivity and the transparency layer.
 	int num_resources = 0;
 	res[num_resources++].rid = p_params.color;
 	res[num_resources++].rid = p_params.output;
@@ -516,6 +522,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		}
 		if (p_params.dlss_rr_velocity.is_valid()) {
 			res[num_resources++].rid = p_params.dlss_rr_velocity;
+		}
+		if (p_params.dlss_rr_responsivity.is_valid()) {
+			res[num_resources++].rid = p_params.dlss_rr_responsivity;
 		}
 		if (p_params.dlss_rr_transparency_layer.is_valid()) {
 			res[num_resources++].rid = p_params.dlss_rr_transparency_layer;
@@ -938,7 +947,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 
 	// Evaluate DLSS Super Resolution or DLSS Ray Reconstruction
 	if (context->currentDlssOptions.mode != sl::DLSSMode::eOff) {
-		const sl::BaseStructure *inputs[2] = { &context->viewport };
+		const sl::BaseStructure *inputs[3] = { &context->viewport };
 		uint32_t num_inputs = 1;
 		sl::Result result;
 
@@ -951,6 +960,14 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 				int num_resources = 0;
 				assignResource(&velocity_resource, &velocity_tag, num_resources, p_payload.rr_velocity, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilEvaluate);
 				inputs[num_inputs++] = &velocity_tag;
+			}
+			// Its responsivity mask, a local tag too: no other feature reads one.
+			sl::Resource responsivity_resource;
+			sl::ResourceTag responsivity_tag;
+			if (p_payload.rr_responsivity.valid) {
+				int num_resources = 0;
+				assignResource(&responsivity_resource, &responsivity_tag, num_resources, p_payload.rr_responsivity, DLSS_BUFFER_TYPE_RESPONSIVITY_MASK, sl::ResourceLifecycle::eValidUntilEvaluate);
+				inputs[num_inputs++] = &responsivity_tag;
 			}
 			// Use DLSS Ray Reconstruction
 			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS_RR, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
@@ -1093,6 +1110,10 @@ bool DLSSEffect::is_ready(DLSSContext *p_context) {
 	}
 	return true;
 }
+
+bool DLSSEffect::rr_reads_responsivity_mask() {
+	return RD::get_singleton()->get_device_api_name().to_lower() == "d3d12";
+}
 #else
 bool DLSSEffect::frame_generation_wants_hudless() {
 	return false;
@@ -1104,6 +1125,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {}
 void DLSSEffect::pause_frame_generation(DLSSContext *p_context) {}
 void DLSSEffect::_pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
 bool DLSSEffect::is_ready(DLSSContext *p_context) {
+	return false;
+}
+bool DLSSEffect::rr_reads_responsivity_mask() {
 	return false;
 }
 void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPayload &p_payload) {}

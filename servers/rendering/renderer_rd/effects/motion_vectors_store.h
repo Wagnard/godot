@@ -59,12 +59,21 @@ class MotionVectorsStore {
 
 	struct HistoryRejectionPushConstant {
 		int32_t size[2];
-		int32_t pad[2];
+		float responsivity;
+		uint32_t pad;
+	};
+
+	enum HistoryRejectionVariant {
+		HISTORY_REJECTION_VELOCITY,
+		HISTORY_REJECTION_RESPONSIVITY_MASK,
+		HISTORY_REJECTION_MAX,
 	};
 
 	MotionVectorHistoryRejectionShaderRD rejection_shader;
 	RID rejection_shader_version;
-	RID rejection_pipeline;
+	RID rejection_pipelines[HISTORY_REJECTION_MAX];
+
+	void _reject_history(HistoryRejectionVariant p_variant, RID p_marks, RID p_velocity, RID p_output, float p_responsivity);
 
 public:
 	MotionVectorsStore();
@@ -84,5 +93,8 @@ public:
 	// Writes p_velocity (completed) to p_output, with a vector that leaves the screen where an animated sprite just changed its
 	// picture (p_marks' alpha is 2): a temporal upscaler given p_output has no history for those pixels.
 	void reject_history(RID p_marks, RID p_velocity, RID p_output);
+	// Writes DLSS Ray Reconstruction's responsivity mask (R16F) to p_output: p_responsivity where an animated sprite just changed
+	// its picture (p_marks' alpha is 2), 0 elsewhere.
+	void write_responsivity_mask(RID p_marks, RID p_output, float p_responsivity);
 };
 } //namespace RendererRD

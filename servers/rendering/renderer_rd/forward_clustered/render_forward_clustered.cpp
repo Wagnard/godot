@@ -3316,13 +3316,26 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			_decode_motion_vectors(p_render_data, params.depth, v);
 			if (p_dlss_rr.active && rb_data->dlss_rr_picture_changed) {
 				// A sprite that changed its picture in place did not move: RR would keep blending the previous picture into the
-				// new one, worst in the shade, where the two have no other difference it could see. Its history is rejected there
-				// by a motion vector that leaves the screen, for RR alone: frame generation keeps the sprite's real motion.
-				if (!rb->has_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"))) {
-					rb->create_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"), RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1);
+				// new one, worst in the shade, where the two have no other difference it could see.
+				const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+				if (dlss_effect->rr_reads_responsivity_mask()) {
+					// RR's documented input for it, the responsivity mask (DLSS-RR Integration Guide, 3.4.14). At +10, beyond the
+					// nominal [-1, 1] (+10 and +50 gave the same images): it keeps less of the previous picture than the vector below,
+					// but RR does not start these pixels again from one sample, which made the decor around them boil.
+					if (!rb->has_texture(RB_SCOPE_DLSS_RR, SNAME("responsivity"))) {
+						rb->create_texture(RB_SCOPE_DLSS_RR, SNAME("responsivity"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1);
+					}
+					params.dlss_rr_responsivity = rb->get_texture(RB_SCOPE_DLSS_RR, SNAME("responsivity"));
+					motion_vectors_store->write_responsivity_mask(params.dlss_rr_specular_albedo, params.dlss_rr_responsivity, 10.0f);
+				} else {
+					// Its history is rejected there by a motion vector that leaves the screen, for RR alone: frame generation keeps
+					// the sprite's real motion.
+					if (!rb->has_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"))) {
+						rb->create_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"), RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1);
+					}
+					params.dlss_rr_velocity = rb->get_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"));
+					motion_vectors_store->reject_history(params.dlss_rr_specular_albedo, params.velocity, params.dlss_rr_velocity);
 				}
-				params.dlss_rr_velocity = rb->get_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"));
-				motion_vectors_store->reject_history(params.dlss_rr_specular_albedo, params.velocity, params.dlss_rr_velocity);
 			}
 			rb->set_upscaler_ready(dlss_effect->is_ready(rb_data->get_dlss_context()));
 			dlss_effect->upscale(params);

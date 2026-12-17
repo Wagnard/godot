@@ -79,6 +79,8 @@ public:
 		RID dlss_rr_color_before_transparency; // Noisy color before the transparent pass (optional)
 		// Motion vectors for Ray Reconstruction alone, in place of velocity, which frame generation keeps (optional).
 		RID dlss_rr_velocity;
+		// Ray Reconstruction's responsivity mask, R16F (optional; DLSSEffect::rr_reads_responsivity_mask()).
+		RID dlss_rr_responsivity;
 		RID dlss_rr_transparency_layer; // Unshaded transparent effects, premultiplied RGBA, upscaled but not denoised (optional)
 	} last_parameters;
 	DLSSEffect *last_effect = nullptr;
@@ -96,6 +98,9 @@ public:
 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
 	void upscale(const DLSSContext::Parameters &p_params);
 	bool is_ready(DLSSContext *context);
+	// Whether Ray Reconstruction gets DLSSContext::Parameters::dlss_rr_responsivity: sl.dlss_d (Streamline 2.14) hands the
+	// responsivity mask to NGX on D3D12 only, its Vulkan path leaves it out.
+	static bool rr_reads_responsivity_mask();
 	// A frame of this context's view that shows its last image again: DLSS-G generates none from it, and goes on with the next
 	// upscale(). Render thread.
 	void pause_frame_generation(DLSSContext *p_context);
