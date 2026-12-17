@@ -41,24 +41,42 @@ vec3 fog_sample_radiance(vec3 vertex, float mip_level) {
 
 #include "../fog_inc.glsl"
 
-/// Apply environment fog for the ray segment that was just traversed.
-/// Attenuates throughput and adds in-scattered fog color.
-void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float segment_dist, inout vec3 radiance, inout vec3 throughput) {
+/// The environment fog over the segment of a path that ends p_segment_t along a ray: it hides that much of what lies
+/// beyond (throughput) and adds its own light (radiance).
+/// - The camera's own ray (p_camera_segment), from the camera to what it sees: as raster fogs that surface, by its distance
+///   to the camera and its height (fog_process()).
+/// - Any other segment: the fog along that segment alone, as a medium whose transmittance multiplies over a path's segments
+///   (pbrt-v4, section 11.2, "Transmittance"; Unity HDRP's path tracer fogs every segment from its own origin over its own
+///   length). The exponential fog over the segment's length. The depth fog is a distance from the camera
+///   (fog_depth_begin, fog_depth_end), which no other segment has: none there, as Unreal's path tracer leaves out the
+///   fog's camera distance controls. The height fog, which Godot defines by a point's height alone, whatever its distance,
+///   at the surface the segment ends on (p_surface: false for a point vertex() removed, which the segment goes through).
+///   The fog's color (sun scatter, aerial perspective) is the one seen along the segment.
+void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float p_segment_t, bool p_camera_segment, bool p_surface, inout vec3 radiance, inout vec3 throughput) {
 	if (!RT_FOG_ENABLED()) {
 		return;
 	}
-
-	// Build a view-space vertex along the ray direction at the hit distance.
-	// fog_process needs view-space position for distance and height calculations.
-	mat4 view_mat = transpose(mat4(
+	const mat4 view_mat = transpose(mat4(
 			scene_data_block.data.view_matrix[0],
 			scene_data_block.data.view_matrix[1],
 			scene_data_block.data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
-	vec3 world_hit = p_ray_origin + p_ray_dir * segment_dist;
-	vec3 vertex = (view_mat * vec4(world_hit, 1.0)).xyz;
-
-	vec4 fog = fog_process(scene_data_block.data, vertex);
+	const vec3 world_hit = p_ray_origin + p_ray_dir * p_segment_t;
+	vec4 fog;
+	if (p_camera_segment) {
+		fog = fog_process(scene_data_block.data, (view_mat * vec4(world_hit, 1.0)).xyz);
+	} else {
+		// The segment in view space, from its own origin: the color's direction and distance.
+		fog = fog_process(scene_data_block.data, mat3(view_mat) * (p_ray_dir * p_segment_t));
+		fog.a = 0.0;
+		if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_DEPTH_FOG) == 0u) {
+			fog.a = 1.0 - exp(min(0.0, -p_segment_t * scene_data_block.data.fog_density));
+		}
+		if (p_surface && abs(scene_data_block.data.fog_height_density) >= 0.0001) {
+			const float y_dist = world_hit.y - scene_data_block.data.fog_height;
+			fog.a = max(fog.a, 1.0 - exp(min(0.0, y_dist * scene_data_block.data.fog_height_density)));
+		}
+	}
 	radiance += throughput * fog.rgb * fog.a;
 	throughput *= (1.0 - fog.a);
 }
@@ -346,8 +364,9 @@ vec3 rt_light_spawn_point(vec3 p_hit_pos, HitRecord r, vec3 p_dir) {
 
 /// Production shading: emissive + NEE direct lighting + BRDF importance sampling + next bounce.
 /// Also handles DLSS-RR G-buffer output on primary ray. False when the path ends here; else the next ray leaves the hit
-/// along r_next_dir, from the hit offset along r_offset_normal.
-bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p_ray_dir, out vec3 r_offset_normal, out vec3 r_next_dir) {
+/// along r_next_dir, from the hit offset along r_offset_normal. p_camera_segment: the hit is what the camera's own ray sees
+/// (apply_segment_fog()).
+bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p_ray_dir, bool p_camera_segment, out vec3 r_offset_normal, out vec3 r_next_dir) {
 	r_offset_normal = r.geometry_normal;
 	r_next_dir = p_ray_dir;
 	const vec3 hit_pos = rt_hit_point(p_ray_origin, p_ray_dir, r.hit_t);
@@ -365,8 +384,11 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	uint total_bounces = get_total_bounces(ps.packed_bounces_flags);
 	uint diffuse_bounces = get_diffuse_bounces(ps.packed_bounces_flags);
 
-	// Environment fog for this ray segment (before surface contribution).
-	apply_segment_fog(p_ray_origin, p_ray_dir, r.hit_t, ps.radiance, ps.throughput);
+	// Environment fog for this ray segment (before surface contribution), unless the material asks for none (render_mode
+	// fog_disabled): raster leaves its surface unfogged, the path tracer the segments that reach it.
+	if ((materials[r.geometry_idx].flags & MAT_FLAG_FOG_DISABLED) == 0u) {
+		apply_segment_fog(p_ray_origin, p_ray_dir, r.hit_t, p_camera_segment, true, ps.radiance, ps.throughput);
+	}
 
 	// Emissive contribution; raster's unshaded output is the albedo alone. An unshaded surface is seen, in reflections too,
 	// but lights nothing, as in raster: its albedo after a diffuse bounce made small unshaded shapes (candle flames) into
@@ -1099,7 +1121,13 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 		return false;
 	}
 	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
+	// The camera's own ray, as far as the surface it sees: the fog to it is raster's (apply_segment_fog()).
+	const bool camera_segment = p_camera_ray && get_total_bounces(ps.packed_bounces_flags) == 0u;
 	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
+		if (!camera_segment) {
+			// The fog along the part of the segment before the point vertex() removed (the camera's is taken whole, at its end).
+			apply_segment_fog(ray_origin, ray_dir, r.hit_t, false, false, ps.radiance, ps.throughput);
+		}
 		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
 #ifdef RT_RAY_CONES
 		path_cone_advance(ps, r.hit_t);
@@ -1108,7 +1136,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	}
 	vec3 offset_normal;
 	vec3 next_dir;
-	if (!shade_and_bounce(ps, r, ray_origin, ray_dir, offset_normal, next_dir)) {
+	if (!shade_and_bounce(ps, r, ray_origin, ray_dir, camera_segment, offset_normal, next_dir)) {
 		return false;
 	}
 	ray_origin = rt_spawn_point(hit_pos, r, offset_normal);
@@ -1261,7 +1289,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 #endif
 			vec3 offset_normal;
 			vec3 next_dir;
-			const bool bounced = shade_and_bounce(ls, r, p_camera_origin, p_camera_dir, offset_normal, next_dir);
+			const bool bounced = shade_and_bounce(ls, r, p_camera_origin, p_camera_dir, true, offset_normal, next_dir);
 			ps.rng_state = ls.rng_state;
 			layers_light += blend == PEEL_BLEND_SUB ? -ls.radiance : ls.radiance;
 			// Subtract takes light away: its bounce is not a continuation.

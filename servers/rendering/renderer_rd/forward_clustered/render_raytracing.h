@@ -393,6 +393,8 @@ enum {
 	RT_MAT_FLAG_ANISOTROPIC_FILTER = 8192u, // texture_filter LINEAR_WITH_MIPMAPS_ANISOTROPIC.
 	RT_MAT_FLAG_AO_TEXTURE = 16384u, // Ambient occlusion from its texture, on UV1.
 	RT_MAT_FLAG_AO_ORM = 32768u, // Ambient occlusion from the ORM texture's red channel.
+	// Bits 16-21: RT_MAT_ROUGHNESS_CHANNEL_SHIFT, RT_MAT_METALLIC_CHANNEL_SHIFT; 28-31: the shading modes (below).
+	RT_MAT_FLAG_FOG_DISABLED = 1u << 22, // render_mode fog_disabled: no fog over the segments that reach the surface.
 };
 
 // The channels BaseMaterial3D reads its roughness (orm_texture_idx) and metallic (metallic_texture_idx) textures in, in

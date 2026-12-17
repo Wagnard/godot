@@ -3822,6 +3822,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	const SceneShaderForwardClustered::MaterialData *forward_material = static_cast<const SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(p_material_rid, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 	if (forward_material && forward_material->shader_data) {
 		mat.flags |= rt_material_shading_mode_flags(forward_material->shader_data->diffuse_mode, forward_material->shader_data->specular_mode);
+		if (forward_material->shader_data->fog_disabled) {
+			mat.flags |= RT_MAT_FLAG_FOG_DISABLED;
+		}
 	}
 
 	// Helper lambda to get texture from material parameter

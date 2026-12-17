@@ -158,6 +158,7 @@ struct MaterialData {
 #define MAT_FLAG_ANISOTROPIC_FILTER 8192u
 #define MAT_FLAG_AO_TEXTURE 16384u
 #define MAT_FLAG_AO_ORM 32768u
+#define MAT_FLAG_FOG_DISABLED (1u << 22) // RT_MAT_FLAG_FOG_DISABLED: render_mode fog_disabled.
 // The channels of the roughness (orm_texture_idx) and metallic (metallic_texture_idx) textures, 3 bits each:
 // 0-3 red to alpha, 4 the mean of red, green and blue (RTTextureChannel).
 #define MAT_ROUGHNESS_CHANNEL_SHIFT 16u
