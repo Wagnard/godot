@@ -46,6 +46,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/forward_clustered/rt_alpha_dependencies.h"
+#include "servers/rendering/renderer_rd/forward_clustered/rt_shader_derivatives.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/rendering_compilation_pool.h"
@@ -697,158 +698,6 @@ static String _depth_buffer_reads(const String &p_code) {
 	return result;
 }
 
-// Ray tracing stages have no implicit derivatives (implicit level of detail sampling is defined for the Fragment execution
-// model and those with workgroups only: SPV_KHR_compute_shader_derivatives), so texture() and textureProj() read mip 0
-// there. texture() calls in fragment code become textureGrad() with the screen derivatives of the coordinates (dFdx() is
-// defined by the hit shaders), and textureProj() on 2D samplers becomes textureProjGrad() with the derivatives of the projected
-// coordinates (GLSL 4.60 section 8.9.2: textureProjGrad()'s derivatives "are assumed to be already projected"),
-// rt_texture_proj_coord() (raytracing_custom_globals_inc.glsl). Shadow and other samplers are left as they are.
-static String _texture_calls_with_gradients(const String &p_code) {
-	static const String texture_call = "texture(";
-	static const String proj_call = "textureProj(";
-	String result;
-	int from = 0;
-	while (true) {
-		const int texture_start = p_code.find(texture_call, from);
-		const int proj_start = p_code.find(proj_call, from);
-		const bool proj = proj_start >= 0 && (texture_start < 0 || proj_start < texture_start);
-		const int start = proj ? proj_start : texture_start;
-		const int call_length = proj ? proj_call.length() : texture_call.length();
-		if (start < 0) {
-			result += p_code.substr(from);
-			break;
-		}
-		const char32_t before = start > 0 ? p_code[start - 1] : U' ';
-		if (is_ascii_identifier_char(before)) {
-			result += p_code.substr(from, start + call_length - from);
-			from = start + call_length;
-			continue;
-		}
-		// Split the arguments at the top level.
-		Vector<String> args;
-		int depth = 0;
-		int arg_begin = start + call_length;
-		int i = arg_begin;
-		for (; i < p_code.length(); i++) {
-			const char32_t c = p_code[i];
-			if (c == '(' || c == '[') {
-				depth++;
-			} else if (c == ')' || c == ']') {
-				if (depth == 0) {
-					break;
-				}
-				depth--;
-			} else if (c == ',' && depth == 0) {
-				args.push_back(p_code.substr(arg_begin, i - arg_begin).strip_edges());
-				arg_begin = i + 1;
-			}
-		}
-		if (i >= p_code.length()) {
-			result += p_code.substr(from);
-			break;
-		}
-		args.push_back(p_code.substr(arg_begin, i - arg_begin).strip_edges());
-
-		String grad_swizzle;
-		bool supported = args.size() == 2 || args.size() == 3;
-		const bool sampler_2d = args[0].begins_with("sampler2D(") || args[0].begins_with("usampler2D(") || args[0].begins_with("isampler2D(");
-		if (proj) {
-			supported = supported && sampler_2d;
-		} else if (args[0].begins_with("sampler2DArray(") || args[0].begins_with("usampler2DArray(") || args[0].begins_with("isampler2DArray(")) {
-			grad_swizzle = ".xy";
-		} else if (sampler_2d || args[0].begins_with("sampler3D(") || args[0].begins_with("samplerCube(")) {
-			grad_swizzle = "";
-		} else {
-			supported = false;
-		}
-		result += p_code.substr(from, start - from);
-		if (!supported) {
-			result += p_code.substr(start, i + 1 - start);
-		} else {
-			const String coord = _texture_calls_with_gradients(args[1]);
-			// A bias scales the footprint the way it offsets the LOD.
-			const String scale = args.size() == 3 ? " * exp2(" + _texture_calls_with_gradients(args[2]) + ")" : String();
-			if (proj) {
-				const String projected = "rt_texture_proj_coord(" + coord + ")";
-				result += "textureProjGrad(" + _texture_calls_with_gradients(args[0]) + ", " + coord + ", dFdx(" + projected + ")" + scale + ", dFdy(" + projected + ")" + scale + ")";
-			} else {
-				result += "textureGrad(" + _texture_calls_with_gradients(args[0]) + ", " + coord + ", dFdx(" + coord + ")" + grad_swizzle + scale + ", dFdy(" + coord + ")" + grad_swizzle + scale + ")";
-			}
-		}
-		from = i + 1;
-	}
-	return result;
-}
-
-// textureQueryLod() needs implicit derivatives, which ray tracing stages do not have (it only exists in fragment shaders):
-// a material calling it failed to compile as a hit group (godot3d's tree impostors). Its calls on 2D, 2D array and 3D
-// samplers become rt_query_lod() (raytracing_custom_globals_inc.glsl), the level of detail computed as the GLSL
-// specification defines it (section 8.14.1, "Scale Factor and Level of Detail") from the screen derivatives the hit
-// shaders already reconstruct for texture(). Other samplers are left as they are.
-static String _texture_query_lod_calls(const String &p_code) {
-	static const String function = "textureQueryLod(";
-	String result;
-	int from = 0;
-	while (true) {
-		const int start = p_code.find(function, from);
-		if (start < 0) {
-			result += p_code.substr(from);
-			break;
-		}
-		const char32_t before = start > 0 ? p_code[start - 1] : U' ';
-		if (is_ascii_identifier_char(before)) {
-			result += p_code.substr(from, start + function.length() - from);
-			from = start + function.length();
-			continue;
-		}
-		// Split the arguments at the top level.
-		Vector<String> args;
-		int depth = 0;
-		int arg_begin = start + function.length();
-		int i = arg_begin;
-		for (; i < p_code.length(); i++) {
-			const char32_t c = p_code[i];
-			if (c == '(' || c == '[') {
-				depth++;
-			} else if (c == ')' || c == ']') {
-				if (depth == 0) {
-					break;
-				}
-				depth--;
-			} else if (c == ',' && depth == 0) {
-				args.push_back(p_code.substr(arg_begin, i - arg_begin).strip_edges());
-				arg_begin = i + 1;
-			}
-		}
-		if (i >= p_code.length()) {
-			result += p_code.substr(from);
-			break;
-		}
-		args.push_back(p_code.substr(arg_begin, i - arg_begin).strip_edges());
-
-		String size;
-		bool supported = args.size() == 2;
-		if (supported && (args[0].begins_with("sampler2D(") || args[0].begins_with("usampler2D(") || args[0].begins_with("isampler2D("))) {
-			size = "vec2(textureSize(" + args[0] + ", 0))";
-		} else if (supported && (args[0].begins_with("sampler2DArray(") || args[0].begins_with("usampler2DArray(") || args[0].begins_with("isampler2DArray("))) {
-			size = "vec2(textureSize(" + args[0] + ", 0).xy)";
-		} else if (supported && args[0].begins_with("sampler3D(")) {
-			size = "vec3(textureSize(" + args[0] + ", 0))";
-		} else {
-			supported = false;
-		}
-		result += p_code.substr(from, start - from);
-		if (!supported) {
-			result += p_code.substr(start, i + 1 - start);
-		} else {
-			const String coord = _texture_query_lod_calls(args[1]);
-			result += "rt_query_lod(" + size + ", dFdx(" + coord + "), dFdy(" + coord + "), textureQueryLevels(" + args[0] + "))";
-		}
-		from = i + 1;
-	}
-	return result;
-}
-
 void SceneShaderRaytracing::_strip_texture_globals(String &r_globals, const String &p_tex_name) {
 	const String decl_marker = " " + _uniform_identifier(p_tex_name) + ";";
 	int pos = r_globals.find(decl_marker);
@@ -1097,9 +946,10 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 		}
 	}
 	r_entry.vertex_code = gen_code.code.has("vertex") ? gen_code.code["vertex"] : String();
-	r_entry.fragment_code = _texture_query_lod_calls(_texture_calls_with_gradients(_depth_buffer_reads(gen_code.code.has("fragment") ? gen_code.code["fragment"] : String())));
+	r_entry.fragment_code = _depth_buffer_reads(gen_code.code.has("fragment") ? gen_code.code["fragment"] : String());
 	// The functions vertex() calls too: their derivatives are 0 there, raster's vertex() reads mip 0 as well.
-	r_entry.fragment_globals = _texture_query_lod_calls(_texture_calls_with_gradients(_depth_buffer_reads(gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT])));
+	r_entry.fragment_globals = _depth_buffer_reads(gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
+	RTShaderDerivatives::apply(r_entry.fragment_globals, r_entry.fragment_code);
 	// Hit shaders cannot discard: a discarded hit is ignored by the any-hit shader, which every material that discards
 	// gets, and passed through by the closest hit (raytracing_custom_fragment_inc.glsl).
 	if (r_entry.fragment_code.contains("discard;") || r_entry.fragment_globals.contains("discard;")) {

@@ -37,6 +37,23 @@ vec4 rt_value(vec4 p_value) {
 // Function arguments and the comma operator are evaluated left to right.
 #define dFdx(m_value) rt_difference((rt_push_neighbor(0), rt_value(m_value)), (rt_pop_neighbor(), rt_value(m_value)))
 #define dFdy(m_value) rt_difference((rt_push_neighbor(1), rt_value(m_value)), (rt_pop_neighbor(), rt_value(m_value)))
+// The same where the value at the neighboring pixel is another expression: it reads the variables that follow that pixel next
+// to the fragment code's own (rt_shader_derivatives.cpp).
+#define rt_dFdx(m_neighbor, m_value) rt_difference((rt_push_neighbor(0), rt_value(m_neighbor)), (rt_pop_neighbor(), rt_value(m_value)))
+#define rt_dFdy(m_neighbor, m_value) rt_difference((rt_push_neighbor(1), rt_value(m_neighbor)), (rt_pop_neighbor(), rt_value(m_value)))
+// A value at the neighboring pixel: rt_at(rt_push_neighbor(axis), value, rt_pop_neighbor()).
+float rt_at(int p_push, float p_value, int p_pop) {
+	return p_value;
+}
+vec2 rt_at(int p_push, vec2 p_value, int p_pop) {
+	return p_value;
+}
+vec3 rt_at(int p_push, vec3 p_value, int p_pop) {
+	return p_value;
+}
+vec4 rt_at(int p_push, vec4 p_value, int p_pop) {
+	return p_value;
+}
 #define dFdxCoarse(m_value) dFdx(m_value)
 #define dFdyCoarse(m_value) dFdy(m_value)
 #define dFdxFine(m_value) dFdx(m_value)
@@ -111,7 +128,7 @@ vec4 rt_frag_coord = vec4(0.0);
 vec2 rt_point_coord = vec2(0.5); // A ray hits no point sprite: its center.
 vec3 eye_offset = vec3(0.0); // One view.
 // textureProj() on a 2D sampler becomes textureProjGrad() with the derivatives of these projected coordinates
-// (_texture_calls_with_gradients(), scene_shader_raytracing.cpp).
+// (rt_shader_derivatives.cpp).
 vec2 rt_texture_proj_coord(vec3 p_coord) {
 	return p_coord.xy / p_coord.z;
 }
