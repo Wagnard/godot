@@ -3355,7 +3355,7 @@ void fragment_shader(in SceneData scene_data) {
 	albedo_output_buffer.a = alpha;
 
 	normal_output_buffer.rgb = encode24(normal) * 0.5 + 0.5;
-	normal_output_buffer.a = 0.0;
+	normal_output_buffer.a = bool(instance_flags & INSTANCE_FLAGS_PICTURE_CHANGED) ? 1.0 : 0.0; // Read by pt_rasterized_guides.glsl.
 	depth_output_buffer.r = -vertex.z;
 
 	orm_output_buffer.r = ao;

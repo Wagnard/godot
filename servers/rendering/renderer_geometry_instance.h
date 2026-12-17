@@ -63,6 +63,8 @@ public:
 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
 
 	virtual void reset_motion_vectors() = 0;
+	// RenderingServer::instance_picture_changed(), for the renderers whose temporal effects need to know.
+	virtual void set_picture_changed() {}
 
 	// Motion state that instance_set_base() carries over to the geometry instance it creates, so that replacing
 	// the base of a moving instance keeps its motion vector. Renderers without motion vectors keep the defaults.

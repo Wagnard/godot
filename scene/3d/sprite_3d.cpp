@@ -307,6 +307,17 @@ void SpriteBase3D::draw_texture_rect(Ref<Texture2D> p_texture, Rect2 p_dst_rect,
 		RS::get_singleton()->material_set_shader(get_material(), shader_rid);
 		last_shader = shader_rid;
 	}
+
+	bool picture_changed = last_texture != p_texture->get_rid();
+	for (int i = 0; i < 4; i++) {
+		picture_changed = picture_changed || last_vertices[i] != vertices[i] || last_uvs[i] != uvs[i];
+		last_vertices[i] = vertices[i];
+		last_uvs[i] = uvs[i];
+	}
+	if (picture_changed) {
+		RS::get_singleton()->instance_picture_changed(get_instance());
+	}
+
 	if (last_texture != p_texture->get_rid()) {
 		RS::get_singleton()->material_set_param(get_material(), "texture_albedo", p_texture->get_rid());
 		RS::get_singleton()->material_set_param(get_material(), "albedo_texture_size", Vector2i(p_texture->get_width(), p_texture->get_height()));
@@ -787,9 +798,9 @@ SpriteBase3D::SpriteBase3D() {
 	RS::get_singleton()->mesh_add_surface(mesh, sd);
 	set_base(mesh);
 
-	// Path traced, a flat card is drawn by the raster pass over the traced image: lit by a one-sample path, a thin sprite
-	// was noise the denoiser blurred away. Its shadows and reflections stay traced. Whatever its material, as a
-	// material_override replaces the one built here.
+	// Path traced, a flat card can be drawn by the raster pass over the traced image, its shadows and reflections still
+	// traced (off by default: the camera rays see it). Whatever its material, as a material_override replaces the one
+	// built here.
 	RS::get_singleton()->instance_geometry_set_flag(get_instance(), RSE::INSTANCE_FLAG_PATHTRACING_RASTERIZED, GLOBAL_GET_CACHED(bool, "rendering/pathtracing/rasterize_sprites"));
 }
 

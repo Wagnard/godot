@@ -172,6 +172,7 @@ struct DLSSCallbackPayload {
 	DLSSResolvedTexture rr_specular_motion_vectors;
 	DLSSResolvedTexture rr_color_before_transparency;
 	DLSSResolvedTexture rr_transparency_layer;
+	DLSSResolvedTexture rr_velocity; // Ray Reconstruction's own motion vectors, when it gets others than DLSS-G.
 	// The compositor sets the HUD-less color and UI alpha after the 3D pass: they are captured when the frame's
 	// recording ends, or by the callback itself if the graph is replayed earlier (a flush).
 	bool hudless_final = false;
@@ -477,6 +478,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		if (p_params.dlss_rr_color_before_transparency.is_valid()) {
 			payload->rr_color_before_transparency = dlss_resolve_texture(p_params.dlss_rr_color_before_transparency);
 		}
+		if (p_params.dlss_rr_velocity.is_valid()) {
+			payload->rr_velocity = dlss_resolve_texture(p_params.dlss_rr_velocity);
+		}
 		if (p_params.dlss_rr_transparency_layer.is_valid()) {
 			payload->rr_transparency_layer = dlss_resolve_texture(p_params.dlss_rr_transparency_layer);
 		}
@@ -484,7 +488,7 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	dlss_pending_payloads.push_back(payload);
 
 	// Inject DLSS into the render graph
-	RD::CallbackResource res[10]; // Color, output, depth, motion, the five DLSS-RR guides and the transparency layer.
+	RD::CallbackResource res[11]; // Color, output, depth, motion, the five DLSS-RR guides, its motion vectors and the transparency layer.
 	int num_resources = 0;
 	res[num_resources++].rid = p_params.color;
 	res[num_resources++].rid = p_params.output;
@@ -509,6 +513,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		}
 		if (p_params.dlss_rr_color_before_transparency.is_valid()) {
 			res[num_resources++].rid = p_params.dlss_rr_color_before_transparency;
+		}
+		if (p_params.dlss_rr_velocity.is_valid()) {
+			res[num_resources++].rid = p_params.dlss_rr_velocity;
 		}
 		if (p_params.dlss_rr_transparency_layer.is_valid()) {
 			res[num_resources++].rid = p_params.dlss_rr_transparency_layer;
@@ -931,18 +938,28 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 
 	// Evaluate DLSS Super Resolution or DLSS Ray Reconstruction
 	if (context->currentDlssOptions.mode != sl::DLSSMode::eOff) {
-		const sl::BaseStructure *inputs[] = { &context->viewport };
+		const sl::BaseStructure *inputs[2] = { &context->viewport };
+		uint32_t num_inputs = 1;
 		sl::Result result;
 
 		if (use_dlss_rr && StreamlineContext::get().streamline_capabilities.dlss_rr_available) {
+			// Its own motion vectors go with the evaluation, as a "local" tag: those "do NOT interact with same tags sent in the
+			// global scope" (sl_core_api.h, slEvaluateFeature()), so DLSS-G still reads the view's, tagged above.
+			sl::Resource velocity_resource;
+			sl::ResourceTag velocity_tag;
+			if (p_payload.rr_velocity.valid) {
+				int num_resources = 0;
+				assignResource(&velocity_resource, &velocity_tag, num_resources, p_payload.rr_velocity, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilEvaluate);
+				inputs[num_inputs++] = &velocity_tag;
+			}
 			// Use DLSS Ray Reconstruction
-			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS_RR, *p_payload.frame_token, inputs, 1, nativeCmdlist);
+			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS_RR, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
 			if (result != sl::Result::eOk) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Ray Reconstruction. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		} else if (StreamlineContext::get().streamline_capabilities.dlss_available) {
 			// Use regular DLSS
-			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS, *p_payload.frame_token, inputs, 1, nativeCmdlist);
+			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
 			if (result != sl::Result::eOk) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
 			}

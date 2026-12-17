@@ -143,6 +143,11 @@ public:
 		// the one its motion vectors start from.
 		bool pt_frame_skipped = false;
 
+		// The last frame this view gave to DLSS Ray Reconstruction, whose history holds the pictures of then: an instance whose
+		// picture changed later (RenderGeometryInstance::set_picture_changed()) is marked, even when the view was not drawn in between.
+		uint64_t dlss_rr_frame = 0;
+		bool dlss_rr_picture_changed = false; // This frame draws or traces such an instance.
+
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
 			Transform3D ssil_last_frame_transform;
@@ -541,6 +546,8 @@ protected:
 		// The instance's visibility range fade is dithered in the opaque passes (rendering/visibility_range/dithered_fade).
 		// Only read on the CPU, by _fill_instance_data_range(): the shader gets it as a specialization constant.
 		INSTANCE_DATA_FLAG_FADE_DITHER = 1 << 0,
+		// Path traced views: a card of the raster pass whose picture changed since the view's last frame (set_picture_changed()).
+		INSTANCE_DATA_FLAG_PICTURE_CHANGED = 1 << 1,
 		INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT = 1 << 2,
 		INSTANCE_DATA_FLAGS_DYNAMIC = 1 << 3,
 		INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE = 1 << 4,
@@ -892,6 +899,7 @@ protected:
 			USED_LIGHTMAP = 1 << 4,
 			USED_OPAQUE_STENCIL = 1 << 5,
 			USED_OPAQUE_SHADOW_TRACERS = 1 << 6,
+			USED_PICTURE_CHANGED = 1 << 7,
 		};
 
 		uint32_t from_instance = 0;
@@ -919,6 +927,7 @@ protected:
 		float z_max = 0.0;
 		uint32_t max_lightmap_captures = 0; // Per chunk: the merge checks the total.
 		uint64_t frame = 0;
+		uint64_t picture_changed_since = UINT64_MAX; // RenderBufferDataForwardClustered::dlss_rr_frame, path traced views only.
 		bool dither_fades = false; // This fill dithers visibility range fades (rendering/visibility_range/dithered_fade).
 		// This fill sends the surfaces with FLAG_ALPHA_ANTIALIASING_ONLY to the opaque lists
 		// (rendering/anti_aliasing/quality/material_alpha_antialiasing).
@@ -1131,6 +1140,7 @@ protected:
 		uint64_t prev_transform_change_frame = 0xFFFFFFFF;
 		uint64_t last_aged_frame = 0;
 		uint64_t created_frame = 0; // Pending frame of the first set_transform(): no motion history before it.
+		uint64_t picture_changed_frame = 0; // Pending frame of the last set_picture_changed().
 		RID voxel_gi_instances[MAX_VOXEL_GI_INSTANCESS_PER_INSTANCE];
 		SelfList<GeometryInstanceForwardClustered> dirty_list_element;
 
@@ -1147,6 +1157,7 @@ protected:
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void reset_motion_vectors() override;
+		virtual void set_picture_changed() override;
 		virtual bool get_motion_history(MotionHistory &r_history) const override;
 		virtual void set_motion_history(const MotionHistory &p_history) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;

@@ -5441,6 +5441,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	merged_displaced_records.clear();
 	material_uniforms_err = OK;
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
+	Ref<RenderForwardClustered::RenderBufferDataForwardClustered> rb_data;
+	if (p_render_data->render_buffers.is_valid()) {
+		rb_data = p_render_data->render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	}
+	const uint64_t picture_changed_since = rb_data.is_valid() ? rb_data->dlss_rr_frame : UINT64_MAX;
 
 	// Out of view, geometry that keeps deforming (skinning, blend shapes, the wind on merged MultiMeshes) is updated, and
 	// its BLAS refit, every frame within out_of_view_update_distance of the camera and every N frames beyond, N growing
@@ -6263,6 +6268,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			geometry_data[geometry_data.size() - 1].visibility_fade = visibility_fade(inst);
 			geometry_data[geometry_data.size() - 1].material_feedback = material_feedback(surf);
 			geometry_data[geometry_data.size() - 1].flags |= shadow_group_flags(inst);
+			if (inst->picture_changed_frame > picture_changed_since) {
+				geometry_data[geometry_data.size() - 1].flags |= RT_GEOM_FLAG_PICTURE_CHANGED;
+				rb_data->dlss_rr_picture_changed = true;
+			}
 
 			if (billboard) {
 				// Turning with the camera is motion too.

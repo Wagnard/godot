@@ -1096,6 +1096,7 @@ public:
 	virtual void instance_geometry_set_transparency(RID p_instance, float p_transparency);
 
 	virtual void instance_teleport(RID p_instance);
+	virtual void instance_picture_changed(RID p_instance);
 
 	virtual void instance_set_custom_aabb(RID p_instance, AABB p_aabb);
 

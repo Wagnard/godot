@@ -323,7 +323,9 @@ float peel_write_dominant_guides(HitRecord r, float p_alpha, vec3 p_origin, vec3
 	imageStore(dlss_rr_diffuse_albedo, pixel, vec4(diffuse, 1.0));
 	const vec3 layer_specular = DLSSRR_computeSpecularAlbedo(r.albedo, r.metalness, specular_to_f0(r.specular), r.roughness, NdotV);
 	const vec3 specular = imageLoad(dlss_rr_specular_albedo, pixel).rgb * behind + layer_specular * p_alpha;
-	imageStore(dlss_rr_specular_albedo, pixel, vec4(clamp(specular, vec3(0.04), vec3(1.0)), 1.0));
+	// The layer's motion replaces that of what is behind, and so does its history mark (motion_vector_history_rejection.glsl).
+	const float history_mark = (geometries[r.geometry_idx].flags & FLAG_PICTURE_CHANGED) != 0u ? 2.0 : 1.0;
+	imageStore(dlss_rr_specular_albedo, pixel, vec4(clamp(specular, vec3(0.04), vec3(1.0)), history_mark));
 	const vec4 normal_roughness = imageLoad(dlss_rr_normal_roughness, pixel);
 	vec3 normal = mix(normal_roughness.xyz, N, p_alpha);
 	normal = dot(normal, normal) > 0.0 ? normalize(normal) : N;
@@ -544,11 +546,14 @@ void main() {
 			{
 				const ivec2 guide_pixel = ivec2(pixel);
 				const vec3 diffuse_albedo = imageLoad(dlss_rr_diffuse_albedo, guide_pixel).rgb;
-				const vec3 specular_albedo = imageLoad(dlss_rr_specular_albedo, guide_pixel).rgb;
+				const vec4 specular_albedo = imageLoad(dlss_rr_specular_albedo, guide_pixel);
 				const vec4 normal_roughness = imageLoad(dlss_rr_normal_roughness, guide_pixel);
+				// The mark of a picture that just changed behind it (motion_vector_history_rejection.glsl) stays while the pixel keeps
+				// the motion of what is behind; below, a dominating reflection takes its own.
+				const float history_mark = front_reflectance >= 0.5 ? 1.0 : max(specular_albedo.a, 1.0);
 				// The floor of DLSSRR_encodeDiffuseAlbedo() (brdf_inc.glsl, not included in the raygen).
 				imageStore(dlss_rr_diffuse_albedo, guide_pixel, vec4(max(mix(diffuse_albedo, front_diffuse_albedo, front_reflectance), vec3(0.001)), 1.0));
-				imageStore(dlss_rr_specular_albedo, guide_pixel, vec4(clamp(mix(specular_albedo, vec3(front_reflectance), front_reflectance), vec3(0.04), vec3(1.0)), 1.0));
+				imageStore(dlss_rr_specular_albedo, guide_pixel, vec4(clamp(mix(specular_albedo.rgb, vec3(front_reflectance), front_reflectance), vec3(0.04), vec3(1.0)), history_mark));
 				const float roughness = mix(normal_roughness.w, front_roughness, front_reflectance);
 				if (front_reflectance >= 0.5) {
 					imageStore(dlss_rr_normal_roughness, guide_pixel, vec4(front_normal, roughness));

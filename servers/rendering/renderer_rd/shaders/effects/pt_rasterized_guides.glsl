@@ -54,7 +54,8 @@ void main() {
 		return; // Not a card's pixel: the path tracer's guides stay.
 	}
 
-	const vec3 view_normal = normalize(texelFetch(normal_texture, pos, 0).xyz * 2.0 - 1.0);
+	const vec4 normal_and_change = texelFetch(normal_texture, pos, 0);
+	const vec3 view_normal = normalize(normal_and_change.xyz * 2.0 - 1.0);
 	const vec3 orm = texelFetch(orm_texture, pos, 0).rgb;
 	const float roughness = orm.g;
 	const float metallic = orm.b;
@@ -75,7 +76,7 @@ void main() {
 	const vec3 world_normal = normalize(inv_view_basis * view_normal);
 
 	imageStore(diffuse_albedo, pos, vec4(DLSSRR_encodeDiffuseAlbedo(DLSSRR_computeDiffuseAlbedo(albedo.rgb, metallic)), 1.0));
-	imageStore(specular_albedo, pos, vec4(clamp(DLSSRR_computeSpecularAlbedo(albedo.rgb, metallic, DEFAULT_DIELECTRIC_F0, roughness, NdotV), vec3(0.04), vec3(1.0)), 1.0));
+	imageStore(specular_albedo, pos, vec4(clamp(DLSSRR_computeSpecularAlbedo(albedo.rgb, metallic, DEFAULT_DIELECTRIC_F0, roughness, NdotV), vec3(0.04), vec3(1.0)), normal_and_change.a > 0.5 ? 2.0 : 1.0)); // 2: motion_vector_history_rejection.glsl.
 	imageStore(normal_roughness, pos, vec4(world_normal, roughness));
 	// No reflection ray is traced from a card: as the raygen writes for a rough surface.
 	imageStore(specular_hit_dist, pos, vec4(-1.0));

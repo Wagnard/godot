@@ -47,11 +47,18 @@ MotionVectorsStore::MotionVectorsStore() {
 	decode_shader.initialize(modes);
 	decode_shader_version = decode_shader.version_create();
 	decode_pipeline = RD::get_singleton()->compute_pipeline_create(decode_shader.version_get_shader(decode_shader_version, 0));
+
+	Vector<String> rejection_modes;
+	rejection_modes.push_back("");
+	rejection_shader.initialize(rejection_modes);
+	rejection_shader_version = rejection_shader.version_create();
+	rejection_pipeline = RD::get_singleton()->compute_pipeline_create(rejection_shader.version_get_shader(rejection_shader_version, 0));
 }
 
 MotionVectorsStore::~MotionVectorsStore() {
 	motion_shader.version_free(shader_version);
 	decode_shader.version_free(decode_shader_version);
+	rejection_shader.version_free(rejection_shader_version);
 }
 
 void MotionVectorsStore::_fill_push_constant(PushConstant &r_push_constant, const Size2i &p_resolution,
@@ -134,6 +141,34 @@ void MotionVectorsStore::decode(RID p_velocity, RID p_depth,
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_velocity), 0);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_depth), 1);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
+	RD::get_singleton()->compute_list_end();
+
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void MotionVectorsStore::reject_history(RID p_marks, RID p_velocity, RID p_output) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+
+	const RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_output);
+	HistoryRejectionPushConstant push_constant = {};
+	push_constant.size[0] = texture_format.width;
+	push_constant.size[1] = texture_format.height;
+
+	RID shader = rejection_shader.version_get_shader(rejection_shader_version, 0);
+	ERR_FAIL_COND(shader.is_null());
+
+	RD::get_singleton()->draw_command_begin_label("Reject Ray Reconstruction History");
+
+	RD::Uniform u_marks(RD::UNIFORM_TYPE_TEXTURE, 0, p_marks);
+	RD::Uniform u_velocity(RD::UNIFORM_TYPE_TEXTURE, 1, p_velocity);
+	RD::Uniform u_output(RD::UNIFORM_TYPE_IMAGE, 2, p_output);
+
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, rejection_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_marks, u_velocity, u_output), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HistoryRejectionPushConstant));
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
 	RD::get_singleton()->compute_list_end();
 

@@ -1016,6 +1016,7 @@ public:
 	FUNC2(instance_set_visible, RID, bool)
 
 	FUNC1(instance_teleport, RID)
+	FUNC1(instance_picture_changed, RID)
 
 	FUNC2(instance_set_custom_aabb, RID, AABB)
 

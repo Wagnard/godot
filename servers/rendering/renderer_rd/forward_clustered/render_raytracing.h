@@ -460,7 +460,9 @@ enum {
 	// Per TLAS instance, rendering/pathtracing/shadow_groups only (RT_SHADOW_GROUPS): an instance with
 	// SHADOW_CASTING_SETTING_SELF_SHADOWING. Its shadows fall only on such instances; it receives every shadow.
 	RT_GEOM_FLAG_SELF_SHADOWING = 1u << 11,
-	// Bit 12: free (the shadow group ray query's cut-out flag, before the groups were instance mask bits).
+	// Per TLAS instance: its picture changed since the view's last frame (RenderGeometryInstance::set_picture_changed()). The raygen marks
+	// the pixels that see it for DLSS Ray Reconstruction (MotionVectorsStore::reject_history()).
+	RT_GEOM_FLAG_PICTURE_CHANGED = 1u << 12,
 	// Per TLAS instance, on a peeled front layer surface only (RT_TRANSPARENCY_PEELING): render_mode reactive_mask_disabled.
 	// The raygen leaves it out of the reactive alpha it returns, as raster's transparent pass writes it no alpha
 	// (PipelineKey::no_reactive_alpha).

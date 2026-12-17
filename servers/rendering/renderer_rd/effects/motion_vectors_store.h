@@ -31,6 +31,7 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/motion_vector_history_rejection.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/motion_vectors_store.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
@@ -56,6 +57,15 @@ class MotionVectorsStore {
 	RID decode_shader_version;
 	RID decode_pipeline;
 
+	struct HistoryRejectionPushConstant {
+		int32_t size[2];
+		int32_t pad[2];
+	};
+
+	MotionVectorHistoryRejectionShaderRD rejection_shader;
+	RID rejection_shader_version;
+	RID rejection_pipeline;
+
 public:
 	MotionVectorsStore();
 	~MotionVectorsStore();
@@ -70,5 +80,9 @@ public:
 	void decode(RID p_velocity, RID p_depth,
 			const Projection &p_current_projection, const Transform3D &p_current_transform,
 			const Projection &p_previous_projection, const Transform3D &p_previous_transform, float p_sky_custom_fov);
+
+	// Writes p_velocity (completed) to p_output, with a vector that leaves the screen where an animated sprite just changed its
+	// picture (p_marks' alpha is 2): a temporal upscaler given p_output has no history for those pixels.
+	void reject_history(RID p_marks, RID p_velocity, RID p_output);
 };
 } //namespace RendererRD

@@ -776,6 +776,9 @@ public:
 	virtual void instance_set_visible(RID p_instance, bool p_visible) = 0;
 
 	virtual void instance_teleport(RID p_instance) = 0;
+	// The instance shows another picture than in the previous frame, in place (an animated sprite's next frame): no motion
+	// vector tells it, so the temporal effects that would blend the two are told here. One shot, never for a color or a motion.
+	virtual void instance_picture_changed(RID p_instance) = 0;
 
 	virtual void instance_set_custom_aabb(RID p_instance, AABB aabb) = 0;
 

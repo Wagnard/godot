@@ -77,6 +77,8 @@ public:
 		// Specular motion vectors (RG16F, the velocity's convention). When valid, tagged instead of the hit distance.
 		RID dlss_rr_specular_motion_vectors;
 		RID dlss_rr_color_before_transparency; // Noisy color before the transparent pass (optional)
+		// Motion vectors for Ray Reconstruction alone, in place of velocity, which frame generation keeps (optional).
+		RID dlss_rr_velocity;
 		RID dlss_rr_transparency_layer; // Unshaded transparent effects, premultiplied RGBA, upscaled but not denoised (optional)
 	} last_parameters;
 	DLSSEffect *last_effect = nullptr;

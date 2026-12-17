@@ -1999,6 +1999,11 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	params.z_max = z_max;
 	params.max_lightmap_captures = scene_state.max_lightmap_captures;
 	params.frame = RSG::rasterizer->get_frame_number();
+	Ref<RenderBufferDataForwardClustered> picture_changed_view;
+	if (p_alpha_only && p_render_data->render_buffers.is_valid()) {
+		picture_changed_view = p_render_data->render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	}
+	params.picture_changed_since = picture_changed_view.is_valid() ? picture_changed_view->dlss_rr_frame : UINT64_MAX;
 	// rendering/visibility_range/dithered_fade: in the color lists of a view.
 	params.dither_fades = p_pass_mode == PASS_MODE_COLOR && _view_dithers_visibility_range_fades(p_render_data);
 	// rendering/anti_aliasing/quality/material_alpha_antialiasing: alpha to coverage turns a fragment's alpha into a
@@ -2113,6 +2118,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	scene_state.used_lightmap = scene_state.used_lightmap || (used & FillRenderListChunk::USED_LIGHTMAP);
 	scene_state.used_opaque_stencil = scene_state.used_opaque_stencil || (used & FillRenderListChunk::USED_OPAQUE_STENCIL);
 	scene_state.used_opaque_shadow_tracers = scene_state.used_opaque_shadow_tracers || (used & FillRenderListChunk::USED_OPAQUE_SHADOW_TRACERS);
+	if (used & FillRenderListChunk::USED_PICTURE_CHANGED) {
+		picture_changed_view->dlss_rr_picture_changed = true;
+	}
 
 	if (render_list_split_stats.enabled) {
 		render_list_split_stats.fill_usec += OS::get_singleton()->get_ticks_usec() - begin_usec;
@@ -2353,6 +2361,10 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 					inst->gi_offset_cache = 0xFFFFFFFF;
 				}
 			}
+		}
+		if (inst->picture_changed_frame > params.picture_changed_since) {
+			flags |= INSTANCE_DATA_FLAG_PICTURE_CHANGED;
+			p_chunk.used |= FillRenderListChunk::USED_PICTURE_CHANGED;
 		}
 		inst->flags_cache = flags;
 
@@ -3302,8 +3314,22 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			params.prev_cam_transform = p_render_data->scene_data->prev_cam_transform;
 
 			_decode_motion_vectors(p_render_data, params.depth, v);
+			if (p_dlss_rr.active && rb_data->dlss_rr_picture_changed) {
+				// A sprite that changed its picture in place did not move: RR would keep blending the previous picture into the
+				// new one, worst in the shade, where the two have no other difference it could see. Its history is rejected there
+				// by a motion vector that leaves the screen, for RR alone: frame generation keeps the sprite's real motion.
+				if (!rb->has_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"))) {
+					rb->create_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"), RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1);
+				}
+				params.dlss_rr_velocity = rb->get_texture(RB_SCOPE_DLSS_RR, SNAME("velocity"));
+				motion_vectors_store->reject_history(params.dlss_rr_specular_albedo, params.velocity, params.dlss_rr_velocity);
+			}
 			rb->set_upscaler_ready(dlss_effect->is_ready(rb_data->get_dlss_context()));
 			dlss_effect->upscale(params);
+		}
+		if (p_dlss_rr.active) {
+			rb_data->dlss_rr_frame = RSG::rasterizer->get_frame_number();
+			rb_data->dlss_rr_picture_changed = false;
 		}
 	} else if (p_scale_type == SCALE_3D_MFX) {
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -8280,6 +8306,10 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::reset_motion_vect
 	prev_transform = transform;
 	transform_status = TransformStatus::TELEPORTED;
 	_mark_instance_slot_dirty();
+}
+
+void RenderForwardClustered::GeometryInstanceForwardClustered::set_picture_changed() {
+	picture_changed_frame = RSG::rasterizer->get_pending_frame_number();
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_layer_mask(uint32_t p_layer_mask) {

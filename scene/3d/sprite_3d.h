@@ -84,6 +84,9 @@ private:
 
 	RID last_shader;
 	RID last_texture;
+	// What the quad showed when last drawn, its color aside (RenderingServer::instance_picture_changed()).
+	Vector2 last_vertices[4];
+	Vector2 last_uvs[4];
 
 	bool flags[FLAG_MAX] = {};
 	AlphaCutMode alpha_cut = ALPHA_CUT_DISABLED;

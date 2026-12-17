@@ -424,7 +424,9 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 		imageStore(dlss_rr_diffuse_albedo, pixel, vec4(diffuse_albedo, 1.0));
 
 		vec3 specular_albedo = DLSSRR_computeSpecularAlbedo(r.albedo, metalness, brdf_mat.dielectricF0, roughness, NdotV);
-		imageStore(dlss_rr_specular_albedo, pixel, vec4(clamp(specular_albedo, vec3(0.04), vec3(1.0)), 1.0)); // match UNORM8 like before - fixes some issues with garbling..
+		// The alpha, which Ray Reconstruction does not read: 2 where its history shows another picture (motion_vector_history_rejection.glsl).
+		const float history_mark = (geometries[r.geometry_idx].flags & FLAG_PICTURE_CHANGED) != 0u ? 2.0 : 1.0;
+		imageStore(dlss_rr_specular_albedo, pixel, vec4(clamp(specular_albedo, vec3(0.04), vec3(1.0)), history_mark)); // match UNORM8 like before - fixes some issues with garbling..
 
 		imageStore(dlss_rr_normal_roughness, pixel, vec4(N, roughness));
 		// Before the reorder points below and the later traces of the path (RT_PRIMARY_OUTPUT): the raygen reads these back.
