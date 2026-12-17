@@ -7602,7 +7602,12 @@ uint32_t RenderRaytracing::gather_decals(RTViewportState *p_state, const RenderD
 		const Vector3 extents = ts->decal_get_size(ds.decal) / 2;
 		Transform3D scale_xform;
 		scale_xform.basis.scale(extents);
-		_rt_store_rows((xform * scale_xform * uv_xform).affine_inverse(), dd.xform);
+		// From the camera-relative world the hit shaders project from (rt_camera_relative()): the origins subtracted first,
+		// two floats whose difference is exact or correctly rounded, as raster composes the decal's transform with the
+		// camera's (TextureStorage::_decal_instance_fill_data()). The camera's origin is the scene data's inv_view_matrix's.
+		Transform3D camera_relative = xform;
+		camera_relative.origin = xform.origin - cam_pos;
+		_rt_store_rows((camera_relative * scale_xform * uv_xform).affine_inverse(), dd.xform);
 		aabbs[i] = xform.xform(AABB(-extents, extents * 2.0));
 
 		const Vector3 normal = xform.basis.get_column(Vector3::AXIS_Y).normalized();

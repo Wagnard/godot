@@ -147,40 +147,75 @@ vec3 fetch_mesh_position(in GeometryData geom, uint index) {
 }
 
 #ifndef RT_NO_HIT_BUILTINS
-/// The barycentrics of the point where the ray p_origin + t * p_direction meets the triangle's plane.
-vec3 ray_plane_barycentrics(vec3 p_origin, vec3 p_direction, vec3 p0, vec3 e1, vec3 e2, vec3 n) {
-	float denom = dot(p_direction, n);
-	if (abs(denom) < 1e-12) {
-		return vec3(-1.0);
+/// The scale the BLAS holds a mesh's positions at, which its instance's transform undoes: a compressed mesh's AABB size
+/// (RTSurfaceData::aabb_transform), 1 otherwise.
+vec3 hit_position_scale(in GeometryData geom) {
+	return (geom.flags & FLAG_COMPRESSED) != 0u ? vec3(geom.aabb_size_x, geom.aabb_size_y, geom.aabb_size_z) : vec3(1.0);
+}
+
+/// A mesh normal in world space, by the inverse transpose of the model's matrix as raster's model_normal_matrix
+/// (scene_forward_clustered.glsl): a non-uniform scale tilts it. The model's matrix is the instance's without the
+/// compression's AABB scale (hit_position_scale()): (A S^-1)^-T = A^-T S. Not normalized.
+vec3 hit_normal_to_world(in GeometryData geom, vec3 p_normal) {
+	return transpose(mat3(gl_WorldToObjectEXT)) * (p_normal * hit_position_scale(geom));
+}
+
+/// A mesh tangent or binormal in world space, by the model's matrix as raster transforms TANGENT and BINORMAL. Not
+/// normalized.
+vec3 hit_tangent_to_world(in GeometryData geom, vec3 p_tangent) {
+	return mat3(gl_ObjectToWorldEXT) * (p_tangent / hit_position_scale(geom));
+}
+
+/// The barycentrics, in r_bary, of the point where the ray p_origin + t * p_direction meets the plane of the triangle
+/// p0, p0 + e1, p0 + e2 (n = cross(e1, e2)); false where the ray runs along the plane. Any point of the plane counts, off
+/// the triangle too (barycentrics below 0): a neighboring pixel's ray often misses a small triangle. Solved with cross
+/// products over |n|^2, which is the Gram determinant d00 d11 - d01^2 without its cancellation on thin triangles.
+bool ray_plane_barycentrics(vec3 p_origin, vec3 p_direction, vec3 p0, vec3 e1, vec3 e2, vec3 n, out vec3 r_bary) {
+	r_bary = vec3(0.0);
+	const float nn = dot(n, n);
+	const float denom = dot(p_direction, n);
+	// Grazing beyond about 1e-6 radian (relative to |n|, twice the triangle's area): the point is too far to mean anything.
+	if (!(nn > 0.0) || !(abs(denom) > 1e-6 * sqrt(nn) * length(p_direction))) {
+		return false;
 	}
-	vec3 p = p_origin + p_direction * (dot(p0 - p_origin, n) / denom);
-	vec3 d = p - p0;
-	float d00 = dot(e1, e1);
-	float d01 = dot(e1, e2);
-	float d11 = dot(e2, e2);
-	float d20 = dot(d, e1);
-	float d21 = dot(d, e2);
-	float inv = 1.0 / (d00 * d11 - d01 * d01);
-	float v = (d11 * d20 - d01 * d21) * inv;
-	float w = (d00 * d21 - d01 * d20) * inv;
-	return vec3(1.0 - v - w, v, w);
+	const vec3 d = p_origin + p_direction * (dot(p0 - p_origin, n) / denom) - p0;
+	const float v = dot(cross(d, e2), n) / nn;
+	const float w = dot(cross(e1, d), n) / nn;
+	r_bary = vec3(1.0 - v - w, v, w);
+	return true;
+}
+
+/// The view-space direction of the camera ray through a pixel (as the raygen shader builds it, without jitter), or the
+/// view-space point of the near plane where an orthogonal camera's starts (target.xyz / target.w).
+vec4 camera_ray_view_target(vec2 p_pixel) {
+	vec2 d = (p_pixel + 0.5) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
+	return scene_data_block.data.inv_projection_matrix * vec4(d, 1.0, 1.0);
+}
+
+/// The camera's rotation, view to world.
+mat3 camera_view_rotation() {
+	return transpose(mat3(scene_data_block.data.inv_view_matrix[0].xyz, scene_data_block.data.inv_view_matrix[1].xyz, scene_data_block.data.inv_view_matrix[2].xyz));
 }
 
 /// The world direction of the camera ray through a pixel (as the raygen shader builds it, without jitter).
 vec3 camera_ray_direction(vec2 p_pixel) {
-	vec2 d = (p_pixel + 0.5) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
-	vec4 target = scene_data_block.data.inv_projection_matrix * vec4(d, 1.0, 1.0);
-	mat3 inv_view = transpose(mat3(scene_data_block.data.inv_view_matrix[0].xyz, scene_data_block.data.inv_view_matrix[1].xyz, scene_data_block.data.inv_view_matrix[2].xyz));
-	return normalize(inv_view * normalize(target.xyz));
+	return normalize(camera_view_rotation() * normalize(camera_ray_view_target(p_pixel).xyz));
 }
 
-/// The world point on the near plane where an orthogonal camera's ray through a pixel starts, as the raygen shader builds
-/// it.
-vec3 camera_ray_near_point(vec2 p_pixel) {
-	vec2 d = (p_pixel + 0.5) / vec2(gl_LaunchSizeEXT.xy) * 2.0 - 1.0;
-	vec4 target = scene_data_block.data.inv_projection_matrix * vec4(d, 1.0, 1.0);
-	mat4 inv_view = transpose(mat4(scene_data_block.data.inv_view_matrix[0], scene_data_block.data.inv_view_matrix[1], scene_data_block.data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
-	return (inv_view * vec4(target.xyz / target.w, 1.0)).xyz;
+/// Where an orthogonal camera's ray through a pixel starts on the near plane, as the raygen shader builds it, relative to
+/// the camera (no world position is formed: it holds far from the world's origin).
+vec3 camera_ray_near_offset(vec2 p_pixel) {
+	const vec4 target = camera_ray_view_target(p_pixel);
+	return camera_view_rotation() * (target.xyz / target.w);
+}
+
+/// Whether p_origin is where an orthogonal camera's ray through p_pixel starts. Compared from the camera: the raygen's
+/// origin is that offset plus the camera's position, rounded at the camera's distance from the world's origin (about 2
+/// mm at 15 km), which the tolerance allows for.
+bool camera_ray_starts_at_near_point(vec3 p_origin, vec2 p_pixel) {
+	const vec3 camera = vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w);
+	const vec3 a = abs(camera);
+	return distance(p_origin - camera, camera_ray_near_offset(p_pixel)) < 1e-3 + 5e-7 * max(a.x, max(a.y, a.z));
 }
 
 #ifdef RT_RAY_CONES
@@ -193,7 +228,7 @@ vec2 rt_ray_cone = vec2(0.0);
 /// camera's near plane).
 bool hit_ray_from_camera() {
 	if (scene_data_block.data.projection_matrix[3][3] != 0.0) {
-		return distance(gl_WorldRayOriginEXT, camera_ray_near_point(vec2(gl_LaunchIDEXT.xy))) < 1e-3;
+		return camera_ray_starts_at_near_point(gl_WorldRayOriginEXT, vec2(gl_LaunchIDEXT.xy));
 	}
 	return distance(gl_WorldRayOriginEXT, vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w)) < 1e-3;
 }
@@ -210,35 +245,35 @@ vec2 hit_camera_cone() {
 	return vec2(0.0, pixel * cos_axis * sqrt(cos_axis));
 }
 
-/// The barycentric coordinates' change along p_axis, a vector in the triangle's plane.
-vec3 plane_vector_barycentrics(vec3 p_axis, vec3 e1, vec3 e2) {
-	float d00 = dot(e1, e1);
-	float d01 = dot(e1, e2);
-	float d11 = dot(e2, e2);
-	float d20 = dot(p_axis, e1);
-	float d21 = dot(p_axis, e2);
-	float inv = 1.0 / (d00 * d11 - d01 * d01);
-	float v = (d11 * d20 - d01 * d21) * inv;
-	float w = (d00 * d21 - d01 * d20) * inv;
+/// The barycentric coordinates' change along p_axis, a vector in the triangle's plane (n = cross(e1, e2), as
+/// ray_plane_barycentrics()).
+vec3 plane_vector_barycentrics(vec3 p_axis, vec3 e1, vec3 e2, vec3 n) {
+	const float nn = dot(n, n);
+	const float v = dot(cross(p_axis, e2), n) / nn;
+	const float w = dot(cross(e1, p_axis), n) / nn;
 	return vec3(-v - w, v, w);
 }
 #endif
 
 /// Screen derivatives of the hit's barycentrics, what raster's dFdx()/dFdy() see on interpolated values. A camera ray
 /// is differentiated against its neighboring pixels' rays; any other ray as a cone of one pixel's angle from its origin
-/// (RT_RAY_CONES: as the cone the path carried to it).
+/// (RT_RAY_CONES: as the cone the path carried to it). Everything is relative to the ray's origin, and the triangle's
+/// edges come from object space: a world position at 15 km is rounded to about 1 mm, as wide as a pixel there at 1 m.
 void hit_barycentric_derivatives(in GeometryData geom, uint i0, uint i1, uint i2, vec3 bary, out vec3 r_ddx, out vec3 r_ddy) {
 	r_ddx = vec3(0.0);
 	r_ddy = vec3(0.0);
-	vec3 p0 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i0), 1.0);
-	vec3 e1 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i1), 1.0) - p0;
-	vec3 e2 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i2), 1.0) - p0;
-	vec3 n = cross(e1, e2);
+	const mat3 object_to_world = mat3(gl_ObjectToWorldEXT);
+	const vec3 q0 = fetch_blas_position(geom, i0);
+	const vec3 e1 = object_to_world * (fetch_blas_position(geom, i1) - q0);
+	const vec3 e2 = object_to_world * (fetch_blas_position(geom, i2) - q0);
+	const vec3 n = cross(e1, e2);
 	if (dot(n, n) < 1e-24) {
 		return;
 	}
-	vec3 origin = gl_WorldRayOriginEXT;
-	vec3 direction = gl_WorldRayDirectionEXT;
+	const vec3 origin = gl_WorldRayOriginEXT;
+	const vec3 direction = gl_WorldRayDirectionEXT;
+	// The triangle's first vertex from the ray's origin, through the hit: the hit less its barycentric offset along the edges.
+	const vec3 p0 = direction * gl_HitTEXT - (e1 * bary.y + e2 * bary.z);
 	vec3 camera_position = vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w);
 #ifdef RT_RAY_CONES
 	if (rt_ray_cone.y != 0.0) {
@@ -264,25 +299,26 @@ void hit_barycentric_derivatives(in GeometryData geom, uint i0, uint i1, uint i2
 				a1 = h1 * (width / max(abs(cos_incidence), 1e-4));
 			}
 			const vec3 a2 = cross(f, h1) * width;
-			r_ddx = plane_vector_barycentrics(a1, e1, e2);
-			r_ddy = plane_vector_barycentrics(a2, e1, e2);
+			r_ddx = plane_vector_barycentrics(a1, e1, e2, n);
+			r_ddy = plane_vector_barycentrics(a2, e1, e2, n);
 			return;
 		}
 	}
 #endif
 	vec3 dir_x, dir_y;
-	vec3 origin_x = origin;
-	vec3 origin_y = origin;
+	// The neighboring rays' origins, from this ray's.
+	vec3 origin_x = vec3(0.0);
+	vec3 origin_y = vec3(0.0);
 	if (scene_data_block.data.projection_matrix[3][3] != 0.0) {
 		// An orthogonal camera's rays are parallel and start on its near plane (the raygen): its neighbors' rays are this one
 		// moved by a pixel. Any other ray (no ray but the camera's starts at the pixel's near plane point) as a cone below.
 		vec2 pixel = vec2(gl_LaunchIDEXT.xy);
-		vec3 center = camera_ray_near_point(pixel);
-		if (distance(origin, center) < 1e-3) {
+		if (camera_ray_starts_at_near_point(origin, pixel)) {
+			const vec3 center = camera_ray_near_offset(pixel);
 			dir_x = direction;
 			dir_y = direction;
-			origin_x = origin + camera_ray_near_point(pixel + vec2(1.0, 0.0)) - center;
-			origin_y = origin + camera_ray_near_point(pixel + vec2(0.0, 1.0)) - center;
+			origin_x = camera_ray_near_offset(pixel + vec2(1.0, 0.0)) - center;
+			origin_y = camera_ray_near_offset(pixel + vec2(0.0, 1.0)) - center;
 		} else {
 			float pixel_angle = 2.0 / (float(gl_LaunchSizeEXT.y) * abs(scene_data_block.data.projection_matrix[1][1]));
 			vec3 u = normalize(cross(direction, abs(direction.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
@@ -302,12 +338,11 @@ void hit_barycentric_derivatives(in GeometryData geom, uint i0, uint i1, uint i2
 		dir_x = direction + u * pixel_angle;
 		dir_y = direction + v * pixel_angle;
 	}
-	vec3 bx = ray_plane_barycentrics(origin_x, dir_x, p0, e1, e2, n);
-	vec3 by = ray_plane_barycentrics(origin_y, dir_y, p0, e1, e2, n);
-	if (bx.x > -0.5 || bx.y > -0.5) {
+	vec3 bx, by;
+	if (ray_plane_barycentrics(origin_x, dir_x, p0, e1, e2, n, bx)) {
 		r_ddx = bx - bary;
 	}
-	if (by.x > -0.5 || by.y > -0.5) {
+	if (ray_plane_barycentrics(origin_y, dir_y, p0, e1, e2, n, by)) {
 		r_ddy = by - bary;
 	}
 }
@@ -619,14 +654,15 @@ float hit_cone_curvature_spread(in GeometryData geom, uint i0, uint i1, uint i2,
 		return 0.0; // A flat face.
 	}
 	// To world space as compute_hit_data() takes the hit's normal there.
-	const mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
-	const mat3 normal_matrix = mat3(normalize(model_rotation[0]), normalize(model_rotation[1]), normalize(model_rotation[2]));
-	n0 = normalize(normal_matrix * n0);
-	n1 = normalize(normal_matrix * n1);
-	n2 = normalize(normal_matrix * n2);
-	const vec3 p0 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i0), 1.0);
-	const vec3 p1 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i1), 1.0);
-	const vec3 p2 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i2), 1.0);
+	n0 = normalize(hit_normal_to_world(geom, n0));
+	n1 = normalize(hit_normal_to_world(geom, n1));
+	n2 = normalize(hit_normal_to_world(geom, n2));
+	// The vertices from the first one (only their differences count): no world position, rounded far from the origin.
+	const mat3 object_to_world = mat3(gl_ObjectToWorldEXT);
+	const vec3 q0 = fetch_blas_position(geom, i0);
+	const vec3 p0 = vec3(0.0);
+	const vec3 p1 = object_to_world * (fetch_blas_position(geom, i1) - q0);
+	const vec3 p2 = object_to_world * (fetch_blas_position(geom, i2) - q0);
 	vec3 f = cross(p1 - p0, p2 - p0);
 	if (dot(f, f) < 1e-24) {
 		return 0.0;

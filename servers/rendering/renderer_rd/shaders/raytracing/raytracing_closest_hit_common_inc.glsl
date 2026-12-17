@@ -42,20 +42,16 @@ HitData compute_hit_data() {
 	h.uv = attrs.uv;
 	h.color = attrs.color;
 
-	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
-	mat3 normal_matrix = mat3(
-			normalize(model_rotation[0]),
-			normalize(model_rotation[1]),
-			normalize(model_rotation[2]));
-
+	// Normals by the inverse transpose of the model's matrix, tangents by the matrix itself, as raster
+	// (hit_normal_to_world(), hit_tangent_to_world()).
 #ifdef ENABLE_INTERSECTION_SHADERS
 	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
 		h.uv = hit_attribs.bary_or_uv;
 		vec3 obj_normal = normalize(unpackSnorm4x8(hit_attribs.packed_normal).xyz);
 		h.mesh_normal = obj_normal;
 		vec3 obj_tangent = normalize(unpackSnorm4x8(hit_attribs.packed_tangent).xyz);
-		h.geometry_normal = normalize(normal_matrix * obj_normal);
-		h.tangent = normalize(normal_matrix * obj_tangent);
+		h.geometry_normal = normalize(hit_normal_to_world(geom, obj_normal));
+		h.tangent = normalize(hit_tangent_to_world(geom, obj_tangent));
 		h.bitangent = cross(h.geometry_normal, h.tangent);
 
 		h.is_front_face = (dot(h.geometry_normal, -gl_WorldRayDirectionEXT) > 0.0);
@@ -68,8 +64,8 @@ HitData compute_hit_data() {
 		// Triangle hit: reuse `attrs` from the top-level fetch (already has
 		// UV / TBN from FETCH_UV | FETCH_TBN or FETCH_ALL).
 		h.mesh_normal = attrs.normal;
-		h.geometry_normal = normalize(normal_matrix * attrs.normal);
-		h.tangent = normalize(normal_matrix * attrs.tangent);
+		h.geometry_normal = normalize(hit_normal_to_world(geom, attrs.normal));
+		h.tangent = normalize(hit_tangent_to_world(geom, attrs.tangent));
 		h.bitangent = cross(h.geometry_normal, h.tangent) * attrs.bitangent_sign;
 
 		// FRONT_FACING and the side of the normal as raster has them: a front-culled material, or a mirrored instance,

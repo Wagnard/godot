@@ -206,8 +206,14 @@ void main() {
 				}
 			}
 
+			// The normal by the inverse transpose of the instance's matrix, as a MeshInstance3D's model_normal_matrix (a
+			// non-uniform scale tilts it), as raster's MultiMesh path, the tangent by the matrix itself.
+			// The inverse transpose up to a positive scale: the cofactor matrix (det(rot) rot^-T), with det's sign, which
+			// stays finite on an instance scaled to 0.
+			const vec3 c0 = cross(rot[1], rot[2]);
+			const mat3 normal_matrix = mat3(c0, cross(rot[2], rot[0]), cross(rot[0], rot[1])) * (dot(rot[0], c0) < 0.0 ? -1.0 : 1.0);
 			uint tbn_dst = push.dst_tbn_base_words + idx * push.tbn_stride_words;
-			dst_vtx.v[tbn_dst] = pack_oct(vec3_to_oct(normalize(rot * n)));
+			dst_vtx.v[tbn_dst] = pack_oct(vec3_to_oct(normalize(normal_matrix * n)));
 
 			if (push.tbn_stride_words >= 2u) {
 				// The inverse of the decoding above: abs(t_raw.y) * 2 - 1 gives the octahedral y back, sign(t_raw.y) the

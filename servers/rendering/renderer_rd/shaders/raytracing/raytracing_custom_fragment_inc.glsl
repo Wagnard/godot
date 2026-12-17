@@ -26,10 +26,8 @@ rt_ray_flags = payload.packed_bounces_flags;
 #endif
 // The raygen passes the distance of the opaque surface behind a front layer hit in the payload (rt_depth_buffer_value()).
 if (is_front_layer_ray(payload.packed_bounces_flags) && payload.hit_t > 0.0 && payload.hit_t < 10000.0) {
-	vec3 rt_behind_world = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * payload.hit_t;
-	vec3 rt_behind_view = (transpose(mat4(scene_data_block.data.view_matrix[0], scene_data_block.data.view_matrix[1], scene_data_block.data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0))) * vec4(rt_behind_world, 1.0)).xyz;
-	vec4 rt_behind_clip = scene_data_block.data.projection_matrix * vec4(rt_behind_view, 1.0);
-	rt_behind_depth = rt_behind_clip.z / rt_behind_clip.w;
+	// Camera-relative, never through an absolute position (PT-CAMERA-RELATIVE-MOTION): a front layer ray leaves the camera.
+	rt_behind_depth = rt_ndc_depth(rt_camera_relative(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, payload.hit_t));
 }
 material = CustomMaterialUniforms(rt_mat.uniform_address);
 rt_instance_uniforms_ofs = rt_mat.instance_uniforms_ofs;
@@ -71,7 +69,8 @@ tangent = rt_tangent;
 binormal = rt_bitangent;
 #else
 vertex = (rt_world_to_object_decomp * vec4(rt_hit_pos, 1.0)).xyz;
-normal = mat3(rt_world_to_object_decomp) * rt_normal;
+// A normal goes back by the transpose of the model's basis, the inverse of model_normal_matrix that takes it to the world.
+normal = transpose(mat3(read_model_matrix)) * rt_normal;
 tangent = mat3(rt_world_to_object_decomp) * rt_tangent;
 binormal = mat3(rt_world_to_object_decomp) * rt_bitangent;
 #endif
@@ -86,8 +85,15 @@ rt_front_facing = rt_front_face;
 rt_screen_uv = vec2(gl_LaunchIDEXT.xy) / vec2(gl_LaunchSizeEXT.xy);
 rt_frag_coord = vec4(gl_LaunchIDEXT.xy, 0.0, 1.0);
 
-rt_modelview_matrix = rt_view_matrix * read_model_matrix;
-rt_modelview_normal_matrix = mat3(rt_modelview_matrix);
+// Camera-relative: the model's origin less the camera's first, two floats whose difference is exact or correctly rounded,
+// then the view's rotation; never view * model, whose translations cancel to a millimeter far from the world's origin
+// (PT-CAMERA-RELATIVE-MOTION; Unreal's "Translated World Space"). The same as raytracing_displace.glsl's.
+precise vec3 rt_model_to_camera = read_model_matrix[3].xyz - rt_camera_origin();
+rt_modelview_matrix = mat4(mat3(rt_view_matrix) * mat3(read_model_matrix));
+rt_modelview_matrix[3] = vec4(mat3(rt_view_matrix) * rt_model_to_camera, 1.0);
+// As raster's modelview_normal (scene_forward_clustered.glsl): the view's rotation times model_normal_matrix, the inverse
+// transpose, never mat3(MODELVIEW_MATRIX), which tilts a normal under a non-uniform scale.
+rt_modelview_normal_matrix = mat3(rt_view_matrix) * model_normal_matrix;
 
 if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 	// As raster does, run vertex() at the triangle's vertices (on their rest data for displaced geometry, whose BLAS

@@ -1325,11 +1325,10 @@ void main() {
 		vec3 tangent = normalize(vec3(0.0, 0.0, -1.0) * an.x + vec3(1.0, 0.0, 0.0) * (an.y + an.z));
 		vec3 binormal = normalize(vec3(0.0, 1.0, 0.0) * (an.x + an.z) + vec3(0.0, 0.0, -1.0) * an.y);
 		if (!world) {
-			// Same rotation compute_hit_data() applies to the mesh's tangents, from the instance's space.
-			mat3 model_rotation = mat3(gl_ObjectToWorldEXT) * mat3(mm_instance);
-			mat3 normal_matrix = mat3(normalize(model_rotation[0]), normalize(model_rotation[1]), normalize(model_rotation[2]));
-			tangent = normal_matrix * tangent;
-			binormal = normal_matrix * binormal;
+			// By the model's matrix, as raster's vertex() hands them on and compute_hit_data() the mesh's, from the instance's
+			// space.
+			tangent = hit_tangent_to_world(geom, mat3(mm_instance) * tangent);
+			binormal = hit_tangent_to_world(geom, mat3(mm_instance) * binormal);
 		}
 		nh.tangent = normalize(tangent);
 		nh.bitangent = normalize(binormal);
@@ -1528,11 +1527,6 @@ void main() {
 #ifdef RT_CUSTOM_HIT_GROUP
 	// Compute hit data inline (cannot include closest_hit_common_inc here).
 	uint rt_geometry_idx = geometry_idx;
-	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
-	mat3 normal_matrix = mat3(
-			normalize(model_rotation[0]),
-			normalize(model_rotation[1]),
-			normalize(model_rotation[2]));
 
 	vec2 rt_uv;
 	vec3 rt_normal;
@@ -1544,8 +1538,8 @@ void main() {
 		// As compute_hit_data(): the HIT_UV, HIT_NORMAL and HIT_TANGENT the intersection shader reported, which the
 		// cut-out reads, not a triangle's (an AABB has no vertices).
 		rt_uv = hit_attribs.bary_or_uv;
-		rt_normal = normalize(normal_matrix * normalize(unpackSnorm4x8(hit_attribs.packed_normal).xyz));
-		rt_tangent = normalize(normal_matrix * normalize(unpackSnorm4x8(hit_attribs.packed_tangent).xyz));
+		rt_normal = normalize(hit_normal_to_world(geom, normalize(unpackSnorm4x8(hit_attribs.packed_normal).xyz)));
+		rt_tangent = normalize(hit_tangent_to_world(geom, normalize(unpackSnorm4x8(hit_attribs.packed_tangent).xyz)));
 		rt_bitangent = cross(rt_normal, rt_tangent);
 		rt_front_face = (dot(rt_normal, -gl_WorldRayDirectionEXT) > 0.0);
 	} else
@@ -1553,8 +1547,8 @@ void main() {
 	{
 		rt_uv = fetch_uv(geom, i0, i1, i2, bary);
 		TBNResult ah_tbn = fetch_tbn(geom, i0, i1, i2, bary);
-		rt_normal = normalize(normal_matrix * ah_tbn.normal);
-		rt_tangent = normalize(normal_matrix * ah_tbn.tangent);
+		rt_normal = normalize(hit_normal_to_world(geom, ah_tbn.normal));
+		rt_tangent = normalize(hit_tangent_to_world(geom, ah_tbn.tangent));
 		rt_bitangent = cross(rt_normal, rt_tangent) * ah_tbn.bitangent_sign;
 		// As compute_hit_data(): FRONT_FACING and the normal's side as raster has them.
 		rt_front_face = rt_triangle_front_facing(geom);

@@ -57,9 +57,10 @@ void rt_decal_position_derivatives(HitData h, out vec3 r_ddx, out vec3 r_ddy) {
 	vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
 	vec3 bary_ddx, bary_ddy;
 	hit_barycentric_derivatives(geom, i0, i1, i2, bary, bary_ddx, bary_ddy);
-	vec3 p0 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i0), 1.0);
-	vec3 e1 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i1), 1.0) - p0;
-	vec3 e2 = gl_ObjectToWorldEXT * vec4(fetch_blas_position(geom, i2), 1.0) - p0;
+	// The edges from object space: no world position, rounded far from the origin (hit_barycentric_derivatives()).
+	const vec3 q0 = fetch_blas_position(geom, i0);
+	const vec3 e1 = mat3(gl_ObjectToWorldEXT) * (fetch_blas_position(geom, i1) - q0);
+	const vec3 e2 = mat3(gl_ObjectToWorldEXT) * (fetch_blas_position(geom, i2) - q0);
 	// The barycentrics' derivatives sum to zero: from the edges, without the position's magnitude.
 	r_ddx = e1 * bary_ddx.y + e2 * bary_ddx.z;
 	r_ddy = e1 * bary_ddy.y + e2 * bary_ddy.z;
@@ -89,8 +90,11 @@ void rt_apply_decals(HitData h, vec3 p_geo_normal, inout MaterialResult m) {
 		return;
 	}
 #endif
-	vec3 pos = h.hit_pos;
-	ivec3 cell = ivec3(floor(pos * uintBitsToFloat(rt_decal_grid[0])));
+	// The grid's cell from the world position (a decal is listed in every cell its box overlaps: a millimeter does not
+	// matter there); the projection from the camera-relative one, as RT_DecalData::xform takes it (gather_decals()), as
+	// raster projects from view space: a world position is rounded per pixel far from the origin.
+	const vec3 pos = hit_camera_relative_position();
+	ivec3 cell = ivec3(floor(h.hit_pos * uintBitsToFloat(rt_decal_grid[0])));
 	uint global_end = 4u + rt_decal_grid[2];
 	uint bucket = global_end + (rt_decal_grid_hash(cell) & rt_decal_grid[1]);
 	uint gi = 4u;
@@ -179,7 +183,7 @@ void rt_apply_decals(HitData h, vec3 p_geo_normal, inout MaterialResult m) {
 void rt_decal_debug_overlap(HitData h, vec3 p_geo_normal) {
 	uint count = 0u;
 	if (get_rt_param(RT_PARAM_DECAL_COUNT) > 0.0) {
-		const vec4 pos4 = vec4(h.hit_pos, 1.0);
+		const vec4 pos4 = vec4(hit_camera_relative_position(), 1.0); // As rt_apply_decals().
 		const ivec3 cell = ivec3(floor(h.hit_pos * uintBitsToFloat(rt_decal_grid[0])));
 		const uint global_end = 4u + rt_decal_grid[2];
 		const uint bucket = global_end + (rt_decal_grid_hash(cell) & rt_decal_grid[1]);

@@ -206,8 +206,12 @@ vec3 displace_vertex(DisplaceJob p_job, vec3 p_rest_position, TBNResult p_tbn, u
 		global_time = scene_data_block.data.time;
 		global_prev_time = scene_data_block.data.prev_time;
 	}
-	rt_modelview_matrix = read_view_matrix * read_model_matrix;
-	rt_modelview_normal_matrix = mat3(rt_modelview_matrix);
+	// Camera-relative, as raytracing_custom_fragment_inc.glsl's: never view * model, whose translations cancel to a millimeter
+	// far from the world's origin.
+	precise vec3 model_to_camera = model[3].xyz - inv_view_matrix[3].xyz;
+	rt_modelview_matrix = mat4(mat3(read_view_matrix) * mat3(model));
+	rt_modelview_matrix[3] = vec4(mat3(read_view_matrix) * model_to_camera, 1.0);
+	rt_modelview_normal_matrix = mat3(read_view_matrix) * model_normal_matrix; // As raster's modelview_normal.
 
 #ifdef VERTEX_WORLD_COORDS_USED
 	vertex = (read_model_matrix * vec4(p_rest_position, 1.0)).xyz;
@@ -239,14 +243,24 @@ vec3 displace_vertex(DisplaceJob p_job, vec3 p_rest_position, TBNResult p_tbn, u
 
 	/* RT_CUSTOM_VERTEX_CALL */
 
-	// Back to mesh space, the space of the BLAS.
+	// Back to mesh space, the space of the BLAS. Never through an absolute world position: far from the world's origin one is
+	// rounded to a millimeter or more, and the inverse model matrix's translation then cancels most of it, leaving that
+	// rounding on the vertex (a BLAS that shimmers). The origins are subtracted first, two floats whose difference is exact or
+	// correctly rounded, and only the bases turn positions (PT-CAMERA-RELATIVE-MOTION, rt_instance_motion(); Unreal's
+	// "Translated World Space"). inv_model's basis is the inverse of model's; its translation is not needed.
+#if defined(SKIP_TRANSFORM_USED) || defined(RT_MODELVIEW_WRITTEN)
 #if defined(SKIP_TRANSFORM_USED)
-	vec3 displaced = (inv_model * (inv_view_matrix * vec4(vertex, 1.0))).xyz;
-#elif defined(VERTEX_WORLD_COORDS_USED)
-	vec3 displaced = (inv_model * vec4(vertex, 1.0)).xyz;
-#elif defined(RT_MODELVIEW_WRITTEN)
+	const vec3 view_position = vertex;
+#else
 	// Through the MODELVIEW_MATRIX vertex() wrote (a billboard), as raster draws it, then back from view space.
-	vec3 displaced = (inv_model * (inv_view_matrix * (rt_modelview_matrix * vec4(vertex, 1.0)))).xyz;
+	const vec3 view_position = (rt_modelview_matrix * vec4(vertex, 1.0)).xyz;
+#endif
+	precise vec3 camera_to_model = inv_view_matrix[3].xyz - model[3].xyz;
+	precise vec3 model_relative = mat3(inv_view_matrix) * view_position + camera_to_model;
+	vec3 displaced = mat3(inv_model) * model_relative;
+#elif defined(VERTEX_WORLD_COORDS_USED)
+	precise vec3 model_relative = vertex - model[3].xyz;
+	vec3 displaced = mat3(inv_model) * model_relative;
 #else
 	vec3 displaced = vertex;
 #endif

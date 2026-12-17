@@ -48,6 +48,44 @@ layout(set = 0, binding = 14, std430) readonly buffer GlobalShaderUniformData {
 }
 global_shader_uniforms;
 
+// ============================================================================
+// CAMERA-RELATIVE POSITIONS (motion vectors, depth guides)
+// ============================================================================
+// A pixel's motion and depth come from positions relative to the current camera, never from absolute world positions
+// through matrices holding the camera's translation: a few kilometers from the origin a float steps by about a
+// millimeter, the jittered hit point lands on different steps each frame, and a still pixel got up to a pixel of
+// motion, which Ray Reconstruction took for noise (PT-CAMERA-RELATIVE-MOTION-FIXES.md; the same defect as raster's
+// CAMERA-REPROJECTION-FIXES.md). The common practice of large worlds: Unreal's "Translated World Space" ("Camera
+// Relative World Space", Large World Coordinates Rendering in Unreal Engine 5), where "it is safe to use floats".
+// Every sum that takes two large origins apart, and every sum a camera-relative position then joins, is `precise`
+// (GLSL 4.60, 4.7.1: "done in their stated order and with operator consistency"; SPIR-V NoContraction, HLSL precise):
+// NVIDIA's Vulkan compiler regrouped p + ((B' p' - B p) + (o' - o)) around the origins, and still geometry got up to
+// 0.4 px of motion at 15 km although the motion added was exactly zero (D3D12 kept the order).
+// The helpers that read the scene data alone are here, for every stage (the any-hit's DEPTH_TEXTURE too); those that read
+// RaytracingParams follow it.
+
+/// The current camera's origin, as the raygen starts the camera rays from it.
+vec3 rt_camera_origin() {
+	return vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w);
+}
+
+/// The camera-relative position of the point at p_t along the ray p_origin + t * p_dir, from the ray itself: its origin
+/// less the camera's, two floats whose difference is exact or correctly rounded, plus the distance along it. A camera
+/// ray's origin is the camera's: the position is p_t * p_dir.
+vec3 rt_camera_relative(vec3 p_origin, vec3 p_dir, float p_t) {
+	precise vec3 origin_offset = p_origin - rt_camera_origin();
+	precise vec3 position = origin_offset + p_dir * p_t;
+	return position;
+}
+
+/// The NDC depth (the jittered projection's, as raster's depth buffer) of a camera-relative point: the view's rotation
+/// alone, the camera's translation being already out.
+float rt_ndc_depth(vec3 p_camera_relative) {
+	const mat3 view_rotation = transpose(mat3(scene_data_block.data.view_matrix[0].xyz, scene_data_block.data.view_matrix[1].xyz, scene_data_block.data.view_matrix[2].xyz));
+	const vec4 clip = scene_data_block.data.projection_matrix * vec4(view_rotation * p_camera_relative, 1.0);
+	return clip.z / clip.w;
+}
+
 #ifndef RT_STAGE_ANY_HIT
 
 layout(set = 0, binding = 6, std140) uniform RaytracingParams {
@@ -64,34 +102,6 @@ layout(set = 0, binding = 6, std140) uniform RaytracingParams {
 
 float get_rt_param(uint idx) {
 	return rt_params[idx >> 2u][idx & 3u];
-}
-
-// ============================================================================
-// CAMERA-RELATIVE POSITIONS (motion vectors, depth guides)
-// ============================================================================
-// A pixel's motion and depth come from positions relative to the current camera, never from absolute world positions
-// through matrices holding the camera's translation: a few kilometers from the origin a float steps by about a
-// millimeter, the jittered hit point lands on different steps each frame, and a still pixel got up to a pixel of
-// motion, which Ray Reconstruction took for noise (PT-CAMERA-RELATIVE-MOTION-FIXES.md; the same defect as raster's
-// CAMERA-REPROJECTION-FIXES.md). The common practice of large worlds: Unreal's "Translated World Space" ("Camera
-// Relative World Space", Large World Coordinates Rendering in Unreal Engine 5), where "it is safe to use floats".
-// Every sum that takes two large origins apart, and every sum a camera-relative position then joins, is `precise`
-// (GLSL 4.60, 4.7.1: "done in their stated order and with operator consistency"; SPIR-V NoContraction, HLSL precise):
-// NVIDIA's Vulkan compiler regrouped p + ((B' p' - B p) + (o' - o)) around the origins, and still geometry got up to
-// 0.4 px of motion at 15 km although the motion added was exactly zero (D3D12 kept the order).
-
-/// The current camera's origin, as the raygen starts the camera rays from it.
-vec3 rt_camera_origin() {
-	return vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w, scene_data_block.data.inv_view_matrix[2].w);
-}
-
-/// The camera-relative position of the point at p_t along the ray p_origin + t * p_dir, from the ray itself: its origin
-/// less the camera's, two floats whose difference is exact or correctly rounded, plus the distance along it. A camera
-/// ray's origin is the camera's: the position is p_t * p_dir.
-vec3 rt_camera_relative(vec3 p_origin, vec3 p_dir, float p_t) {
-	precise vec3 origin_offset = p_origin - rt_camera_origin();
-	precise vec3 position = origin_offset + p_dir * p_t;
-	return position;
 }
 
 /// How far behind a reflector the sky it shows is put for the reflection's motion vector, the rays' own length being too
@@ -122,14 +132,6 @@ vec2 rt_background_motion_vector(vec3 p_pos) {
 	const vec2 ndc = project_uv(p_pos, curr_clip_from_camera_relative) * 2.0 - 1.0;
 	const vec3 previous_pos = background_reprojection * vec3(ndc, 1.0);
 	return (previous_pos.xy / previous_pos.z - ndc) * 0.5;
-}
-
-/// The NDC depth (the jittered projection's, as raster's depth buffer) of a camera-relative point: the view's rotation
-/// alone, the camera's translation being already out.
-float rt_ndc_depth(vec3 p_camera_relative) {
-	const mat3 view_rotation = transpose(mat3(scene_data_block.data.view_matrix[0].xyz, scene_data_block.data.view_matrix[1].xyz, scene_data_block.data.view_matrix[2].xyz));
-	const vec4 clip = scene_data_block.data.projection_matrix * vec4(view_rotation * p_camera_relative, 1.0);
-	return clip.z / clip.w;
 }
 
 /// The motion (previous world position minus current) of a point of an instance whose current object-to-world transform
