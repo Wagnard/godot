@@ -1301,6 +1301,13 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 		entry.ptr->blas = RID();
 		entry.blas_built_once = false;
 	}
+	// The micromap of the material it is traced with this frame (none: its any-hit runs), a BLAS built with another one is
+	// built again (below). A freed (evicted) one is no longer one to build with.
+	entry.omm_micromap = p_source.omm_micromap;
+	entry.omm_level = p_source.omm_level;
+	if (entry.omm_micromap.is_valid() && !rd->acceleration_structure_is_valid(entry.omm_micromap)) {
+		entry.omm_micromap = RID();
+	}
 	// Out of view and far: the BLAS keeps the positions it has (and the hit shaders the vertices they match) until the
 	// surface's turn. Only a refit waits: a new or resized surface is built now.
 	const bool defer_update = p_source.defer_update && data_changed && !layout_changed && !p_source.force_rebuild && entry.ptr && entry.blas_built_once && entry.prev_pos_seeded &&
@@ -1308,10 +1315,6 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 			entry.owned_vb_full_capacity >= full_size;
 	if (defer_update) {
 		data_changed = false;
-	}
-	// A micromap freed (evicted) is no longer one to build with.
-	if (entry.omm_micromap.is_valid() && !rd->acceleration_structure_is_valid(entry.omm_micromap)) {
-		entry.omm_micromap = RID();
 	}
 	bool needs_full_rebuild = !entry.ptr || !entry.blas_built_once || layout_changed ||
 			entry.cached_key_version != p_source.cache_version ||
@@ -6180,64 +6183,6 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			void *mesh_surface = surf->surface;
 			uint32_t surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 
-			uint32_t pre_build_size = dirty_blas_list.size();
-			uint32_t pre_refit_size = dirty_blas_update_list.size();
-
-			// MeshInstance skinning/blend shapes provide a deformed vertex buffer, unless vertex() displaced it further
-			// (_displace_surfaces()).
-			RTSurfaceData *surf_data = nullptr;
-			RTDeformedCacheEntry *displaced = deformed_pool.get_or_null(surf->rt_deformed_handle);
-			const bool displaced_now = displaced && displaced->displaced_frame == current_frame;
-			if (inst->mesh_instance.is_valid() && !displaced_now) {
-				RID curr_vb = mesh_storage->mesh_instance_get_vertex_buffer(inst->mesh_instance, surf->surface_index);
-				if (curr_vb.is_valid()) {
-					RTDeformedGeometrySource src;
-					src.current_vb = curr_vb;
-					src.prev_vb = mesh_storage->mesh_instance_get_prev_vertex_buffer(inst->mesh_instance, surf->surface_index);
-					src.change_stamp = mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index);
-					uint64_t mi_id = inst->mesh_instance.get_id();
-					uint32_t mi_index = static_cast<uint32_t>(mi_id & 0xFFFFFFFFULL);
-					src.cache_version = static_cast<uint32_t>(mi_id >> 32);
-					src.cache_key = (static_cast<uint64_t>(mi_index) << 16) | (surf->surface_index & 0xFFFFu);
-					src.surface_counter = surface_counter;
-					src.defer_update = !turns.turn(inst->transformed_aabb, mi_index) || (displaced && displaced->budget_held_frame == current_frame);
-					src.rebuild_only = _rt_blas_update(inst, surf->shader) == RSE::RT_BLAS_UPDATE_REBUILD;
-					src.no_duplicate_any_hit = transparent_shadow;
-					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
-				}
-			}
-			if (!surf_data) {
-				// Displaced by its material's vertex() this frame.
-				if (displaced_now) {
-					RTDeformedGeometrySource src;
-					src.current_vb = displaced->displaced_vb;
-					src.change_stamp = displaced->displaced_stamp;
-					src.cache_key = surf->rt_deformed_handle.get_id();
-					src.surface_counter = surface_counter;
-					src.force_rebuild = displaced->displaced_rebuild;
-					src.prev_vb = displaced->displaced_vb;
-					src.prev_offset = displaced->displaced_captured || displaced->displaced_previous_kept ? UINT32_MAX : displaced->displaced_prev_offset;
-					src.no_duplicate_any_hit = transparent_shadow;
-					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
-					if (surf_data && surf_data->blas.is_valid()) {
-						// The rest positions follow the deformed vertex buffer's sections.
-						const RT_GeometryData &g = surf_data->geometry;
-						const uint32_t tbn_bytes = g.normal_byte_offset == RT_OFFSET_NONE ? 0 : g.normal_stride;
-						const uint64_t rest_address = _buffer_address(displaced->displaced_vb) + uint64_t(g.vertex_count) * (g.position_stride + tbn_bytes);
-						surf_data->geometry.flags |= RT_GEOM_FLAG_DISPLACED;
-						surf_data->geometry.rest_vertex_buffer_address_lo = static_cast<uint32_t>(rest_address & 0xFFFFFFFFULL);
-						surf_data->geometry.rest_vertex_buffer_address_hi = static_cast<uint32_t>(rest_address >> 32);
-					}
-				}
-			}
-			if (!surf_data) {
-				surf_data = process_surface(surf, mesh_surface, surface_counter, instance_transform, dirty_blas_list, transparent_shadow);
-			}
-			if (!surf_data || !surf_data->blas.is_valid()) {
-				surf = surf->next;
-				continue;
-			}
-
 			// Resolve material before TLAS so we can skip surfaces whose HG is not live yet (the surface's own, which is how
 			// a next pass or the overlay is traced with its material, then override > surface > mesh).
 			RID material_rid;
@@ -6283,6 +6228,99 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					surf = surf->next;
 					continue;
 				}
+			}
+
+			// Whether its rays run an any-hit (else the instance is FORCE_OPAQUE, below).
+			bool force_opaque = false;
+			if (front_layer) {
+				// A blended surface is the front layer wherever raster draws it: an alpha scissor cuts it, and so does a
+				// custom shader's `discard` (its any-hit runs the fragment code, SceneShaderRaytracing::_preprocess_shader()).
+				// Forced opaque, a quad that discards its empty texels (godot3d's health bars) took the whole rectangle from
+				// the water behind it, which lost its traced reflection there.
+				bool cut = surf->shader->uses_alpha_clip;
+				if (mat_data->rt_sbt_offset > 0) {
+					const SceneShaderRaytracing::CustomShaderEntry *cse = rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
+					cut = cut || (cse && cse->uses_alpha_clip);
+				}
+				force_opaque = !cut;
+			} else if (mat_data->rt_sbt_offset > 0) {
+				// Custom shader: enable any-hit if it uses alpha clip or has a hint_albedo texture.
+				const SceneShaderRaytracing::CustomShaderEntry *cse =
+						rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
+				force_opaque = !cse || (!cse->uses_alpha_clip && cse->alpha_texture_buffer_offset == UINT32_MAX);
+			} else {
+				// Standard material: FORCE_OPAQUE if no alpha usage.
+				force_opaque = !(surf->shader && (surf->shader->uses_alpha_clip || surf->shader->uses_blend_alpha || surf->shader->uses_alpha));
+			}
+			// A surface whose rays run an any-hit: its cut-out baked into an opacity micromap, when the material allows. Chosen
+			// before the surface's BLAS is built: a deformed copy's BLAS is built here with the micromap of the material it is
+			// traced with this frame (with the previous frame's, the cut-out of a material that just changed, its alpha scissor
+			// or a texture, stayed one frame on it); a static surface's is built again with it below (_omm_static_blas()).
+			RTOmmEntry *omm = nullptr;
+			if (material_ready && !front_layer && !force_opaque) {
+				omm = _omm_entry(mesh_surface, surf->owner->data->base, surf->surface_index, surface_counter, material_rid, mat_data, false);
+			}
+
+			uint32_t pre_build_size = dirty_blas_list.size();
+			uint32_t pre_refit_size = dirty_blas_update_list.size();
+
+			// MeshInstance skinning/blend shapes provide a deformed vertex buffer, unless vertex() displaced it further
+			// (_displace_surfaces()).
+			RTSurfaceData *surf_data = nullptr;
+			RTDeformedCacheEntry *displaced = deformed_pool.get_or_null(surf->rt_deformed_handle);
+			const bool displaced_now = displaced && displaced->displaced_frame == current_frame;
+			if (inst->mesh_instance.is_valid() && !displaced_now) {
+				RID curr_vb = mesh_storage->mesh_instance_get_vertex_buffer(inst->mesh_instance, surf->surface_index);
+				if (curr_vb.is_valid()) {
+					RTDeformedGeometrySource src;
+					src.current_vb = curr_vb;
+					src.prev_vb = mesh_storage->mesh_instance_get_prev_vertex_buffer(inst->mesh_instance, surf->surface_index);
+					src.change_stamp = mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index);
+					uint64_t mi_id = inst->mesh_instance.get_id();
+					uint32_t mi_index = static_cast<uint32_t>(mi_id & 0xFFFFFFFFULL);
+					src.cache_version = static_cast<uint32_t>(mi_id >> 32);
+					src.cache_key = (static_cast<uint64_t>(mi_index) << 16) | (surf->surface_index & 0xFFFFu);
+					src.surface_counter = surface_counter;
+					src.defer_update = !turns.turn(inst->transformed_aabb, mi_index) || (displaced && displaced->budget_held_frame == current_frame);
+					src.rebuild_only = _rt_blas_update(inst, surf->shader) == RSE::RT_BLAS_UPDATE_REBUILD;
+					src.no_duplicate_any_hit = transparent_shadow;
+					src.omm_micromap = omm ? omm->micromap : RID();
+					src.omm_level = omm ? omm->level : 0;
+					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
+				}
+			}
+			if (!surf_data) {
+				// Displaced by its material's vertex() this frame.
+				if (displaced_now) {
+					RTDeformedGeometrySource src;
+					src.current_vb = displaced->displaced_vb;
+					src.change_stamp = displaced->displaced_stamp;
+					src.cache_key = surf->rt_deformed_handle.get_id();
+					src.surface_counter = surface_counter;
+					src.force_rebuild = displaced->displaced_rebuild;
+					src.prev_vb = displaced->displaced_vb;
+					src.prev_offset = displaced->displaced_captured || displaced->displaced_previous_kept ? UINT32_MAX : displaced->displaced_prev_offset;
+					src.no_duplicate_any_hit = transparent_shadow;
+					src.omm_micromap = omm ? omm->micromap : RID();
+					src.omm_level = omm ? omm->level : 0;
+					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
+					if (surf_data && surf_data->blas.is_valid()) {
+						// The rest positions follow the deformed vertex buffer's sections.
+						const RT_GeometryData &g = surf_data->geometry;
+						const uint32_t tbn_bytes = g.normal_byte_offset == RT_OFFSET_NONE ? 0 : g.normal_stride;
+						const uint64_t rest_address = _buffer_address(displaced->displaced_vb) + uint64_t(g.vertex_count) * (g.position_stride + tbn_bytes);
+						surf_data->geometry.flags |= RT_GEOM_FLAG_DISPLACED;
+						surf_data->geometry.rest_vertex_buffer_address_lo = static_cast<uint32_t>(rest_address & 0xFFFFFFFFULL);
+						surf_data->geometry.rest_vertex_buffer_address_hi = static_cast<uint32_t>(rest_address >> 32);
+					}
+				}
+			}
+			if (!surf_data) {
+				surf_data = process_surface(surf, mesh_surface, surface_counter, instance_transform, dirty_blas_list, transparent_shadow);
+			}
+			if (!surf_data || !surf_data->blas.is_valid()) {
+				surf = surf->next;
+				continue;
 			}
 
 			// Compute or reuse cached final transform (instance * aabb_transform for compressed meshes).
@@ -6365,53 +6403,15 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			const RTTriangleFacing facing = triangle_facing(surf->shader, inst->mirror, final_transform);
 			uint32_t inst_flags = facing.instance_flags;
 			geometry_data[geometry_data.size() - 1].flags |= facing.geometry_flags;
-
-			if (front_layer) {
-				// A blended surface is the front layer wherever raster draws it: an alpha scissor cuts it, and so does a
-				// custom shader's `discard` (its any-hit runs the fragment code, SceneShaderRaytracing::_preprocess_shader()).
-				// Forced opaque, a quad that discards its empty texels (godot3d's health bars) took the whole rectangle from
-				// the water behind it, which lost its traced reflection there.
-				bool cut = surf->shader->uses_alpha_clip;
-				if (mat_data->rt_sbt_offset > 0) {
-					const SceneShaderRaytracing::CustomShaderEntry *cse = rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
-					cut = cut || (cse && cse->uses_alpha_clip);
-				}
-				if (!cut) {
-					inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
-				}
-			} else if (mat_data->rt_sbt_offset > 0) {
-				// Custom shader: enable any-hit if it uses alpha clip or has a hint_albedo texture.
-				const SceneShaderRaytracing::CustomShaderEntry *cse =
-						rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
-				if (!cse || (!cse->uses_alpha_clip && cse->alpha_texture_buffer_offset == UINT32_MAX)) {
-					inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
-				}
-			} else {
-				// Standard material: FORCE_OPAQUE if no alpha usage.
-				bool is_alpha = surf->shader && (surf->shader->uses_alpha_clip || surf->shader->uses_blend_alpha || surf->shader->uses_alpha);
-				if (!is_alpha) {
-					inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
-				}
+			if (force_opaque) {
+				inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
 			}
 			instance_flags.push_back(inst_flags);
-			// A surface whose rays run an any-hit: its cut-out baked into an opacity micromap, when the material allows. A
-			// static surface's BLAS is built again with it; a deformed copy's is, the next frame (process_deformed_surface()).
-			{
-				RTOmmEntry *omm = nullptr;
-				if (material_ready && !front_layer && !(inst_flags & RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT)) {
-					omm = _omm_entry(mesh_surface, surf->owner->data->base, surf->surface_index, surface_counter, material_rid, mat_data, false);
-				}
-				if (surf_data->geometry.flags & RT_GEOM_FLAG_DEFORMED) {
-					RTDeformedCacheEntry *deformed = deformed_pool.get_or_null(surf->rt_deformed_handle);
-					if (deformed) {
-						deformed->omm_micromap = omm ? omm->micromap : RID();
-						deformed->omm_level = omm ? omm->level : 0;
-					}
-				} else if (omm) {
-					const RID omm_blas = _omm_static_blas(omm, mesh_surface, dirty_blas_list);
-					if (omm_blas.is_valid()) {
-						blass[blass.size() - 1] = omm_blas;
-					}
+			// A static surface's BLAS built again with its micromap (a deformed copy's was, with the one chosen above).
+			if (omm && !(surf_data->geometry.flags & RT_GEOM_FLAG_DEFORMED)) {
+				const RID omm_blas = _omm_static_blas(omm, mesh_surface, dirty_blas_list);
+				if (omm_blas.is_valid()) {
+					blass[blass.size() - 1] = omm_blas;
 				}
 			}
 			if (front_layer) {

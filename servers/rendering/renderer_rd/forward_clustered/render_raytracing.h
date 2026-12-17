@@ -661,6 +661,8 @@ struct RTDeformedGeometrySource {
 	uint32_t prev_offset = UINT32_MAX; ///< When set and the data changed: previous positions read from `prev_vb` there.
 	bool defer_update = false; ///< A change of `current_vb` waits for a later frame (out of view and far): the BLAS keeps the positions it has.
 	bool no_duplicate_any_hit = false; ///< The BLAS needs RTSurfaceData::no_duplicate_any_hit (kept once built with it).
+	RID omm_micromap; ///< The opacity micromap of the surface's current material, chosen before its BLAS is built or traced (none: its any-hit runs).
+	uint32_t omm_level = 0; ///< Its subdivision level.
 };
 
 struct RTMaterialData {
@@ -807,8 +809,8 @@ struct RTDeformedCacheEntry {
 	RID displace_set;
 	RID displace_set_key[10];
 
-	// The surface's cut-out baked into an opacity micromap (build_tlas() sets it, _omm_entry()), and the one the BLAS
-	// was built with: a change builds the BLAS again.
+	// The surface's cut-out baked into an opacity micromap (process_deformed_surface() takes it from build_tlas(), which
+	// chooses it with _omm_entry() before), and the one the BLAS was built with: a change builds the BLAS again.
 	RID omm_micromap;
 	uint32_t omm_level = 0;
 	RID built_omm_micromap;
