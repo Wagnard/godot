@@ -7242,10 +7242,10 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		}
 		float lum = color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
 
-		// Range factor: strongly prefer lights with a large influence radius.
-		// Lights with no range limit (range == 0) are treated as infinite.
-		float range = ls->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-		float range_factor = (range > 0.0f) ? (range * range) : 1.0e12f;
+		// Range factor: strongly prefer lights with a large influence radius. A positional light always has a range, at least 0.001 as
+		// in raster (LightStorage::update_light_buffers()): a range of 0 is not an infinite one.
+		const float range = MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_RANGE));
+		const float range_factor = range * range;
 
 		// Signed depth of the light along the camera forward axis (world units).
 		// Positive = in front, negative = behind. Ramp penalty in over the buffer zone.
@@ -7370,14 +7370,10 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ld.emission[2] = linear_col.b * energy;
 		ld.radius = ls->light_get_param(base, RSE::LIGHT_PARAM_SIZE);
 		ld.attenuation = ls->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
-		float range = ls->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-		if (range > 0.0f) {
-			ld.inv_max_range = 1.0f / range;
-			ld.max_range_squared = range * range;
-		} else {
-			ld.inv_max_range = -1.0f;
-			ld.max_range_squared = 0.0f;
-		}
+		// At least 0.001, as in raster (LightStorage::update_light_buffers()): only the sun has an infinite range.
+		const float range = MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_RANGE));
+		ld.inv_max_range = 1.0f / range;
+		ld.max_range_squared = range * range;
 		ld.specular_amount = ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) * 2.0f; // Matches rasterizer convention (light_storage.cpp), normalizes 0.5 default to 1.0.
 		ld.cull_mask = ls->light_get_cull_mask(base);
 		ld.shadow_opacity = positional_lights[i].shadow_opacity;
@@ -7418,11 +7414,9 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 			}
 			ld.projector_uv_x[3] = size.x;
 			ld.projector_uv_y[3] = size.y;
-			if (range > 0.0f) {
-				// From the center, every point in range of the rectangle: for the light grid and the shaders' early test.
-				const float center_range = range + size.length() * 0.5f;
-				ld.max_range_squared = center_range * center_range;
-			}
+			// From the center, every point in range of the rectangle: for the light grid and the shaders' early test.
+			const float center_range = range + size.length() * 0.5f;
+			ld.max_range_squared = center_range * center_range;
 			if (ls->light_area_get_normalize_energy(base)) {
 				const float inv_surface_area = 1.0f / (size.x * size.y);
 				ld.emission[0] *= inv_surface_area;

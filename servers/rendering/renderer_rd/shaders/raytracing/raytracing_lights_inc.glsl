@@ -519,13 +519,18 @@ float lights_target_weight(RTLightData p_light, vec3 p_hit_pos, vec3 p_N, bool p
 		sin_size = sin(p_light.radius);
 	} else if (p_light.type == RT_LIGHT_TYPE_AREA) {
 		const vec3 to_light = p_light.position - p_hit_pos;
-		const LightRect rect = lights_area_rect(p_light, to_light);
-		weight *= rect.solid_angle * rect.attenuation;
 		L = to_light / max(length(to_light), 0.0001);
 		sin_size = 1.0;
-		// Out of range, turned away from the point, or every corner behind the surface.
+		// Out of range of every point of the rectangle (max_range_squared is from its center), or every corner behind the surface:
+		// a weight of 0 whatever its solid angle, which is not computed then (four lengths and two atan per candidate).
 		const float highest = dot(p_N, to_light) + 0.5 * (abs(dot(p_N, p_light.projector_uv_x.xyz)) * p_light.projector_uv_x.w + abs(dot(p_N, p_light.projector_uv_y.xyz)) * p_light.projector_uv_y.w);
-		lit = weight > 0.0 && (p_has_backlight || highest > 0.0);
+		lit = dot(to_light, to_light) <= p_light.max_range_squared && (p_has_backlight || highest > 0.0);
+		if (lit) {
+			// Turned away from the point, or out of range of the rectangle's nearest point: a weight of 0 too.
+			const LightRect rect = lights_area_rect(p_light, to_light);
+			weight *= rect.solid_angle * rect.attenuation;
+			lit = weight > 0.0;
+		}
 	} else {
 		vec3 to_light = p_light.position - p_hit_pos;
 		float dist_sq = dot(to_light, to_light);
@@ -615,6 +620,8 @@ vec3 lights_evaluate_direct_lighting(
 		// its cell's bucket. Any other light weighs 0 here, so the choice is the one over every light, at every bounce, for
 		// the cost of the few lights of a cell: every light at every bounce without the grid cost 3 ms more with 64 lights
 		// at 3 bounces (godot3d's Drowned Ossuary), with it 1 ms less than the uniform choice below.
+		// The cell is looked up even when every light is global (a sun alone, every bucket empty): skipping it gained nothing
+		// measurable (RTX 5070, 1440p, 1 sample, 2026-12-17).
 		const ivec3 cell = ivec3(floor(hit_pos * uintBitsToFloat(rt_light_grid[0])));
 		const uint global_count = rt_light_grid[2];
 		const uint bucket = 4u + global_count + (rt_light_grid_hash(cell) & rt_light_grid[1]);

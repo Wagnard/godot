@@ -2879,11 +2879,15 @@ uint32_t RenderForwardClustered::_count_directional_lights(const RenderDataRD *p
 	if (!p_render_data || !p_render_data->lights) {
 		return 0;
 	}
+	// The suns both lists hold, at the same indices: RenderRaytracing::gather_lights() puts them first, and
+	// LightStorage::update_light_buffers() keeps the first max_directional_lights. Both leave out the sky-only ones, which
+	// light nothing but the sky. The path tracer's fog and the rasterized transparent surfaces read this many.
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+	const uint32_t max_count = ls->get_max_directional_lights();
 	uint32_t count = 0;
-	for (uint32_t li = 0; li < (uint32_t)p_render_data->lights->size(); li++) {
+	for (uint32_t li = 0; li < (uint32_t)p_render_data->lights->size() && count < max_count; li++) {
 		RID base = ls->light_instance_get_base_light((*p_render_data->lights)[li]);
-		if (ls->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+		if (ls->light_get_type(base) == RSE::LIGHT_DIRECTIONAL && ls->light_directional_get_sky_mode(base) != RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
 			count++;
 		}
 	}
