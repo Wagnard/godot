@@ -39,6 +39,10 @@
 // instance (its transform, instance uniforms, custom data), global uniforms and the facing all make it unbakeable.
 // Conservative: an assignment depends on everything its expression reads and on every condition that encloses it, a
 // function's values on every condition under which it returns, breaks or continues early.
+// And the cut-out must be a texture lookup chain: texture lookups at coordinates interpolated over the triangle,
+// combined with uniforms, constants and interpolated values by sums, products, mix(), clamp(), thresholds and monotonic
+// functions. A computed one (noise, sin(), fract(), a threshold on UV alone) is left to the any-hit shaders, as the bake
+// samples the alpha only at the texel grid and at the micro-triangles' corners and edges (rt_alpha_dependencies.cpp).
 struct RTAlphaDependencies {
 	bool bakeable = false;
 	// COLOR reaches the decision: a MultiMesh's instance colors multiply it, so its instances may differ.
