@@ -139,6 +139,8 @@ vec2 rt_texture_proj_coord(vec4 p_coord) {
 // Raster-only outputs a material may write (BENT_NORMAL_MAP, Z_CLIP_SCALE): kept so the code compiles, never read.
 vec3 rt_bent_normal_map = vec3(0.5, 0.5, 1.0);
 float rt_z_clip_scale = 1.0;
+// vertex()'s ROUGHNESS, which raster's per vertex lighting alone reads: fragment() has its own, 1.0 whatever vertex() wrote, as raster's.
+float roughness = 1.0;
 float alpha_antialiasing_edge = 0.0;
 vec2 alpha_texture_coordinate = vec2(0.0);
 
