@@ -1728,6 +1728,28 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 	Ref<Image> validated = _validate_texture_format(p_image, f);
 
 	RD::get_singleton()->texture_update(tex->rd_texture, p_layer, validated->get_data());
+	_texture_content_changed(tex);
+}
+
+void TextureStorage::_texture_content_changed(Texture *p_texture) {
+	content_serial++;
+	p_texture->content_version = content_serial;
+	// A proxy is a view of the same RD texture, under its own Texture (copied from this one at texture_proxy_update()).
+	for (const RID &proxy : p_texture->proxies) {
+		Texture *proxy_tex = texture_owner.get_or_null(proxy);
+		if (proxy_tex) {
+			proxy_tex->content_version = content_serial;
+		}
+	}
+}
+
+bool TextureStorage::texture_get_content_version(RID p_texture, uint64_t &r_version) const {
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	if (!tex || tex->content_untracked || tex->is_render_target) {
+		return false;
+	}
+	r_version = tex->content_version;
+	return true;
 }
 
 void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) {
@@ -1770,6 +1792,7 @@ void TextureStorage::texture_3d_update(RID p_texture, const Vector<Ref<Image>> &
 	}
 
 	RD::get_singleton()->texture_update(tex->rd_texture, 0, all_data);
+	_texture_content_changed(tex);
 }
 
 void TextureStorage::texture_external_update(RID p_texture, int p_width, int p_height, uint64_t p_external_buffer) {
@@ -1859,6 +1882,7 @@ void TextureStorage::texture_drawable_blit_rect(const TypedArray<RID> &p_texture
 			}
 			srgb_mask += tex->drawable_type == RSE::TEXTURE_DRAWABLE_FORMAT_RGBA8_SRGB ? srgbMaskArray[i] : 0;
 			tar_textures[i] = tex->cached_rd_slices[p_to_mipmap];
+			_texture_content_changed(tex);
 		}
 
 		// Load and bind source textures, load default Black if source is bad.
@@ -2467,6 +2491,8 @@ void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_textur
 	texture.height_2d = texture.height;
 	texture.is_render_target = false;
 	texture.is_proxy = false;
+	// Written by its owner through RenderingDevice.
+	texture.content_untracked = true;
 
 	texture_owner.initialize_rid(p_texture, texture);
 }
@@ -4627,6 +4653,8 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		texture_2d_placeholder_initialize(rt->texture);
 		Texture *tex = get_texture(rt->texture);
 		tex->is_render_target = true;
+		// Kept by the ViewportTexture proxies, which copy it (texture_proxy_update() clears is_render_target).
+		tex->content_untracked = true;
 		tex->path = "Render Target (Internal)";
 	}
 

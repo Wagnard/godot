@@ -689,19 +689,34 @@ struct RTMaterialData {
 	// rt_alpha_dependencies() finds). Its opacity micromaps are keyed by it (RTOmmKey), not by the material's invalidation
 	// counter: a parameter the cut-out does not read (a uniform set every frame) keeps them. The values are hashed in
 	// omm_alpha_values_key, the RD textures are omm_alpha_textures: a replaced texture changes the key (the micromaps are
-	// baked again from its new resident level) without rebuilding the material.
+	// baked again from its new resident level) without rebuilding the material, and so does an update of its data in place
+	// (ImageTexture.update(), TextureStorage::texture_get_content_version()). A texture whose writes the engine does not see
+	// (a ViewportTexture, a Texture2DRD) makes omm_alpha_untracked: no micromap is kept from it, the any-hit runs.
+	struct InputTexture {
+		RID rd_texture; // The RD texture bound (a default texture's when unset).
+		RID texture; // The texture it is the data of; null for a default texture.
+		uint64_t content_version = 0;
+	};
 	uint64_t omm_alpha_key = 0;
 	uint64_t omm_alpha_values_key = 0;
-	LocalVector<RID> omm_alpha_textures;
+	LocalVector<InputTexture> omm_alpha_textures;
+	bool omm_alpha_untracked = false;
 	void update_omm_alpha_key();
+	// TextureStorage::texture_get_content_serial() when the input textures' versions were last read.
+	uint64_t content_serial = 0;
+	// Reads the input textures' content versions again (process_material(), once a frame when any texture's data changed);
+	// updates the keys when one moved.
+	void update_content_versions();
 	// What a custom shader's vertex() may read from the material (CustomShaderEntry::vertex_material_uniforms): the displaced
 	// geometry is evaluated again when it changes, not at every change of the material's invalidation counter: a parameter
 	// only fragment() reads (godot3d's water sets its light direction at every physics step) refit every BLAS of the
 	// material on those frames. Values hashed in vertex_input_values_key, the RD textures in vertex_input_textures, as for
-	// omm_alpha_key.
+	// omm_alpha_key. A texture whose writes the engine does not see (vertex_inputs_untracked) changes the key every frame:
+	// vertex() is evaluated again as when it reads TIME.
 	uint64_t vertex_inputs_key = 0;
 	uint64_t vertex_input_values_key = 0;
-	LocalVector<RID> vertex_input_textures;
+	LocalVector<InputTexture> vertex_input_textures;
+	bool vertex_inputs_untracked = false;
 	void update_vertex_inputs_key();
 };
 

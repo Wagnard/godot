@@ -217,6 +217,12 @@ private:
 		bool is_render_target;
 		bool is_proxy;
 
+		// texture_get_content_version(): content_serial's value at the last update of this texture's data in place (its RD
+		// texture kept), 0 if none. content_untracked: its data is written where TextureStorage does not see it (a render
+		// target, kept by the ViewportTexture proxies copied from it; a texture of an RD texture).
+		uint64_t content_version = 0;
+		bool content_untracked = false;
+
 		Ref<Image> image_cache_2d;
 		String path;
 
@@ -254,6 +260,10 @@ private:
 	HashMap<RID, RDTextureReplacement> rd_texture_replacements;
 	uint64_t rd_texture_replacements_pruned_msec = 0;
 	void _rd_texture_replaced(RID p_old_rd_texture, RID p_new_rd_texture);
+
+	// Advanced at every update of a texture's data in place (texture_get_content_version()).
+	uint64_t content_serial = 0;
+	void _texture_content_changed(Texture *p_texture);
 
 	struct TextureToRDFormat {
 		RD::DataFormat format;
@@ -678,6 +688,13 @@ public:
 	// can keep its entry under the new texture instead of rebuilding. Replacements are remembered for
 	// RD_TEXTURE_REPLACEMENT_KEEP_MSEC; a cache that looks later finds nothing and rebuilds. Render thread only.
 	RID texture_rd_get_replacement(RID p_rd_texture) const;
+	// What is baked from a texture's content and kept (the path tracer's opacity micromaps and displaced geometry) is keyed
+	// by its RD texture and this version, which changes when its data is updated in place: texture_2d_update() (also of a
+	// layer), texture_3d_update(), a drawable texture's blit. False when TextureStorage does not see its writes (a render
+	// target and its ViewportTexture, a Texture2DRD and the other textures of an RD texture): nothing may be kept from them.
+	// texture_get_content_serial() changes with any texture's version.
+	bool texture_get_content_version(RID p_texture, uint64_t &r_version) const;
+	uint64_t texture_get_content_serial() const { return content_serial; }
 
 	virtual void texture_set_size_override(RID p_texture, int p_width, int p_height) override;
 

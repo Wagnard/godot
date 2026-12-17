@@ -2741,6 +2741,11 @@ RTOmmEntry *RenderRaytracing::_omm_entry(void *p_mesh_surface, RID p_mesh, uint3
 	} else if (p_multimesh && (p_mat_data->data.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO)) {
 		return nullptr;
 	}
+	// A cut-out reading a texture whose writes the engine does not see (a ViewportTexture, a Texture2DRD): nothing baked
+	// from it stays true, the any-hit decides.
+	if (p_mat_data->omm_alpha_untracked) {
+		return nullptr;
+	}
 
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
 	RTOmmKey key;
@@ -3611,8 +3616,9 @@ const RenderRaytracing::BaseCodeFeatures &RenderRaytracing::_get_base_code_featu
 void RTMaterialData::update_omm_alpha_key() {
 	// The hit group runs the cut-out's code (a slot per shader source, SceneShaderRaytracing::register_custom_shader()).
 	uint64_t key = hash64_murmur3_64(rt_sbt_offset, omm_alpha_values_key);
-	for (const RID &texture : omm_alpha_textures) {
-		key = hash64_murmur3_64(texture.get_id(), key);
+	for (const InputTexture &texture : omm_alpha_textures) {
+		key = hash64_murmur3_64(texture.rd_texture.get_id(), key);
+		key = hash64_murmur3_64(texture.content_version, key);
 	}
 	omm_alpha_key = key;
 }
@@ -3620,10 +3626,39 @@ void RTMaterialData::update_omm_alpha_key() {
 void RTMaterialData::update_vertex_inputs_key() {
 	// The displacement runs vertex()'s code (a slot per shader source).
 	uint64_t key = hash64_murmur3_64(rt_sbt_offset, vertex_input_values_key);
-	for (const RID &texture : vertex_input_textures) {
-		key = hash64_murmur3_64(texture.get_id(), key);
+	for (const InputTexture &texture : vertex_input_textures) {
+		key = hash64_murmur3_64(texture.rd_texture.get_id(), key);
+		key = hash64_murmur3_64(texture.content_version, key);
+	}
+	if (vertex_inputs_untracked) {
+		key = hash64_murmur3_64(RSG::rasterizer->get_frame_number(), key);
 	}
 	vertex_inputs_key = key;
+}
+
+void RTMaterialData::update_content_versions() {
+	const RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+	content_serial = texture_storage->texture_get_content_serial();
+	auto read_versions = [texture_storage](LocalVector<InputTexture> &r_textures, bool &r_untracked) -> bool {
+		bool changed = false;
+		r_untracked = false;
+		for (InputTexture &input : r_textures) {
+			uint64_t version = 0;
+			if (input.texture.is_valid() && !texture_storage->texture_get_content_version(input.texture, version)) {
+				r_untracked = true;
+			}
+			changed = changed || version != input.content_version;
+			input.content_version = version;
+		}
+		return changed;
+	};
+	if (read_versions(omm_alpha_textures, omm_alpha_untracked)) {
+		update_omm_alpha_key();
+	}
+	// Every frame anyway while untracked (process_material()).
+	if (read_versions(vertex_input_textures, vertex_inputs_untracked) || vertex_inputs_untracked) {
+		update_vertex_inputs_key();
+	}
 }
 
 RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter) {
@@ -3694,15 +3729,15 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				needs_refresh = true;
 				continue;
 			}
-			for (RID &alpha_texture : entry->ptr->omm_alpha_textures) {
-				if (alpha_texture == bindless.texture) {
-					alpha_texture = replacement;
+			for (RTMaterialData::InputTexture &alpha_texture : entry->ptr->omm_alpha_textures) {
+				if (alpha_texture.rd_texture == bindless.texture) {
+					alpha_texture.rd_texture = replacement;
 					alpha_replaced = true;
 				}
 			}
-			for (RID &vertex_texture : entry->ptr->vertex_input_textures) {
-				if (vertex_texture == bindless.texture) {
-					vertex_texture = replacement;
+			for (RTMaterialData::InputTexture &vertex_texture : entry->ptr->vertex_input_textures) {
+				if (vertex_texture.rd_texture == bindless.texture) {
+					vertex_texture.rd_texture = replacement;
 					vertex_replaced = true;
 				}
 			}
@@ -3724,6 +3759,11 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				}
 			}
 		}
+	}
+	// A texture's data updated in place (ImageTexture.update(): the same RD texture): the micromaps and the displaced
+	// geometry keyed by its content version are made again. Read only when some texture's data changed since.
+	if (!needs_refresh && (entry->ptr->content_serial != RendererRD::TextureStorage::get_singleton()->texture_get_content_serial() || entry->ptr->vertex_inputs_untracked)) {
+		entry->ptr->update_content_versions();
 	}
 
 	if (!needs_refresh) {
@@ -3769,8 +3809,8 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		alpha_key = hash64_murmur3_64(p_value, alpha_key);
 	};
 	mat_data->omm_alpha_textures.clear();
-	auto alpha_texture_add = [mat_data](RID p_texture) {
-		mat_data->omm_alpha_textures.push_back(p_texture);
+	auto alpha_texture_add = [mat_data](RID p_rd_texture, RID p_texture) {
+		mat_data->omm_alpha_textures.push_back({ p_rd_texture, p_texture });
 	};
 	// What vertex() reads (RTMaterialData::vertex_inputs_key), the same way.
 	uint64_t vertex_values_key = 0;
@@ -3993,6 +4033,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				BindlessBlock *table = tui.is_array ? bindless_array_block : bindless_block;
 				uint32_t bindless_idx = 0;
 				RID bound_rd; // The RD texture the index names.
+				RID bound_texture; // The texture it is the data of (none for a default texture).
 
 				if (tui.is_global) {
 					RID tex_rid = material_storage->global_shader_uniform_get_texture(tui.name);
@@ -4001,6 +4042,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 						if (rd_tex.is_valid()) {
 							bindless_idx = bindless_add(table, rd_tex);
 							bound_rd = rd_tex;
+							bound_texture = tex_rid;
 						}
 					}
 				} else {
@@ -4012,6 +4054,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 							if (rd_tex.is_valid()) {
 								bindless_idx = bindless_add(table, rd_tex);
 								bound_rd = rd_tex;
+								bound_texture = tex_rid;
 							}
 						}
 					}
@@ -4045,12 +4088,12 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					}
 				}
 				if (cse->vertex_material_uniforms.has(tui.name)) {
-					mat_data->vertex_input_textures.push_back(bound_rd);
+					mat_data->vertex_input_textures.push_back({ bound_rd, bound_texture });
 				}
 				if (cse->alpha_uniforms.has(tui.name)) {
 					// The texture itself, not its slot: texture streaming replaces a texture's RD texture at each mip change,
 					// and the cut-out is baked again from the new level.
-					alpha_texture_add(bound_rd);
+					alpha_texture_add(bound_rd, bound_texture);
 					alpha_texture_count++;
 					alpha_texture_idx = tui.is_array ? UINT32_MAX : bindless_idx;
 				}
@@ -4285,7 +4328,8 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	// Hit group 0's cut-out (raytracing_omm_bake.glsl's standard variant, _omm_fill_job()): the albedo texture's alpha times
 	// the color's, through the UV1 transform, times the vertex color's when used.
 	if (!mat_data->is_custom_shader) {
-		alpha_texture_add(albedo_rd);
+		const Variant albedo_var = material_storage->material_get_param(p_material_rid, "texture_albedo");
+		alpha_texture_add(albedo_rd, albedo_rd.is_valid() && (albedo_var.get_type() == Variant::OBJECT || albedo_var.get_type() == Variant::RID) ? RID(albedo_var) : RID());
 		const float inputs[5] = { mat.albedo_color[3], mat.uv1_scale[0], mat.uv1_scale[1], mat.uv1_offset[0], mat.uv1_offset[1] };
 		for (const float input : inputs) {
 			uint32_t bits;
@@ -4303,8 +4347,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		vertex_values_key = hash64_murmur3_64(UINT64_MAX, vertex_values_key);
 	}
 	mat_data->omm_alpha_values_key = alpha_key;
-	mat_data->update_omm_alpha_key();
 	mat_data->vertex_input_values_key = vertex_values_key;
+	mat_data->update_content_versions();
+	mat_data->update_omm_alpha_key();
 	mat_data->update_vertex_inputs_key();
 
 	// Update cache entry
