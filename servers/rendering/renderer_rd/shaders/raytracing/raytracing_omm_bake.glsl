@@ -560,13 +560,19 @@ void main() {
 	get_triangle_indices_ex(rt_omm_geom, triangle, rt_omm_i0, rt_omm_i1, rt_omm_i2);
 	rt_omm_prepare_triangle(job);
 
-	// The micro-triangle, enumerated row by row: row v holds 2^level - v upright micro-triangles and one inverted fewer.
-	uint row = 0u;
-	uint first = 0u;
-	while (row < n && micro >= first + 2u * (n - row) - 1u) {
-		first += 2u * (n - row) - 1u;
+	// The micro-triangle, enumerated row by row: row v holds 2^level - v upright micro-triangles and one inverted fewer, so
+	// row v starts at first(v) = v (2n - v) = n^2 - (n - v)^2, and the row of `micro` is n - 1 - floor(sqrt(n^2 - 1 - micro))
+	// (a loop over the rows took up to 255 steps at level 8). sqrt() need not be correctly rounded (Vulkan: its precision
+	// is 1 / inversesqrt()'s), but n^2 - 1 - micro < 2^16 is an exact float and its root is off by a few ulps at most, so
+	// floor() can only miss by one, where the root is an integer: one integer step either way makes the row exact (checked
+	// against the loop for every level and micro-triangle, the root moved by up to 16 ulps).
+	uint row = n - 1u - uint(sqrt(float(n * n - 1u - micro)));
+	if (row * (2u * n - row) > micro) {
+		row--;
+	} else if ((row + 1u) * (2u * n - row - 1u) <= micro) {
 		row++;
 	}
+	const uint first = row * (2u * n - row);
 	const uint position = micro - first;
 	const bool upright = (position & 1u) == 0u;
 	const uint column = position >> 1;
