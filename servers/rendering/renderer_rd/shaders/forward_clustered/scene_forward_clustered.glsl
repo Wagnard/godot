@@ -362,7 +362,10 @@ void vertex_shader(vec3 vertex_input,
 		model_matrix = read_model_matrix;
 #endif // !defined(USE_DOUBLE_PRECISION) || defined(SKIP_TRANSFORM_USED) || defined(VERTEX_WORLD_COORDS_USED)
 #endif // !defined(USE_DOUBLE_PRECISION) || defined(SKIP_TRANSFORM_USED) || defined(VERTEX_WORLD_COORDS_USED) || defined(MODEL_MATRIX_USED)
-		model_normal_matrix = model_normal_matrix * mat3(matrix);
+
+		// The instance's normals by the inverse transpose of its basis, as a MeshInstance3D's ("normal matrix"): the basis
+		// itself tilted them under a non-uniform instance scale (MULTIMESH-NORMAL-MATRIX-FIXES.md).
+		model_normal_matrix = model_normal_matrix * transpose(inverse(mat3(matrix)));
 	}
 
 	vec3 vertex = vertex_input;

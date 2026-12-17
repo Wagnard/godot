@@ -645,11 +645,23 @@ void vertex_shader(vec4 vertex_angle_attrib_input,
 
 	highp mat3 model_normal_matrix;
 
+#ifdef USE_INSTANCING
+	// The node's normal matrix, then the instance's normals by the inverse transpose of its basis, as a MeshInstance3D's
+	// ("normal matrix"): the node's flag says nothing of the instance, whose basis itself tilted them under a non-uniform
+	// instance scale (MULTIMESH-NORMAL-MATRIX-FIXES.md).
+	if (bool(model_flags_input & uint(FLAGS_NON_UNIFORM_SCALE))) {
+		model_normal_matrix = transpose(inverse(mat3(world_transform_input)));
+	} else {
+		model_normal_matrix = mat3(world_transform_input);
+	}
+	model_normal_matrix = model_normal_matrix * transpose(inverse(mat3(transpose(m))));
+#else
 	if (bool(model_flags_input & uint(FLAGS_NON_UNIFORM_SCALE))) {
 		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
 	} else {
 		model_normal_matrix = mat3(model_matrix);
 	}
+#endif
 
 #if defined(NORMAL_USED) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
 
