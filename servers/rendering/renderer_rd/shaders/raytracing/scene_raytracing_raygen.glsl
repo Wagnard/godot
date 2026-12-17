@@ -1367,8 +1367,8 @@ void main() {
 		}
 		emissive = ((mat.flags & MAT_FLAG_EMISSION_ADD) != 0u ? mat.emission_color + emission_tex : mat.emission_color * emission_tex) * mat.emission_strength;
 		emissive *= scene_data_block.data.emissive_exposure_normalization;
-		// emission_indirect_energy (MaterialData.emission_indirect) is applied by the raygen (trace_path_ray()): this hit
-		// group reads nothing from the payload (PT-VK-SER-HG0-PAYLOAD-READ-WA.md).
+		// No emission_indirect_energy: this hit group reads nothing from the payload (PT-VK-SER-HG0-PAYLOAD-READ-WA.md), and the
+		// materials that have one run their own code (RenderRaytracing::is_base_material()).
 	}
 
 	// Build MaterialResult.

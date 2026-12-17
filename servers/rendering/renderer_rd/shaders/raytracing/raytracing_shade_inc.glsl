@@ -1104,12 +1104,6 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #endif
 		return true;
 	}
-	// BaseMaterial3D's emission_indirect_energy (EMISSION_INDIRECT) after the path's first diffuse bounce: here rather than in
-	// hit group 0, which would have to read the path's bounces from the payload (PT-VK-SER-HG0-PAYLOAD-READ-WA.md). 1.0 for the
-	// other shaders, whose hit groups apply their own EMISSION_INDIRECT.
-	if (get_diffuse_bounces(ps.packed_bounces_flags) != 0u && any(greaterThan(r.emissive, vec3(0.0)))) {
-		r.emissive *= materials[r.geometry_idx].emission_indirect;
-	}
 	vec3 offset_normal;
 	vec3 next_dir;
 	if (!shade_and_bounce(ps, r, ray_origin, ray_dir, offset_normal, next_dir)) {

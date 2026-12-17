@@ -174,7 +174,7 @@ struct alignas(16) RT_MaterialData {
 	float emission_strength;
 	float metallic;
 	float roughness;
-	float emission_indirect; // BaseMaterial3D.emission_indirect_energy: the emission's weight after a diffuse bounce.
+	uint32_t pad_emission;
 	uint32_t flags;
 	float uv1_scale[2];
 	float uv1_offset[2];
@@ -1588,7 +1588,8 @@ public:
 	// Queues the hit groups of these materials' shaders (duplicates and freed materials allowed), whether or not their
 	// instances are in a TLAS yet: compiled by the next pipeline build.
 	void precache_hit_groups(const LocalVector<RID> &p_materials);
-	// A BaseMaterial3D's generated shader, traced by hit group 0 from its parameters (p_albedo: its "albedo").
+	// A BaseMaterial3D's generated shader, traced by hit group 0 from its parameters (p_albedo: its "albedo"). One with a texture
+	// filter, a repeat mode or an emission_indirect_energy hit group 0 does not have is traced by its own code, as any other shader.
 	static bool is_base_material(RID p_material, const Variant &p_albedo);
 	// p_shadow_groups: the last TLAS's, which give each light its shadow rays' mask (RT_LightData::shadow_ray_masks).
 	uint32_t gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, RT_LightData *r_light_data, uint32_t p_max_lights);

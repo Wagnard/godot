@@ -3477,9 +3477,44 @@ bool RenderRaytracing::is_base_material(RID p_material, const Variant &p_albedo)
 	// BaseMaterial3D's shaders are evaluated from their parameters (hit group 0); any other shader runs its own code, even
 	// when it names its uniforms as BaseMaterial3D does. A Shader resource converted from a StandardMaterial3D keeps the
 	// generated header, often with an edited vertex(): only the generated shaders have no resource path.
-	const RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
-	return p_albedo.get_type() == Variant::COLOR && material_storage->material_get_shader_path_hint(p_material).is_empty() &&
-			material_storage->material_get_shader_code_rt(p_material).begins_with("// NOTE: Shader automatically converted from ");
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	if (p_albedo.get_type() != Variant::COLOR || !material_storage->material_get_shader_path_hint(p_material).is_empty()) {
+		return false;
+	}
+	const String code = material_storage->material_get_shader_code_rt(p_material);
+	if (!code.begins_with("// NOTE: Shader automatically converted from ")) {
+		return false;
+	}
+	// Hit group 0, its any-hit and its opacity micromap bake sample with mipmaps, linear and repeated (SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT
+	// or its anisotropic kind). BaseMaterial3D gives all its textures one filter and repeat mode, hints of its uniforms: the other ones
+	// take the hit group of its code, whose samplers the shader compiler chooses as raster's. A sampler chosen among 12 at each of hit
+	// group 0's reads would weigh on every material instead.
+	static const char *albedo_uniform = "uniform sampler2D texture_albedo : source_color, ";
+	const int uniform_at = code.find(albedo_uniform);
+	if (uniform_at < 0) {
+		return true;
+	}
+	const int hints_at = uniform_at + int(strlen(albedo_uniform));
+	const String hints = code.substr(hints_at, code.find_char(';', hints_at) - hints_at);
+	if (!hints.begins_with("filter_linear_mipmap")) {
+		return false;
+	}
+	const Variant state_var = material_storage->material_get_param(p_material, RTBaseMaterialState::PARAM_NAME);
+	if (state_var.get_type() != Variant::INT) {
+		// The material a Sprite3D or a Label3D makes itself asks for no repeat exactly where its coordinates stay in [0, 1]: not worth a
+		// hit group.
+		return true;
+	}
+	if (!hints.ends_with("repeat_enable")) {
+		return false;
+	}
+	// emission_indirect_energy weighs the material's own emission after the path's first diffuse bounce, not the decals' on it: only the hit
+	// group can tell them apart, and hit group 0 must not read the path's bounces (PT-VK-SER-HG0-PAYLOAD-READ-WA.md).
+	if (RTBaseMaterialState::decode(state_var).emission) {
+		const Variant indirect = material_storage->material_get_param(p_material, "emission_indirect_energy");
+		return indirect.get_type() != Variant::FLOAT || Math::is_equal_approx(float(indirect), 1.0f);
+	}
+	return true;
 }
 
 void RenderRaytracing::precache_hit_groups(const LocalVector<RID> &p_materials) {
@@ -3606,7 +3641,6 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		s_default_mat.data.emission_strength = 0.0f;
 		s_default_mat.data.roughness = 1.0f;
 		s_default_mat.data.specular = 0.5f;
-		s_default_mat.data.emission_indirect = 1.0f;
 		s_default_mat.data.uv1_scale[0] = 1.0f;
 		s_default_mat.data.uv1_scale[1] = 1.0f;
 		s_default_mat.data.uv1_offset[0] = 0.0f;
@@ -3755,7 +3789,6 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	mat.metallic = 0.0f;
 	mat.roughness = 1.0f;
 	mat.specular = 0.5f;
-	mat.emission_indirect = 1.0f;
 	mat.flags = 0;
 	mat.albedo_texture_idx = 0;
 	mat.normal_texture_idx = 0;
@@ -4218,11 +4251,6 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			if (rt_state.emission_add) {
 				mat.flags |= RT_MAT_FLAG_EMISSION_ADD;
 			}
-			// Its EMISSION_INDIRECT.
-			const Variant indirect_var = material_storage->material_get_param(p_material_rid, "emission_indirect_energy");
-			if (indirect_var.get_type() == Variant::FLOAT) {
-				mat.emission_indirect = indirect_var;
-			}
 			// Not ported: emission_on_uv2 (the emission texture stays on UV1). Its hit group 0 code changed how NVIDIA's
 			// Vulkan driver compiled the SER pipeline into the defect of PT-VK-SER-PAYLOAD-WA.md (a flat gray image).
 		}
@@ -4238,8 +4266,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		}
 	}
 
-	// Point filtering: check if material requests nearest filtering (e.g. pixel art).
-	// BaseMaterial3D exposes this as "texture_filter" int param (0=nearest, 1=linear, etc.).
+	// Point filtering of a procedural geometry's material without a fragment(), shaded from parameters named as BaseMaterial3D's
+	// properties (SceneShaderRaytracing): "texture_filter" (0 = nearest, 1 = linear, etc.). BaseMaterial3D itself has no such
+	// parameter: its filter is in its code (is_base_material()).
 	Variant filter_var = material_storage->material_get_param(p_material_rid, "texture_filter");
 	if (filter_var.get_type() == Variant::INT) {
 		int filter_mode = filter_var;
