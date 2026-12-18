@@ -802,6 +802,9 @@ struct RTDeformedCacheEntry {
 	uint32_t displaced_inactive_until = 0;
 	bool displaced_inactive_unknown = false; // No evaluation read back yet: every update builds the BLAS.
 	uint32_t displaced_slot = 0;
+	// The mesh surface's counter vertex() was evaluated with. Not cached_surface_counter, which only a surface that reaches
+	// process_deformed_surface() updates: build_tlas() leaves some out after their evaluation (a hit group still compiling).
+	uint32_t displaced_surface_counter = 0;
 	uint32_t displaced_prev_offset = 0; // Bytes to the previous frame's positions in displaced_vb.
 	uint64_t displaced_vertex_inputs = 0; // RTMaterialData::vertex_inputs_key vertex() was evaluated with.
 	uint32_t displaced_instance_uniforms_hash = 0; // The instance uniforms and global shader parameters vertex() was evaluated with.

@@ -2224,7 +2224,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 					((surface_gpu_written & RendererRD::MeshStorage::RT_GPU_WRITTEN_ATTRIBUTE) && cse->vertex_reads_attributes);
 			const uint64_t deformation = gpu_written ? current_frame : (skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : 0);
 			// rt_vertex_frozen: only what changes the surface or its shader evaluates it again.
-			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset;
+			// Region updates (mesh_surface_update_vertex_region()...) keep the same buffers: evaluated again before
+			// process_deformed_surface() builds the changed surface, or a trimmed sprite's new UVs land on its previous quad.
+			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset ||
+					entry->displaced_surface_counter != mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 			// The instance moved (Terrain3D's clipmap and a sea that follow the camera: vertex() reads the world position):
 			// evaluated again and refit, as for its other inputs, unless vertex() removes points there (has_inactive, below).
 			// Built again at every move, Terrain3D's clipmap took about two builds a frame while walking in godot3d's Mir.
@@ -2389,6 +2392,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		displaced_vertices += vertex_count;
 		render_info_counters.captured_bytes += evaluation.size;
 		entry->displaced_slot = mat_data->rt_sbt_offset;
+		entry->displaced_surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 		entry->displaced_vertex_inputs = evaluation.vertex_inputs;
 		entry->displaced_instance_uniforms_hash = evaluation.instance_uniforms_hash;
 		entry->displaced_transform = inst->transform;
