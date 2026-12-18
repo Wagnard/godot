@@ -432,12 +432,19 @@ mat4 fetch_multimesh_transform(in GeometryData geom, uint p_instance) {
 			vec4(0.0, 0.0, 0.0, 1.0)));
 }
 
-// A merged MultiMesh: where p_position (in the MultiMesh's space, on vertex p_index's instance) was in the previous frame.
-vec3 multimesh_previous_position(in GeometryData geom, uint p_index, vec3 p_position) {
+// A merged MultiMesh: how far p_position (in the MultiMesh's space, on vertex p_index's instance) moved since the previous
+// frame (previous position minus current), from the differences of the instance's two transforms, as rt_instance_motion():
+// the instance's origin is subtracted first and only the bases turn positions. An instance that did not move gets exactly
+// zero however far its transform puts it from the MultiMesh's origin, where previous * inverse(current) * p_position rounds
+// at that distance (about 1 mm at 15 km).
+vec3 multimesh_motion(in GeometryData geom, uint p_index, vec3 p_position) {
 	uint instance = p_index / geom.multimesh_vertex_count;
 	mat4 current = fetch_multimesh_transform(geom, geom.multimesh_offset + instance);
 	mat4 previous = fetch_multimesh_transform(geom, geom.multimesh_previous_offset + instance);
-	return (previous * (inverse(current) * vec4(p_position, 1.0))).xyz;
+	precise vec3 relative = p_position - current[3].xyz;
+	vec3 local = inverse(mat3(current)) * relative;
+	precise vec3 motion = (mat3(previous) - mat3(current)) * local + (previous[3].xyz - current[3].xyz);
+	return motion;
 }
 
 // A merged MultiMesh's BLAS holds its instances' vertices in the MultiMesh's space, where raster's object space (VERTEX,

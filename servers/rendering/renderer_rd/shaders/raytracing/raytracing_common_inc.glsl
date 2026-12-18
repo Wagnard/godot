@@ -135,14 +135,15 @@ vec2 rt_background_motion_vector(vec3 p_pos) {
 }
 
 /// The motion (previous world position minus current) of a point of an instance whose current object-to-world transform
-/// is p_object_to_world and previous one p_prev_object_to_world, at p_object_pos in its object space now and
-/// p_prev_object_pos in the previous frame. The origins are subtracted first, two floats exact or correctly rounded, and
-/// only object-space positions go through the bases: no absolute position is formed, and a point that did not move gets
-/// exactly zero. As Unreal makes a primitive's matrix camera-relative before any position goes through it
-/// (DFFastToTranslatedWorld(), "Translated World Space").
-vec3 rt_instance_motion(mat4x3 p_object_to_world, mat4x3 p_prev_object_to_world, vec3 p_object_pos, vec3 p_prev_object_pos) {
+/// is p_object_to_world and previous one p_prev_object_to_world, at p_object_pos in its object space now, having moved by
+/// p_object_motion in that space since the previous frame (previous object position minus current). The origins are
+/// subtracted first, two floats exact or correctly rounded, and only object-space positions and differences go through
+/// the bases: no absolute position is formed, and a point that did not move gets exactly zero. As Unreal makes a
+/// primitive's matrix camera-relative before any position goes through it (DFFastToTranslatedWorld(), "Translated World
+/// Space").
+vec3 rt_instance_motion(mat4x3 p_object_to_world, mat4x3 p_prev_object_to_world, vec3 p_object_pos, vec3 p_object_motion) {
 	precise vec3 origin_motion = p_prev_object_to_world[3] - p_object_to_world[3];
-	precise vec3 motion = (mat3(p_prev_object_to_world) * p_prev_object_pos - mat3(p_object_to_world) * p_object_pos) + origin_motion;
+	precise vec3 motion = ((mat3(p_prev_object_to_world) - mat3(p_object_to_world)) * p_object_pos + mat3(p_prev_object_to_world) * p_object_motion) + origin_motion;
 	return motion;
 }
 

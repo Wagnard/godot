@@ -66,9 +66,10 @@ vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics,
 	// The previous transform where the instance moved, the current one otherwise.
 	const mat4x3 prev_object_to_world = (mi >= 0) ? mat4x3(decode_prev_object_to_world(mi)) : p_object_to_world;
 	vec3 obj_pos = rt_camera_relative_to_object(p_pos, p_object_to_world, p_world_to_object);
-	vec3 prev_obj_pos = obj_pos;
+	// The point's motion in object space (previous position minus current).
+	vec3 obj_motion = vec3(0.0);
 	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
-		prev_obj_pos += p_procedural_delta;
+		obj_motion = p_procedural_delta;
 	}
 #ifndef RT_SER_MOTION_RAYS
 	// A ray generation stage with RT_SER_MOTION_RAYS (Intel D3D12) calls this for rigid motion only and holds no vertex
@@ -82,12 +83,15 @@ vec3 rt_point_motion(uint p_geometry_idx, uint p_primitive, vec2 p_barycentrics,
 		// A triangle that comes back, one of its vertices removed by vertex() until now, has no previous position: only its
 		// instance and the camera move it.
 		const uint64_t prev_address = packUint2x32(uvec2(geom.prev_vertex_address_lo, geom.prev_vertex_address_hi));
-		prev_obj_pos = deformed_triangle_has_positions(prev_address, stride_floats, i0, i1, i2) ? interpolate_deformed_position(prev_address, stride_floats, i0, i1, i2, bary) : obj_pos;
+		if (deformed_triangle_has_positions(prev_address, stride_floats, i0, i1, i2)) {
+			precise vec3 vertex_motion = interpolate_deformed_position(prev_address, stride_floats, i0, i1, i2, bary) - obj_pos;
+			obj_motion = vertex_motion;
+		}
 	} else if (geom.multimesh_previous_offset != geom.multimesh_offset) {
 		uint i0, i1, i2;
 		get_triangle_indices_ex(geom, p_primitive, i0, i1, i2);
-		prev_obj_pos = multimesh_previous_position(geom, i0, obj_pos);
+		obj_motion = multimesh_motion(geom, i0, obj_pos);
 	}
 #endif
-	return rt_instance_motion(p_object_to_world, prev_object_to_world, obj_pos, prev_obj_pos);
+	return rt_instance_motion(p_object_to_world, prev_object_to_world, obj_pos, obj_motion);
 }
