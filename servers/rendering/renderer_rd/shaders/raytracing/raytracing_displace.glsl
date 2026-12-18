@@ -71,7 +71,8 @@ struct DisplaceJob {
 	// frames (displacement_update_distance), its last evaluation's.
 	float previous_time;
 	float previous_prev_time;
-	uint pad;
+	// A merged MultiMesh: where its rest positions (mesh space) start in mm_previous, in words.
+	uint mm_rest_offset;
 };
 
 layout(set = 0, binding = 30, std430) readonly buffer DisplaceJobs {
@@ -157,6 +158,12 @@ vec3 fetch_position(in GeometryData p_geom, uint p_index) {
 
 // A MultiMesh instance's color, multiplied into COLOR as raster does.
 vec4 rt_displace_instance_color = vec4(1.0);
+
+// The inverse of an affine transform (a MultiMesh instance's): its basis inverted, its translation brought back.
+mat4 rt_affine_inverse(mat4 p_transform) {
+	const mat3 basis = inverse(mat3(p_transform));
+	return mat4(vec4(basis[0], 0.0), vec4(basis[1], 0.0), vec4(basis[2], 0.0), vec4(-(basis * p_transform[3].xyz), 1.0));
+}
 
 // Reads a MultiMesh instance, p_offset + p_instance in its buffer: its transform (three rows), its color and custom data into what
 // vertex() reads.
@@ -315,12 +322,13 @@ void main() {
 
 		DisplaceJob instance_job = job;
 		instance_job.prev_model_matrix = job.prev_model_matrix * previous_instance_transform;
-		instance_job.prev_inv_model_matrix = inverse(instance_job.prev_model_matrix);
+		// (node * instance)^-1 = instance^-1 * node^-1: the node's inverse comes from the CPU, the instance's is affine.
+		instance_job.prev_inv_model_matrix = rt_affine_inverse(previous_instance_transform) * job.prev_inv_model_matrix;
 		vec3 mm_previous_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, true);
 
 		const mat4 instance_transform = fetch_multimesh_instance(job, job.mm_offset, instance);
 		instance_job.model_matrix = job.model_matrix * instance_transform;
-		instance_job.inv_model_matrix = inverse(instance_job.model_matrix);
+		instance_job.inv_model_matrix = rt_affine_inverse(instance_transform) * job.inv_model_matrix;
 		vec3 mm_position = displace_vertex(instance_job, mm_rest, mm_tbn, source_vertex, false);
 		// A removed point (NaN) collapses onto the instance's origin instead: the BLAS is refit every frame, and a
 		// refit cannot turn triangles on or off. displace_vertex() returns a removed point all NaN. One that comes back has
@@ -336,6 +344,10 @@ void main() {
 		mm_previous.v[index * 3u] = floatBitsToUint(mm_previous_position.x);
 		mm_previous.v[index * 3u + 1u] = floatBitsToUint(mm_previous_position.y);
 		mm_previous.v[index * 3u + 2u] = floatBitsToUint(mm_previous_position.z);
+		// The rest position, in mesh space: the hit shaders evaluate vertex() on it (FLAG_DISPLACED), not on its output.
+		mm_previous.v[job.mm_rest_offset + index * 3u] = floatBitsToUint(mm_rest.x);
+		mm_previous.v[job.mm_rest_offset + index * 3u + 1u] = floatBitsToUint(mm_rest.y);
+		mm_previous.v[job.mm_rest_offset + index * 3u + 2u] = floatBitsToUint(mm_rest.z);
 		return;
 	}
 

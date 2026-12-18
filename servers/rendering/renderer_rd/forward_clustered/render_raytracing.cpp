@@ -3269,6 +3269,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		data.mm_use_remap = request.remap_buffer.is_valid() ? 1 : 0;
 		data.mm_color_offset = request.mm_color_offset;
 		data.mm_custom_offset = request.mm_custom_offset;
+		data.mm_rest_offset = request.rest_offset;
 		job_data.push_back(data);
 
 		mat_ubo_pool_ensure_initialized();
@@ -4623,6 +4624,10 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 		if (job.mm_gpu_buffer != last_mm_buffer) {
 			rd->compute_list_add_buffer_dependency(compute_list, job.mm_gpu_buffer, false);
 			last_mm_buffer = job.mm_gpu_buffer;
+			if (job.count_buffer.is_valid()) {
+				// An indirect MultiMesh's command buffer, its instance count (one buffer for all its surfaces).
+				rd->compute_list_add_buffer_dependency(compute_list, job.count_buffer, false);
+			}
 		}
 	}
 	_rt_dispatch_linear(rd, compute_list, tlas_expand_instance_count);
@@ -5041,6 +5046,13 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		entry.blas = RID();
 		entry.blas_built_once = false;
 	}
+	if (!first_touch_this_frame && entry.blas.is_valid()) {
+		// A later user of the frame (another view, a node with the same material) traces the BLAS as the first built it:
+		// the instances listed earlier in the frame name it, and it depends on its micromap index buffer. A micromap that
+		// arrived since goes in at the next frame's first touch (PT-SHARED-BLAS-DEFERRED-FREE).
+		omm_micromap = entry.built_omm_micromap;
+		omm_level = entry.built_omm_level;
+	}
 	const bool omm_index_stale = omm_micromap.is_valid() &&
 			(!entry.omm_index_buffer.is_valid() || entry.omm_index_triangles != cap_triangles || entry.omm_index_period != prim_count);
 	if (entry.blas.is_valid() && (entry.built_omm_micromap != omm_micromap || omm_index_stale)) {
@@ -5107,7 +5119,9 @@ bool RenderRaytracing::_build_merged_mm_blas(
 
 	// --- Displacement by the material's vertex(), after the merge (_displace_merged_multimeshes()) ---
 	if (p_displace && !entry.merged_prev_buffer.is_valid()) {
-		entry.merged_prev_buffer = rd->storage_buffer_create(entry.cap_vertices * 12, {}, 0, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
+		// [float3 previous position × cap_vertices] + [float3 rest position × cap_vertices]: the rest positions (mesh space)
+		// are what the hit shaders evaluate vertex() on (RT_GEOM_FLAG_DISPLACED), as a displaced surface's.
+		entry.merged_prev_buffer = rd->storage_buffer_create(entry.cap_vertices * 24, {}, 0, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 		ERR_FAIL_COND_V(!entry.merged_prev_buffer.is_valid(), false);
 		rd->set_resource_name(entry.merged_prev_buffer, "RT MM displaced prev [" + itos(cache_key) + "]");
 		entry.displaced = false; // Its previous positions are not written yet.
@@ -5121,7 +5135,9 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	// vertices the earlier traces read (get_buffers_read_by_address()), which orders the refit after them.
 	const bool displaced_this_frame = !first_touch_this_frame && entry.displaced_this_frame;
 	const bool displaced_for_view = displaced_this_frame && (!p_camera_dependent || entry.displaced_build == tlas_build_serial);
-	const bool displace_now = p_displace && (needs_rebake || (!displaced_for_view && (p_reevaluate || !entry.displaced || entry.displaced_inputs != displace_inputs)));
+	// The node's transform is vertex()'s MODEL_MATRIX (and its world with world_vertex_coords): a moved node is evaluated
+	// again, as a displaced surface is (process_displaced_surfaces()).
+	const bool displace_now = p_displace && (needs_rebake || (!displaced_for_view && (p_reevaluate || !entry.displaced || entry.displaced_inputs != displace_inputs || entry.displaced_transform != p_transform)));
 
 	// --- Single merged dispatch: bake vertices + TBN + attributes + (optional) indices ---
 	if (needs_rebake) {
@@ -5358,6 +5374,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		const bool mm_colors = mesh_storage->multimesh_uses_colors(p_mm_rid);
 		request.mm_color_offset = mm_colors ? 12 : UINT32_MAX;
 		request.mm_custom_offset = mesh_storage->multimesh_uses_custom_data(p_mm_rid) ? (mm_colors ? 16 : 12) : UINT32_MAX;
+		request.rest_offset = entry.cap_vertices * 3;
 		request.mat_data = p_mat_data;
 		request.transform = p_transform;
 		request.prev_transform = p_prev_transform;
@@ -5370,6 +5387,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	}
 	if (displace_now) {
 		entry.displaced_inputs = displace_inputs;
+		entry.displaced_transform = p_transform;
 		entry.displaced_build = tlas_build_serial;
 	}
 
@@ -5392,6 +5410,14 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		geom.flags |= RT_GEOM_FLAG_DEFORMED;
 		geom.prev_vertex_buffer_address_lo = static_cast<uint32_t>(prev_address & 0xFFFFFFFFULL);
 		geom.prev_vertex_buffer_address_hi = static_cast<uint32_t>(prev_address >> 32);
+	}
+	if (entry.displaced && entry.merged_prev_buffer.is_valid()) {
+		// The BLAS holds vertex()'s output: the hit shaders evaluate vertex() again on the rest positions, written by the
+		// displacement after the previous ones (mesh space: no instance transform to undo).
+		const uint64_t rest_address = _buffer_address(entry.merged_prev_buffer) + uint64_t(entry.cap_vertices) * 12;
+		geom.flags |= RT_GEOM_FLAG_DISPLACED;
+		geom.rest_vertex_buffer_address_lo = static_cast<uint32_t>(rest_address & 0xFFFFFFFFULL);
+		geom.rest_vertex_buffer_address_hi = static_cast<uint32_t>(rest_address >> 32);
 	}
 
 	// TBN section starts after all positions in the merged vertex buffer.
@@ -5833,7 +5859,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			}
 
 			uint32_t mm_count = mesh_storage->multimesh_get_instances_to_draw(mm_rid);
-			if (mm_count == 0) {
+			// An indirect MultiMesh's count may be written on the GPU: traced one instance per instance, it is read there.
+			const bool mm_gpu_count = tlas_expand_supported && mesh_storage->multimesh_uses_indirect(mm_rid) && mesh_storage->multimesh_get_instance_count(mm_rid) > 0;
+			if (mm_count == 0 && !mm_gpu_count) {
 				continue;
 			}
 
@@ -5942,6 +5970,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				// MultiMeshes, whose vertices only it holds. Measured on Solfarer's army and godot3d's village: faster on the
 				// render thread and the GPU, less memory, also for static foliage.
 				const bool per_instance = tlas_expand_supported && mm_gpu_buffer.is_valid() && !displace;
+				if (!per_instance && mm_count == 0) {
+					// Merged from the count the CPU knows (an indirect MultiMesh's GPU count is only read per instance).
+					mm_surf = mm_surf->next;
+					continue;
+				}
 
 				uint32_t lod = 0;
 				const RTLodView *lod_view = nullptr;
@@ -5950,7 +5983,8 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				// the mesh itself: its BLAS is shared, whatever the instance count.
 				static const bool multimesh_lod = OS::get_singleton()->get_environment("GODOT_RT_MULTIMESH_LOD") != "0";
 				if (!per_instance && mm_gpu_buffer.is_valid()) {
-					const bool lod_selected = multimesh_lod && p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(mesh_surface);
+					// An indirect MultiMesh stays at LOD 0, as raster draws it (RenderForwardClustered::_fill_render_list()).
+					const bool lod_selected = multimesh_lod && p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(mesh_surface) && !mesh_storage->multimesh_uses_indirect(mm_rid);
 					uint32_t lod_indices = 0;
 					const float lod_model_scale = inst->lod_model_scale * inst->lod_bias;
 					const float lod_distance_scaled = lod_distance * p_render_data->scene_data->lod_distance_multiplier;
@@ -5981,12 +6015,18 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					// takes an entry no user claimed this frame: the one built at a LOD it accepts, else the first (switched in
 					// place), else a new one. A single view and node keeps its one entry.
 					LocalVector<RID> &slots = _merged_mm_slots(mm_rid, mm_surf->surface_index);
+					// Users share an entry only with the same material (its micromap) and, displaced by vertex(), the same
+					// node: MODEL_MATRIX and the instance uniforms make other positions (RTMergedMMEntry::claimed_user).
+					const uint64_t mm_user = displace ? hash_murmur3_one_64(uint64_t(uintptr_t(inst)), material_rid.get_id()) : material_rid.get_id();
 					uint32_t shared_slot = UINT32_MAX;
 					uint32_t free_slot = UINT32_MAX;
 					bool free_slot_built = false;
 					for (uint32_t s = 0; s < slots.size(); s++) {
 						const RTMergedMMEntry *e = merged_mm_pool.get_or_null(slots[s]);
 						if (e && e->claimed_frame == current_frame) {
+							if (e->claimed_user != mm_user) {
+								continue; // Another user's geometry or cut-out.
+							}
 							if (e->claimed_lod == lod) {
 								shared_slot = s;
 								break;
@@ -5995,7 +6035,8 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 								shared_slot = s;
 							}
 						} else if (!free_slot_built) {
-							const bool built_here = e && e->blas.is_valid() && accepts_lod(e->last_lod);
+							// Built for this user last: another one's is switched in place only when none is.
+							const bool built_here = e && e->blas.is_valid() && accepts_lod(e->last_lod) && e->claimed_user == mm_user;
 							if (built_here || free_slot == UINT32_MAX) {
 								free_slot = s;
 								free_slot_built = built_here;
@@ -6058,6 +6099,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					}
 					claimed->claimed_frame = current_frame;
 					claimed->claimed_lod = lod;
+					claimed->claimed_user = mm_user;
 				}
 
 				if (!(tlas_expand_supported && mm_gpu_buffer.is_valid()) && (!mm_gpu_buffer.is_valid() || !_mm_fits_merged_blas(mesh_surface, mm_count, lod_view))) {
@@ -6076,6 +6118,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				pending.mm_surf = mm_surf;
 				pending.mesh_surface = mesh_surface;
 				pending.mm_count = mm_count;
+				if (per_instance && mesh_storage->multimesh_uses_indirect(mm_rid)) {
+					// An indirect MultiMesh's instance count may be written on the GPU: every instance gets a slot, the
+					// expansion turns off those past the count (raytracing_tlas_expand.glsl).
+					pending.mm_count = uint32_t(mesh_storage->multimesh_get_instance_count(mm_rid));
+				}
 				pending.surface_index = mm_surf->surface_index;
 				pending.surface_counter = surface_counter;
 				pending.lod = lod;
@@ -6617,6 +6664,18 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				const bool mm_moved = mesh_storage->_multimesh_get_motion_vectors_offsets(pending.mm_rid, mm_motion_current_offset, mm_prev_offset) && mm_prev_offset != job.data.mm_offset;
 				job.data.mm_prev_offset = mm_moved ? mm_prev_offset : job.data.mm_offset;
 				job.has_motion = mm_moved || pending.transform_moved;
+				if (mesh_storage->multimesh_uses_indirect(pending.mm_rid)) {
+					// The instance count raster's indirect draw reads, which the GPU may write: read on the GPU too, never
+					// copied back. pending.mm_count reserves every instance.
+					const RID command_buffer = mesh_storage->_multimesh_get_command_buffer_rd_rid(pending.mm_rid);
+					const uint64_t count_address = command_buffer.is_valid() ? _buffer_address(command_buffer) : 0;
+					if (count_address != 0) {
+						job.count_buffer = command_buffer;
+						job.data.count_address_lo = uint32_t(count_address);
+						job.data.count_address_hi = uint32_t(count_address >> 32);
+						job.data.count_word = pending.surface_index * RendererRD::MeshStorage::INDIRECT_MULTIMESH_COMMAND_STRIDE + 1;
+					}
+				}
 			}
 			job.data.template_index = tlas_expand_geometry_templates.size();
 			tlas_expand_geometry_templates.push_back(mm_geometry);

@@ -35,6 +35,16 @@ struct ExpandJob {
 	uint first_slot; // Of the job's first instance.
 	uint first_motion; // Its motion transform; NO_MOTION where neither the node nor its instances moved.
 	uint template_index; // Of its geometry and material records.
+	// An indirect MultiMesh (use_indirect): its command buffer, whose word count_word is the instance count the GPU may
+	// write (RenderingServer.multimesh_get_command_buffer_rd_rid); the instances from there on are inactive. 0: none.
+	uint count_address_lo;
+	uint count_address_hi;
+	uint count_word;
+	uint pad;
+};
+
+layout(buffer_reference, std430) readonly buffer CountBuffer {
+	uint v[];
 };
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer Jobs {
@@ -180,15 +190,20 @@ void main() {
 
 	MultiMeshBuffer mm = MultiMeshBuffer(packUint2x32(uvec2(jobs[j].mm_address_lo, jobs[j].mm_address_hi)));
 	const mat4 aabb = rows_to_mat4(jobs[j].aabb[0], jobs[j].aabb[1], jobs[j].aabb[2]);
+	// Beyond an indirect MultiMesh's instance count, as raster's indirect draw: an inactive instance.
+	bool dead = false;
+	const uvec2 count_address = uvec2(jobs[j].count_address_lo, jobs[j].count_address_hi);
+	if (any(notEqual(count_address, uvec2(0u)))) {
+		dead = index >= CountBuffer(packUint2x32(count_address)).v[jobs[j].count_word];
+	}
 #ifdef PARTICLES
 	const uint flags = particles[j].flags.x;
 	const uint current_float = (jobs[j].mm_offset + index) * jobs[j].mm_stride;
 	uint previous_float = (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride;
 	const mat4 current_instance = multimesh_transform(mm, current_float);
 	mat4 previous_instance = multimesh_transform(mm, previous_float);
-	bool dead = false;
 	if (bool(flags & EXPAND_PARTICLES)) {
-		dead = particle_is_dead(current_instance);
+		dead = dead || particle_is_dead(current_instance);
 		if (particle_is_dead(previous_instance)) {
 			// Born this frame (or dead): no motion.
 			previous_instance = current_instance;
@@ -205,6 +220,10 @@ void main() {
 	}
 	current = current * aabb;
 	previous = previous * aabb;
+#else
+	mat4 current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride) * aabb;
+	mat4 previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * multimesh_transform(mm, (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride) * aabb;
+#endif
 	if (dead) {
 		// An inactive instance: "one whose acceleration structure reference is 0" (Vulkan, Inactive Primitives and
 		// Instances), "NULL bottom level acceleration structure pointers" (DXR functional spec, Inactive primitives and
@@ -212,10 +231,6 @@ void main() {
 		current = mat4(0.0);
 		previous = mat4(0.0);
 	}
-#else
-	const mat4 current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride) * aabb;
-	const mat4 previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * multimesh_transform(mm, (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride) * aabb;
-#endif
 
 	// The instance: the transform's rows, then the job's words with this slot as the custom index.
 	const mat4 current_rows = transpose(current);
@@ -226,7 +241,6 @@ void main() {
 		instances[instance_word + r * 4u + 2u] = floatBitsToUint(current_rows[r].z);
 		instances[instance_word + r * 4u + 3u] = floatBitsToUint(current_rows[r].w);
 	}
-#ifdef PARTICLES
 	if (dead) {
 		instances[instance_word + 12u] = slot & 0x00FFFFFFu;
 		instances[instance_word + 13u] = jobs[j].instance_tail.y;
@@ -238,12 +252,6 @@ void main() {
 		instances[instance_word + 14u] = jobs[j].instance_tail.z;
 		instances[instance_word + 15u] = jobs[j].instance_tail.w;
 	}
-#else
-	instances[instance_word + 12u] = (jobs[j].instance_tail.x & 0xFF000000u) | (slot & 0x00FFFFFFu);
-	instances[instance_word + 13u] = jobs[j].instance_tail.y;
-	instances[instance_word + 14u] = jobs[j].instance_tail.z;
-	instances[instance_word + 15u] = jobs[j].instance_tail.w;
-#endif
 
 	// The records: the MultiMesh's, at this instance in its buffer.
 	const uint geometry_src = jobs[j].template_index * params.geometry_words;

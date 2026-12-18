@@ -211,8 +211,14 @@ struct RT_TlasExpandJob {
 	uint32_t first_slot;
 	uint32_t first_motion; // RT_EXPAND_NO_MOTION where neither the node nor its instances moved.
 	uint32_t template_index;
+	// An indirect MultiMesh's command buffer address and the word of its surface's instance count, which the GPU may
+	// write: the instances from that count on are inactive. 0 otherwise.
+	uint32_t count_address_lo = 0;
+	uint32_t count_address_hi = 0;
+	uint32_t count_word = 0;
+	uint32_t pad = 0;
 };
-static_assert(sizeof(RT_TlasExpandJob) == 192, "RT_TlasExpandJob must be 192 bytes for std430");
+static_assert(sizeof(RT_TlasExpandJob) == 208, "RT_TlasExpandJob must be 208 bytes for std430");
 static constexpr uint32_t RT_EXPAND_NO_MOTION = 0xFFFFFFFFu; // raytracing_tlas_expand.glsl NO_MOTION.
 
 // A job's GPUParticles3D data (raytracing_tlas_expand.glsl PARTICLES variant, ExpandParticles, std430); zero for a
@@ -527,7 +533,9 @@ struct alignas(16) RT_DisplaceJob {
 	uint32_t mm_prev_offset; // mm_offset for the previous frame's instances, the same where they did not change.
 	float previous_time; // TIME and PREV_TIME of the positions traced in the previous frame.
 	float previous_prev_time;
-	uint32_t pad;
+	// A merged MultiMesh: where its rest positions (mesh space, vertex()'s input) start in the previous positions' buffer, in
+	// words (RTMergedMMEntry::merged_prev_buffer).
+	uint32_t mm_rest_offset;
 };
 static_assert(sizeof(RT_DisplaceJob) == 624, "RT_DisplaceJob must be 624 bytes for std430");
 
@@ -867,6 +875,7 @@ struct RTMergedMMEntry {
 	bool displaced_this_frame = false; // Its positions moved this frame: the previous ones are valid.
 	uint64_t displaced_build = 0; // The build_tlas() call (RenderRaytracing::tlas_build_serial) that displaced it last.
 	uint32_t displaced_inputs = 0; // Hash of the material's parameters and the uniforms vertex() was evaluated with.
+	Transform3D displaced_transform; // The node's transform it was evaluated with (MODEL_MATRIX, world_vertex_coords).
 	RTVertexUniformsHash vertex_uniforms; // The uniforms' current hash.
 	RID merged_prev_buffer; // float3 per merged vertex, the previous frame's displaced positions.
 	// The displacement's set 3 (UniformSetCacheRD's), with the shader and buffers it binds (_displace_job_uniform_set()).
@@ -891,6 +900,10 @@ struct RTMergedMMEntry {
 	// (RenderRaytracing::MMSurfaceHandles).
 	uint32_t claimed_frame = 0;
 	uint32_t claimed_lod = 0;
+	// Who claimed it last: its material, and its node when vertex() displaces it (build_tlas()'s mm_user). Only a user with
+	// the same key traces another's entry: another material has another cut-out (micromap), another node other displaced
+	// positions (MODEL_MATRIX, instance uniforms).
+	uint64_t claimed_user = 0;
 	uint64_t active_build = 0; // The build_tlas() call (RenderRaytracing::tlas_build_serial) that listed it active last.
 };
 
@@ -1103,6 +1116,7 @@ class RenderRaytracing {
 		RT_TlasExpandParticles particles = {}; // A GPUParticles3D's job: its flags are not 0.
 		RID blas;
 		RID mm_gpu_buffer;
+		RID count_buffer; // An indirect MultiMesh's command buffer (RT_TlasExpandJob::count_address_lo).
 		uint32_t count = 0;
 		uint32_t sbt_offset = 0;
 		uint32_t flags = 0;
@@ -1147,6 +1161,7 @@ class RenderRaytracing {
 		uint32_t mm_prev_offset = 0;
 		uint32_t mm_color_offset = UINT32_MAX;
 		uint32_t mm_custom_offset = UINT32_MAX;
+		uint32_t rest_offset = 0; // RT_DisplaceJob::mm_rest_offset.
 		RTMaterialData *mat_data = nullptr;
 		Transform3D transform;
 		Transform3D prev_transform;

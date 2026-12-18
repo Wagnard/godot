@@ -129,7 +129,11 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 			rt_tbn = (rt_geom.flags & FLAG_COMPRESSED) != 0u ? fetch_tbn_compressed_vertex(rt_geom, rt_index) : fetch_tbn_uncompressed_vertex(rt_geom, rt_index);
 		}
 		if (rt_mm_merged) {
-			rt_rest = (rt_inv_mm_instance * vec4(rt_rest, 1.0)).xyz;
+			// A displaced merged MultiMesh's rest positions are in mesh space already (raytracing_displace.glsl); its BLAS
+			// positions, in the MultiMesh's, are vertex()'s output and never its input.
+			if ((rt_geom.flags & FLAG_DISPLACED) == 0u) {
+				rt_rest = (rt_inv_mm_instance * vec4(rt_rest, 1.0)).xyz;
+			}
 			rt_tbn.normal = normalize(transpose(mat3(rt_mm_instance)) * rt_tbn.normal);
 			rt_tbn.tangent = normalize(mat3(rt_inv_mm_instance) * rt_tbn.tangent);
 			rt_tbn.binormal = normalize(mat3(rt_inv_mm_instance) * rt_tbn.binormal);
