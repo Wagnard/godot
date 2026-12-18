@@ -53,22 +53,16 @@ private:
 	RID shader_version;
 	RID pipeline;
 
-	RID history_texture;
-	Size2i history_size;
-	int frame_count = 0;
-
-	void _ensure_history_texture(const Size2i &p_size);
-
 public:
 	DepthReconstruct();
 	~DepthReconstruct();
 
 	// Reconstructs p_dest_depth (R32F, p_target_size) from reverse-Z p_lowres_depth, guided by p_upscaled_color edges.
-	// p_velocity is RG16F prev_uv - current_uv. p_reset: a camera cut, the history is not blended in (as on the first frame).
+	// p_velocity is RG16F prev_uv - current_uv. The caller supplies this view's previous depth, or an invalid RID on reset.
 	void process(RID p_lowres_depth, RID p_upscaled_color, RID p_velocity,
-			RID p_dest_depth,
+			RID p_dest_depth, RID p_history_depth,
 			const Size2i &p_target_size, const Size2i &p_lowres_size,
-			float p_z_near, float p_z_far, bool p_reset = false);
+			float p_z_near, float p_z_far);
 };
 
 } // namespace RendererRD

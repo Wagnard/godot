@@ -507,41 +507,42 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	bool dest_is_msaa_2d = rb->get_view_count() == 1 && texture_storage->render_target_get_msaa(render_target) != RSE::VIEWPORT_MSAA_DISABLED;
 
-	// Reconstruct full-resolution depth from low-res depth buffer using
-	// color-guided bilateral upsampling with motion-vector temporal accumulation.
-	bool has_reconstructed_depth = false;
-	if (!p_last_image && can_use_effects && can_use_storage && use_upscaled_texture && depth_reconstruct && rb->get_depth_reconstruct_requested()) {
-		Size2i internal_size = rb->get_internal_size();
-		bool size_differs = (internal_size.x != target_size.x) || (internal_size.y != target_size.y);
-		if (size_differs) {
-			RENDER_TIMESTAMP("Depth Reconstruct");
-			RD::get_singleton()->draw_command_begin_label("Depth Reconstruct");
-
-			uint32_t depth_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-			rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, depth_usage, RD::TEXTURE_SAMPLES_1, target_size, 0, 1, true, true);
-
-			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
-				float z_near = p_render_data->scene_data->view_projection[i].get_z_near();
-				float z_far = p_render_data->scene_data->view_projection[i].get_z_far();
-
-				RID lowres_depth = rb->get_depth_texture(i);
-				RID upscaled_color = use_upscaled_texture ? rb->get_upscaled_texture(i) : rb->get_internal_texture(i);
-				RID velocity = rb->get_velocity_buffer(false, i);
-				RID dest_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH, i, 0);
-
-				depth_reconstruct->process(lowres_depth, upscaled_color, velocity, dest_depth, target_size, internal_size, z_near, z_far, rb->get_temporal_history_reset());
-			}
-			has_reconstructed_depth = true;
-
-			RD::get_singleton()->draw_command_end_label();
-		}
-	}
-
 	bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 
 	if (using_dof && p_render_data->transparent_bg) {
 		WARN_PRINT_ONCE("Depth of field is not supported in viewports with a transparent background. Disabling DoF in transparent viewport.");
 		using_dof = false;
+	}
+
+	// Only DoF and the reconstructed depth debug view use full-resolution depth after upscaling.
+	const bool needs_depth = using_dof || debug_draw == RSE::VIEWPORT_DEBUG_DRAW_RECONSTRUCTED_DEPTH;
+	const Size2i internal_size = rb->get_internal_size();
+	bool has_reconstructed_depth = false;
+	if (needs_depth && !p_last_image && can_use_effects && can_use_storage && use_upscaled_texture && depth_reconstruct && rb->get_depth_reconstruct_requested() && internal_size != target_size) {
+		RENDER_TIMESTAMP("Depth Reconstruct");
+		RD::get_singleton()->draw_command_begin_label("Depth Reconstruct");
+
+		// Keep both generations in this viewport's buffers, with a separate layer for each view.
+		const StringName &previous_depth = rb->get_reconstructed_depth_name();
+		const bool has_history = !rb->get_temporal_history_reset() && rb->has_texture(RB_SCOPE_DEPTH_RECONSTRUCT, previous_depth);
+		rb->swap_reconstructed_depth();
+		const StringName &current_depth = rb->get_reconstructed_depth_name();
+		const uint32_t depth_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		has_reconstructed_depth = rb->create_texture(RB_SCOPE_DEPTH_RECONSTRUCT, current_depth, RD::DATA_FORMAT_R32_SFLOAT, depth_usage, RD::TEXTURE_SAMPLES_1, target_size).is_valid();
+		if (has_reconstructed_depth) {
+			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
+				const RID history = has_history ? rb->get_texture_slice(RB_SCOPE_DEPTH_RECONSTRUCT, previous_depth, i, 0) : RID();
+				const RID dest = rb->get_texture_slice(RB_SCOPE_DEPTH_RECONSTRUCT, current_depth, i, 0);
+				const Projection &projection = p_render_data->scene_data->view_projection[i];
+				depth_reconstruct->process(rb->get_depth_texture(i), rb->get_upscaled_texture(i), rb->get_velocity_buffer(false, i), dest, history, target_size, internal_size, projection.get_z_near(), projection.get_z_far());
+			}
+		}
+
+		RD::get_singleton()->draw_command_end_label();
+	}
+	// A gap invalidates reprojection. Also release both textures when DoF is turned off.
+	if (!has_reconstructed_depth && rb->has_texture(RB_SCOPE_DEPTH_RECONSTRUCT, rb->get_reconstructed_depth_name())) {
+		rb->clear_context(RB_SCOPE_DEPTH_RECONSTRUCT);
 	}
 
 	if (!p_last_image && can_use_effects && using_dof) {
@@ -561,7 +562,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		if (can_use_storage) {
 			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
 				buffers.base_texture = use_upscaled_texture ? rb->get_upscaled_texture(i) : rb->get_internal_texture(i);
-				buffers.depth_texture = has_reconstructed_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH, i, 0) : rb->get_depth_texture(i);
+				buffers.depth_texture = has_reconstructed_depth ? rb->get_texture_slice(RB_SCOPE_DEPTH_RECONSTRUCT, rb->get_reconstructed_depth_name(), i, 0) : rb->get_depth_texture(i);
 
 				// In stereo p_render_data->z_near and p_render_data->z_far can be offset for our combined frustum.
 				float z_near = p_render_data->scene_data->view_projection[i].get_z_near();

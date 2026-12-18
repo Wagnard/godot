@@ -80,6 +80,10 @@ void main() {
 	// Bias toward closer objects (higher reverse-Z) to dilate foreground.
 	float dilation_bias = 0.3;
 	float current_depth = mix(upscaled_depth, closest_depth, dilation_bias);
+	if (params.history_weight == 0.0) {
+		imageStore(dest_depth, pos, vec4(current_depth));
+		return;
+	}
 
 	// Use velocity from the closest surface to avoid edge artifacts.
 	vec2 velocity = textureLod(velocity_buffer, closest_uv, 0.0).rg;

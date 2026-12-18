@@ -62,7 +62,7 @@
 
 #define RB_TEX_BACK_COLOR SNAME("back_color")
 #define RB_TEX_BACK_DEPTH SNAME("back_depth")
-#define RB_TEX_RECONSTRUCTED_DEPTH SNAME("reconstructed_depth")
+#define RB_SCOPE_DEPTH_RECONSTRUCT SNAME("depth_reconstruct")
 
 class RenderSceneBuffersRD : public RenderSceneBuffers {
 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);
@@ -70,6 +70,7 @@ class RenderSceneBuffersRD : public RenderSceneBuffers {
 private:
 	bool upscaler_ready = false;
 	bool depth_reconstruct_requested = false;
+	bool reconstructed_depth_is_b = false;
 	bool can_be_storage = true;
 	bool force_hdr = false;
 	uint32_t max_cluster_elements = 512;
@@ -321,6 +322,11 @@ public:
 
 	_FORCE_INLINE_ bool get_depth_reconstruct_requested() const { return depth_reconstruct_requested; }
 	_FORCE_INLINE_ void set_depth_reconstruct_requested(bool p_requested) { depth_reconstruct_requested = p_requested; }
+
+	_FORCE_INLINE_ const StringName &get_reconstructed_depth_name() const {
+		return reconstructed_depth_is_b ? SNAME("depth_b") : SNAME("depth_a");
+	}
+	_FORCE_INLINE_ void swap_reconstructed_depth() { reconstructed_depth_is_b = !reconstructed_depth_is_b; }
 
 	_FORCE_INLINE_ bool has_upscaled_texture() const {
 		return get_upscaler_ready() && has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED);
