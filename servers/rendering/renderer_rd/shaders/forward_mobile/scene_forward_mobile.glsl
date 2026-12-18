@@ -469,10 +469,14 @@ void vertex_shader(in vec3 vertex,
 
 	// Overwrite the translation part of modelview with improved precision.
 	vec3 temp_precision; // Will be ignored.
-	modelview[3].xyz = double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
+	// The camera's position negated, both parts (RenderSceneDataRD stores the position itself, inv_view_matrix being the
+	// inverse view).
+	modelview[3].xyz = double_add_vec3(model_origin, model_precision, -inv_view_matrix[3].xyz, -view_precision, temp_precision);
 	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
 #else
 	mat4 modelview = read_view_matrix * model_matrix;
+	// Camera-relative translation (scene_forward_clustered.glsl): the model's origin minus the camera's, then rotated.
+	modelview[3].xyz = mat3(read_view_matrix) * (model_matrix[3].xyz - inv_view_matrix[3].xyz);
 #endif
 	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
 	vec2 read_viewport_size = scene_data.viewport_size;
@@ -515,7 +519,8 @@ void vertex_shader(in vec3 vertex,
 //using world coordinates
 #if !defined(SKIP_TRANSFORM_USED) && defined(VERTEX_WORLD_COORDS_USED)
 
-	vertex = (read_view_matrix * vec4(vertex, 1.0)).xyz;
+	// Camera-relative, as modelview above.
+	vertex = mat3(read_view_matrix) * (vertex - inv_view_matrix[3].xyz);
 #ifdef NORMAL_USED
 	normal_highp = (read_view_matrix * vec4(normal_highp, 0.0)).xyz;
 #endif

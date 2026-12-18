@@ -255,7 +255,9 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 #if defined(SKIP_TRANSFORM_USED)
 	// vertex() already wrote view-space values.
 #elif defined(VERTEX_WORLD_COORDS_USED)
-	vertex = (rt_view_matrix * vec4(vertex, 1.0)).xyz;
+	// Camera-relative, as rt_modelview_matrix.
+	precise vec3 rt_vertex_to_camera = vertex - rt_camera_origin();
+	vertex = mat3(rt_view_matrix) * rt_vertex_to_camera;
 	normal = normalize(mat3(rt_view_matrix) * normal);
 	tangent = normalize(mat3(rt_view_matrix) * tangent);
 	binormal = normalize(mat3(rt_view_matrix) * binormal);

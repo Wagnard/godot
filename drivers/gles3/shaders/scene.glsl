@@ -754,6 +754,10 @@ void vertex_shader(vec4 vertex_angle_attrib_input,
 	float roughness = 1.0;
 
 	highp mat4 modelview = scene_data_input.view_matrix * model_matrix;
+	// Camera-relative translation: the model's origin minus the camera's, then rotated. The product above adds the
+	// rotated model origin to the view's translation, two large and nearly opposite values far from the world origin,
+	// whose rounding changed with every camera rotation (jittering silhouettes and shadows).
+	modelview[3].xyz = mat3(scene_data_input.view_matrix) * (model_matrix[3].xyz - scene_data_input.inv_view_matrix[3].xyz);
 	highp mat3 modelview_normal = mat3(scene_data_input.view_matrix) * model_normal_matrix;
 
 	float point_size = 1.0;
@@ -788,7 +792,8 @@ void vertex_shader(vec4 vertex_angle_attrib_input,
 	// Using world coordinates
 #if !defined(SKIP_TRANSFORM_USED) && defined(VERTEX_WORLD_COORDS_USED)
 
-	vertex = (scene_data_input.view_matrix * vec4(vertex, 1.0)).xyz;
+	// Camera-relative, as modelview above.
+	vertex = mat3(scene_data_input.view_matrix) * (vertex - scene_data_input.inv_view_matrix[3].xyz);
 #ifdef NORMAL_USED
 	normal = (scene_data_input.view_matrix * vec4(normal, 0.0)).xyz;
 #endif

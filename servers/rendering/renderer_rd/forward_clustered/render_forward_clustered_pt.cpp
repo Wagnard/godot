@@ -1531,6 +1531,11 @@ bool RenderForwardClusteredPT::_setup_rt(bool p_path_tracing) {
 		if (is_using_radiance_octmap_array()) {
 			rt_defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
 		}
+#ifdef REAL_T_IS_DOUBLE
+		// SceneData (scene_data_inc.glsl) has inv_view_precision under it, as RenderSceneDataRD fills it: without it every
+		// later member is read 16 bytes off. Forward+ defines it the same way (RenderForwardClustered's scene shader).
+		rt_defines += "\n#define USE_DOUBLE_PRECISION \n";
+#endif
 		// Opacity micromaps are a variant flag (SceneShaderRaytracing::RT_FLAG_OPACITY_MICROMAPS), not a define here:
 		// these defines are in every ray tracing program's cache key, which must not depend on the device for the
 		// shader baker's binaries to be found on a player's.

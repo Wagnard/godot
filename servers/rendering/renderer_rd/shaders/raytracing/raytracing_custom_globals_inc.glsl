@@ -219,7 +219,9 @@ void rt_fragment_inputs_to_view() {
 #if defined(SKIP_TRANSFORM_USED)
 	// vertex() already wrote view-space values.
 #elif defined(VERTEX_WORLD_COORDS_USED)
-	vertex = (read_view_matrix * vec4(vertex, 1.0)).xyz;
+	// Camera-relative, as rt_modelview_matrix (inv_view_matrix: identity in the opacity micromap bake).
+	precise vec3 rt_vertex_to_camera = vertex - inv_view_matrix[3].xyz;
+	vertex = mat3(read_view_matrix) * rt_vertex_to_camera;
 	normal = normalize(mat3(read_view_matrix) * normal);
 	tangent = normalize(mat3(read_view_matrix) * tangent);
 	binormal = normalize(mat3(read_view_matrix) * binormal);
