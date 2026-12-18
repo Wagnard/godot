@@ -175,6 +175,11 @@ private:
 		RID shadow_mesh;
 		HashSet<Mesh *> shadow_owners;
 
+		// The indirect MultiMeshes drawing this mesh: their command buffers hold a command per surface, with its index count,
+		// and follow its surfaces (_mesh_update_indirect_multimeshes()). Entries whose MultiMesh is gone or moved on are
+		// dropped there.
+		HashSet<RID> indirect_multimeshes;
+
 		String path;
 
 		Dependency dependency;
@@ -272,6 +277,7 @@ private:
 		RID uniform_set_3d;
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
+		uint32_t command_surface_count = 0; // The surfaces command_buffer has a command for.
 
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
@@ -298,6 +304,10 @@ private:
 	void _multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb);
 	void _multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances);
 	_FORCE_INLINE_ void _multimesh_create_indirect_command_buffer(MultiMesh *multimesh);
+	// Makes the command buffer again for the mesh's current surfaces, keeping the instance counts the game or a compute
+	// shader wrote for the surfaces that still exist (p_removed_surface: the index removed, the later ones moved down).
+	void _multimesh_rebuild_indirect_command_buffer(MultiMesh *multimesh, int p_removed_surface = -1);
+	void _mesh_update_indirect_multimeshes(Mesh *mesh, RID p_mesh, int p_removed_surface = -1);
 	// The instance count an indirect MultiMesh's command buffer starts with: visible_instances, all of them for -1.
 	static uint32_t _multimesh_indirect_instance_count(const MultiMesh *p_multimesh) {
 		return p_multimesh->visible_instances >= 0 ? uint32_t(MIN(p_multimesh->visible_instances, p_multimesh->instances)) : uint32_t(p_multimesh->instances);
@@ -849,6 +859,18 @@ public:
 			return multimesh->visible_instances;
 		}
 		return multimesh->instances;
+	}
+
+	// What Forward+ and Mobile draw. An indirect MultiMesh draws what its command buffer says, which the GPU may write
+	// (multimesh_get_command_buffer_rd_rid()): its capacity, so that a visible count of 0 on the CPU does not skip a draw
+	// whose count a compute shader wrote (the path tracer reads that count too).
+	_FORCE_INLINE_ uint32_t multimesh_get_instances_to_draw_3d(RID p_multimesh) const {
+		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		ERR_FAIL_NULL_V(multimesh, 0);
+		if (multimesh->indirect) {
+			return multimesh->instances;
+		}
+		return multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
 	}
 
 	// The CPU-side copy of the instance buffer (kept up to date by set_buffer() once it exists), or nullptr while an

@@ -516,6 +516,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	for (MeshInstance *mi : mesh->instances) {
 		_mesh_instance_add_surface(mi, mesh, mesh->surface_count - 1);
 	}
+	_mesh_update_indirect_multimeshes(mesh, p_mesh);
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 
@@ -932,6 +933,7 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 	mesh->material_cache.clear();
 	mesh->has_bone_weights = false;
 	mesh->aabb = AABB();
+	_mesh_update_indirect_multimeshes(mesh, p_mesh);
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 
 	for (Mesh *E : mesh->shadow_owners) {
@@ -981,6 +983,7 @@ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
 			mesh->aabb.merge_with(mesh->surfaces[i]->aabb);
 		}
 	}
+	_mesh_update_indirect_multimeshes(mesh, p_mesh, p_surface);
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 
@@ -1630,6 +1633,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	if (multimesh->command_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(multimesh->command_buffer);
 		multimesh->command_buffer = RID();
+		multimesh->command_surface_count = 0;
 	}
 
 	if (multimesh->data_cache_dirty_regions) {
@@ -1655,8 +1659,12 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 
 	multimesh->indirect = p_use_indirect;
 
-	if (p_use_indirect && multimesh->mesh.is_valid()) {
+	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (p_use_indirect && mesh != nullptr) {
 		_multimesh_create_indirect_command_buffer(multimesh);
+		mesh->indirect_multimeshes.insert(p_multimesh);
+	} else if (mesh != nullptr) {
+		mesh->indirect_multimeshes.erase(p_multimesh); // Freed (_multimesh_free() comes here), or no longer indirect.
 	}
 
 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
@@ -1765,6 +1773,10 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 	if (multimesh->mesh == p_mesh) {
 		return;
 	}
+	Mesh *old_mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (old_mesh != nullptr) {
+		old_mesh->indirect_multimeshes.erase(p_multimesh);
+	}
 	multimesh->mesh = p_mesh;
 
 	if (multimesh->indirect) {
@@ -1772,8 +1784,13 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 		if (multimesh->command_buffer.is_valid()) {
 			RD::get_singleton()->free_rid(multimesh->command_buffer);
 			multimesh->command_buffer = RID();
+			multimesh->command_surface_count = 0;
 		}
 		_multimesh_create_indirect_command_buffer(multimesh);
+		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+		if (mesh != nullptr) {
+			mesh->indirect_multimeshes.insert(p_multimesh);
+		}
 	}
 
 	if (multimesh->instances == 0) {
@@ -2059,6 +2076,52 @@ void MeshStorage::_multimesh_create_indirect_command_buffer(MultiMesh *multimesh
 	}
 	RID new_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count, new_vector, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT, command_flags);
 	multimesh->command_buffer = new_buffer;
+	multimesh->command_surface_count = new_buffer.is_valid() ? mesh->surface_count : 0;
+}
+
+void MeshStorage::_multimesh_rebuild_indirect_command_buffer(MultiMesh *multimesh, int p_removed_surface) {
+	const RID old_buffer = multimesh->command_buffer;
+	const uint32_t old_surface_count = multimesh->command_surface_count;
+	multimesh->command_buffer = RID();
+	multimesh->command_surface_count = 0;
+	_multimesh_create_indirect_command_buffer(multimesh);
+	if (old_buffer.is_null()) {
+		return;
+	}
+	if (multimesh->command_buffer.is_valid()) {
+		// The instance count is the game's to write, possibly from a compute shader (multimesh_get_command_buffer_rd_rid()):
+		// copied on the GPU, for each surface still there. The surfaces after a removed one moved down by one: each keeps
+		// its own count.
+		for (uint32_t i = 0; i < multimesh->command_surface_count; i++) {
+			const uint32_t old_index = (p_removed_surface >= 0 && i >= uint32_t(p_removed_surface)) ? i + 1 : i;
+			if (old_index >= old_surface_count) {
+				break;
+			}
+			const uint32_t src_offset = (old_index * INDIRECT_MULTIMESH_COMMAND_STRIDE + 1) * sizeof(uint32_t);
+			const uint32_t dst_offset = (i * INDIRECT_MULTIMESH_COMMAND_STRIDE + 1) * sizeof(uint32_t);
+			RD::get_singleton()->buffer_copy(old_buffer, multimesh->command_buffer, src_offset, dst_offset, sizeof(uint32_t));
+		}
+	}
+	RD::get_singleton()->free_rid(old_buffer);
+}
+
+void MeshStorage::_mesh_update_indirect_multimeshes(Mesh *mesh, RID p_mesh, int p_removed_surface) {
+	if (mesh->indirect_multimeshes.is_empty()) {
+		return;
+	}
+	LocalVector<RID> gone;
+	for (const RID &multimesh_rid : mesh->indirect_multimeshes) {
+		MultiMesh *multimesh = multimesh_owner.get_or_null(multimesh_rid);
+		if (multimesh == nullptr || !multimesh->indirect || multimesh->mesh != p_mesh) {
+			gone.push_back(multimesh_rid);
+			continue;
+		}
+		// A command per surface, with its index count: a surface added, removed or replaced changes both.
+		_multimesh_rebuild_indirect_command_buffer(multimesh, p_removed_surface);
+	}
+	for (const RID &multimesh_rid : gone) {
+		mesh->indirect_multimeshes.erase(multimesh_rid);
+	}
 }
 
 void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform3D &p_transform) {
@@ -2293,10 +2356,9 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
-	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
-	if (uses_motion_vectors) {
-		_multimesh_enable_motion_vectors(multimesh);
-	}
+	// 3D only: the canvas renderer reads the buffer's first half (canvas.glsl), and a 2D MultiMesh with two halves showed
+	// every other set_buffer() call's data while a 3D view had motion vectors.
+	_multimesh_enable_motion_vectors_if_used(multimesh);
 
 	if (multimesh->motion_vectors_enabled) {
 		uint32_t frame = RSG::rasterizer->get_frame_number();
