@@ -2853,6 +2853,9 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 void MaterialStorage::material_set_render_priority(RID p_material, int priority) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
+	if (material->priority == priority) {
+		return; // As MeshStorage::mesh_surface_set_material(): SpriteBase3D sets it at each redraw.
+	}
 	material->priority = priority;
 	if (material->data) {
 		material->data->set_render_priority(priority);

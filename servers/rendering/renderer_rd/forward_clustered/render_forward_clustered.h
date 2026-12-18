@@ -1615,6 +1615,9 @@ protected:
 	};
 	LocalVector<RetiredSurfaceCache> retired_surface_caches; // In the order they were freed.
 	uint64_t surface_caches_freed = 0; // For the statistics.
+	// The path tracer's entries of freed surfaces (GeometryInstanceSurfaceDataCache::rt_deformed_handle), which nothing
+	// reaches any more: RenderRaytracing::prepare_frame() frees them.
+	LocalVector<RID> rt_orphaned_deformed_handles;
 
 	void _surface_cache_free(GeometryInstanceSurfaceDataCache *p_surface);
 	void _sort_reuse_begin_frame();

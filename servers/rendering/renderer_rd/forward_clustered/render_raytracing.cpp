@@ -641,33 +641,9 @@ void RenderRaytracing::cleanup_caches() {
 	{
 		LocalVector<RID> live = deformed_pool.get_owned_list();
 		for (uint32_t i = 0; i < live.size(); i++) {
-			RTDeformedCacheEntry *e = deformed_pool.get_or_null(live[i]);
-			if (!e) {
-				continue;
-			}
-			if (e->ptr) {
-				// A BLAS goes with the mesh buffers it was built from.
-				if (e->ptr->blas.is_valid() && rd->acceleration_structure_is_valid(e->ptr->blas)) {
-					rd->free_rid(e->ptr->blas);
-				}
-				memdelete(e->ptr);
-				e->ptr = nullptr;
-			}
-			if (e->owned_vb_full.is_valid()) {
-				rd->free_rid(e->owned_vb_full);
-				e->owned_vb_full = RID();
-			}
-			if (e->prev_pos_vb.is_valid()) {
-				rd->free_rid(e->prev_pos_vb);
-				e->prev_pos_vb = RID();
-			}
-			if (e->displaced_vb.is_valid()) {
-				rd->free_rid(e->displaced_vb);
-				e->displaced_vb = RID();
-				displaced_vb_bytes -= e->displaced_vb_capacity;
-			}
-			deformed_pool.free(live[i]);
+			_free_deformed_entry(live[i]);
 		}
+		owner->rt_orphaned_deformed_handles.clear();
 	}
 	if (displace_job_buffer.is_valid()) {
 		rd->free_rid(displace_job_buffer);
@@ -877,6 +853,33 @@ RTDeformedCacheEntry *RenderRaytracing::_access_deformed_slot(RID &r_handle) {
 	return entry;
 }
 
+void RenderRaytracing::_free_deformed_entry(RID p_handle) {
+	RTDeformedCacheEntry *e = deformed_pool.get_or_null(p_handle);
+	if (!e) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (e->ptr) {
+		// A BLAS goes with the mesh buffers it was built from.
+		if (e->ptr->blas.is_valid() && rd->acceleration_structure_is_valid(e->ptr->blas)) {
+			rd->free_rid(e->ptr->blas);
+		}
+		memdelete(e->ptr);
+		e->ptr = nullptr;
+	}
+	if (e->owned_vb_full.is_valid()) {
+		rd->free_rid(e->owned_vb_full);
+	}
+	if (e->prev_pos_vb.is_valid()) {
+		rd->free_rid(e->prev_pos_vb);
+	}
+	if (e->displaced_vb.is_valid()) {
+		rd->free_rid(e->displaced_vb);
+		displaced_vb_bytes -= e->displaced_vb_capacity;
+	}
+	deformed_pool.free(p_handle);
+}
+
 LocalVector<RID> &RenderRaytracing::_merged_mm_slots(RID p_mm_rid, uint32_t p_surface_index) {
 	// Side table -> pool: dense direct index keyed by RID local_index, with a validator stamp to detect RID local-index
 	// recycling for a different MM.
@@ -1005,6 +1008,22 @@ void RenderRaytracing::prepare_frame() {
 		buffer_address_cache.clear();
 	}
 
+	// The entries of the surfaces freed since (an instance removed, or whose material changed: its surfaces are made again,
+	// with new entries). Kept until the TTL, sprites whose material was set every frame filled D3D12's descriptor heap. Not
+	// those used in this frame: an earlier view's TLAS may name their BLAS.
+	{
+		LocalVector<RID> &orphaned = owner->rt_orphaned_deformed_handles;
+		for (uint32_t i = 0; i < orphaned.size();) {
+			const RTDeformedCacheEntry *e = deformed_pool.get_or_null(orphaned[i]);
+			if (e && MAX(e->last_used_frame, e->displaced_frame) == current_frame) {
+				i++;
+				continue;
+			}
+			_free_deformed_entry(orphaned[i]);
+			orphaned.remove_at_unordered(i);
+		}
+	}
+
 	// TTL-evict stale deformed-surface entries.
 	{
 		static const uint32_t DEFORMED_CACHE_TTL = (uint32_t)GLOBAL_GET("rendering/pathtracing/deformed_mesh_cache_ttl_frames");
@@ -1018,28 +1037,7 @@ void RenderRaytracing::prepare_frame() {
 			if (last_used == 0 || current_frame - last_used <= DEFORMED_CACHE_TTL) {
 				continue;
 			}
-			if (e->ptr) {
-				// A BLAS goes with the mesh buffers it was built from.
-				if (e->ptr->blas.is_valid() && rd->acceleration_structure_is_valid(e->ptr->blas)) {
-					rd->free_rid(e->ptr->blas);
-				}
-				memdelete(e->ptr);
-				e->ptr = nullptr;
-			}
-			if (e->owned_vb_full.is_valid()) {
-				rd->free_rid(e->owned_vb_full);
-				e->owned_vb_full = RID();
-			}
-			if (e->prev_pos_vb.is_valid()) {
-				rd->free_rid(e->prev_pos_vb);
-				e->prev_pos_vb = RID();
-			}
-			if (e->displaced_vb.is_valid()) {
-				rd->free_rid(e->displaced_vb);
-				e->displaced_vb = RID();
-				displaced_vb_bytes -= e->displaced_vb_capacity;
-			}
-			deformed_pool.free(live[i]);
+			_free_deformed_entry(live[i]);
 		}
 	}
 

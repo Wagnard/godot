@@ -1382,6 +1382,7 @@ private:
 	void _free_lod_view(RTLodView &p_view);
 
 	RTDeformedCacheEntry *_access_deformed_slot(RID &r_handle);
+	void _free_deformed_entry(RID p_handle);
 
 	// Material vertex() evaluated per vertex before the BLAS builds (raytracing_displace.glsl).
 	RID displace_job_buffer;

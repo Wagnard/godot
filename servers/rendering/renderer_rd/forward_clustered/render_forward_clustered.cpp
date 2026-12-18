@@ -5269,6 +5269,9 @@ void RenderForwardClustered::_surface_cache_free(GeometryInstanceSurfaceDataCach
 	p_surface->compilation_dirty_element.remove_from_list();
 	p_surface->compilation_all_element.remove_from_list();
 	retired_surface_caches.push_back({ p_surface, RSG::rasterizer->get_frame_number() });
+	if (p_surface->rt_deformed_handle.is_valid()) {
+		rt_orphaned_deformed_handles.push_back(p_surface->rt_deformed_handle);
+	}
 	surface_caches_freed++;
 }
 
