@@ -982,6 +982,12 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 			r_entry.vertex_reads_camera = true;
 		}
 	}
+	// As conservative: the mesh attributes, renamed by the compiler (actions.renames below), written or read.
+	for (const char *attribute_identifier : { "uv_interp", "uv2_interp", "color_interp", "custom0_attrib", "custom1_attrib", "custom2_attrib", "custom3_attrib" }) {
+		if (r_entry.vertex_code.contains(attribute_identifier) || r_entry.fragment_globals.contains(attribute_identifier)) {
+			r_entry.vertex_reads_attributes = true;
+		}
+	}
 	// As conservative: the global shader parameters read there, which the displaced geometry follows (an index into the
 	// global uniform buffer, kept in the material's uniforms). Their textures are the material's (MaterialStorage).
 	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &kv : uniform_sink) {

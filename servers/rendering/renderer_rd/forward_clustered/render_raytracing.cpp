@@ -2212,10 +2212,17 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// moves the geometry too.
 			const uint32_t instance_uniforms_hash = _rt_vertex_uniforms_hash(entry->vertex_uniforms, inst->shader_uniforms_offset, material_counter, cse);
 			const bool first = entry->displaced_frame == 0;
-			// A skinned surface follows its skinning (its deformed buffer is vertex()'s input); a surface whose positions or
-			// triangles the game may write on the GPU (_rt_gpu_written_geometry()) is evaluated again every frame, and built.
-			const bool gpu_written = !skinned && _rt_gpu_written_geometry(mesh_surface);
-			const uint64_t deformation = skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : (gpu_written ? current_frame : 0);
+			// A skinned surface follows its skinning (its deformed buffer is vertex()'s input). What the game may write on the GPU
+			// (RendererRD::MeshStorage::RTGpuWritten) is evaluated again every frame, and built: the positions of a surface
+			// that is not skinned (the skinning reads them when raster's does), the attributes vertex() reads (UV, UV2, COLOR,
+			// CUSTOM0-3: raytracing_displace.glsl fetches them from the mesh, skinned or not), and the triangles. Rewritten
+			// triangles are never refit (DXR and Vulkan: an update keeps the topology of its build) nor held: the hit shaders
+			// read the mesh's indices at the primitive index the BLAS reports.
+			const uint32_t surface_gpu_written = mesh_storage->mesh_surface_get_rt_gpu_written(mesh_surface);
+			const bool gpu_written_triangles = surface_gpu_written & RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX;
+			const bool gpu_written = gpu_written_triangles || (!skinned && (surface_gpu_written & RendererRD::MeshStorage::RT_GPU_WRITTEN_VERTEX)) ||
+					((surface_gpu_written & RendererRD::MeshStorage::RT_GPU_WRITTEN_ATTRIBUTE) && cse->vertex_reads_attributes);
+			const uint64_t deformation = gpu_written ? current_frame : (skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : 0);
 			// rt_vertex_frozen: only what changes the surface or its shader evaluates it again.
 			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset;
 			// The instance moved (Terrain3D's clipmap and a sea that follow the camera: vertex() reads the world position):
@@ -2223,7 +2230,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// Built again at every move, Terrain3D's clipmap took about two builds a frame while walking in godot3d's Mir.
 			const bool moved = !frozen && entry->displaced_transform != inst->transform;
 			// A refit kept vertices vertex() turned on or off: built again now, even if nothing else moves.
-			bool evaluate = reshaped || moved || entry->displaced_guard_rebuild || refit_switched;
+			bool evaluate = reshaped || moved || entry->displaced_guard_rebuild || refit_switched || gpu_written_triangles;
 			// What vertex() reads from the material (RTMaterialData::vertex_inputs_key), not the material's counter: a parameter
 			// only fragment() reads, set at every physics step, refit them on every other frame (a saw-tooth frame time).
 			const bool inputs_moved = !frozen && (entry->displaced_vertex_inputs != mat_data->vertex_inputs_key || entry->displaced_instance_uniforms_hash != instance_uniforms_hash || cse->uses_vertex_time || (cse->vertex_reads_camera && camera_moved));
@@ -2272,7 +2279,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			const RSE::RTBlasUpdate blas_update = _rt_blas_update(inst, surf->shader);
 			const bool periodic_rebuild = blas_update != RSE::RT_BLAS_UPDATE_REFIT && entry->displaced_refits >= DISPLACED_REBUILD_PERIOD;
 			// What only a build does; the dynamic BLAS budgets never hold it.
-			const bool required_rebuild = refit_switched || reshaped || entry->displaced_guard_rebuild ||
+			const bool required_rebuild = refit_switched || reshaped || entry->displaced_guard_rebuild || gpu_written_triangles ||
 					!entry->ptr || !rd->acceleration_structure_is_valid(entry->ptr->blas) || !entry->blas_built_once ||
 					!entry->owned_vb_full.is_valid() || entry->cached_vertex_count != vertex_count || entry->omm_micromap != entry->built_omm_micromap;
 			// A surface whose vertex() removes points (NaN: Terrain3D's holes and the clipmap beyond its regions) can turn

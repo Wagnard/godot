@@ -465,6 +465,9 @@ public:
 		bool writes_modelview = false; // vertex() writes MODELVIEW_MATRIX (billboards): raster draws VERTEX through it.
 		bool uses_vertex_time = false;
 		bool vertex_reads_camera = false; // vertex() reads the view or projection.
+		// vertex() reads a mesh attribute (UV, UV2, COLOR, CUSTOM0-3): the displaced positions follow a game's GPU writes to
+		// the attribute buffer (RendererRD::MeshStorage::RT_GPU_WRITTEN_ATTRIBUTE).
+		bool vertex_reads_attributes = false;
 		Vector<StringName> vertex_global_uniforms; // The global shader parameters (not textures) vertex() may read.
 		// The material uniforms (values and textures) vertex() may read: their values key the displaced geometry
 		// (RTMaterialData::vertex_inputs_key).
