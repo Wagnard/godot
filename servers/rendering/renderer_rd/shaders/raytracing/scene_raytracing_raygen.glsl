@@ -1570,6 +1570,12 @@ void main() {
 #define RT_CUSTOM_REMOVED_POINT ignoreIntersectionEXT;
 #include "raytracing_custom_fragment_inc.glsl"
 
+	// Raster's alpha tests, in its order (scene_forward_clustered.glsl): the alpha hash (rt_alpha_hash_kept()), then the scissor.
+#ifdef ALPHA_HASH_USED
+	if (!rt_alpha_hash_kept(alpha, rt_alpha_hash_seed(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, scene_data_block.data.frame_number), geometry_idx, gl_PrimitiveID)) {
+		ignoreIntersectionEXT;
+	}
+#endif
 	if (alpha_scissor_threshold > 0.0 && alpha < alpha_scissor_threshold) {
 		ignoreIntersectionEXT;
 	}
@@ -1614,7 +1620,12 @@ void main() {
 	}
 #endif
 
-	if (alpha < 0.5) {
+	// As ray_query_alpha_test(): the material's threshold, or its alpha hash.
+	if ((mat.flags & MAT_FLAG_ALPHA_HASH) != 0u) {
+		if (!rt_alpha_hash_kept(alpha, rt_alpha_hash_seed(gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, scene_data_block.data.frame_number), geometry_idx, gl_PrimitiveID)) {
+			ignoreIntersectionEXT;
+		}
+	} else if (alpha < mat.alpha_threshold) {
 		ignoreIntersectionEXT;
 	}
 #endif

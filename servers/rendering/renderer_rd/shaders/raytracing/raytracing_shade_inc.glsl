@@ -825,7 +825,7 @@ vec3 debug_directional_shadow_blocker(vec3 p_hit_pos, HitRecord r) {
 			continue;
 		}
 #endif
-		if (ray_query_alpha_test(geometry_idx, primitive_id, bary)) {
+		if (ray_query_alpha_test(geometry_idx, primitive_id, bary, rt_alpha_hash_seed(origin, to_sun, scene_data_block.data.frame_number))) {
 			rayQueryConfirmIntersectionEXT(rq);
 		}
 	}

@@ -26,6 +26,47 @@ bool rt_vec3_is_finite(vec3 p_value) {
 }
 
 // ============================================================================
+// ALPHA HASH
+// ============================================================================
+// Raster's alpha hash (TRANSPARENCY_ALPHA_HASH, ALPHA_HASH_SCALE; Wyman and McGuire 2017, "Hashed Alpha Testing") discards a
+// fragment whose alpha is under a hashed threshold, uniform over [0, 1]: a surface covered in proportion to its alpha, the
+// rest left to the temporal accumulation. A ray keeps such a hit with probability alpha, a threshold drawn for each ray and
+// triangle, which the path tracer's own accumulation and denoisers average as raster's TAA does: a stochastic alpha test,
+// alpha read as coverage as path tracers read it (Cycles: the Principled BSDF's Alpha, a mix with a transparent BSDF). The
+// scale of the hash's cells in object space (ALPHA_HASH_SCALE) has no counterpart: there is no pixel footprint to quantize to.
+
+// PCG's hash of one integer, nested for several (Jarzynski and Olano 2020, "Hash Functions for GPU Rendering", JCGT 9(3):
+// pcg, and "nested" hashing, hash(x + hash(y))).
+uint rt_alpha_hash_pcg(uint p_value) {
+	const uint state = p_value * 747796405u + 2891336453u;
+	const uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+/// A ray's seed for rt_alpha_hash_kept(): its origin and direction (another for each pixel, path vertex and light sample)
+/// and the frame (another each frame, for the accumulation).
+uint rt_alpha_hash_seed(vec3 p_origin, vec3 p_direction, uint p_frame) {
+	const uvec3 origin = floatBitsToUint(p_origin);
+	const uvec3 direction = floatBitsToUint(p_direction);
+	uint hash = rt_alpha_hash_pcg(p_frame);
+	hash = rt_alpha_hash_pcg(origin.x + hash);
+	hash = rt_alpha_hash_pcg(origin.y + hash);
+	hash = rt_alpha_hash_pcg(origin.z + hash);
+	hash = rt_alpha_hash_pcg(direction.x + hash);
+	hash = rt_alpha_hash_pcg(direction.y + hash);
+	return rt_alpha_hash_pcg(direction.z + hash);
+}
+
+/// Whether a hit of alpha p_alpha on triangle p_primitive of geometry p_geometry stays under alpha hash: with probability
+/// p_alpha, the threshold uniform in [0, 1) from the ray's seed p_seed (rt_alpha_hash_seed()) and the triangle, the same
+/// whenever the traversal tests that triangle again for the ray. Alpha 1 always stays, alpha 0 never: the micromap bake
+/// knows those states (raytracing_omm_bake.glsl), the ones in between are unknown.
+bool rt_alpha_hash_kept(float p_alpha, uint p_seed, uint p_geometry, uint p_primitive) {
+	const uint hash = rt_alpha_hash_pcg(p_seed + rt_alpha_hash_pcg(p_geometry + rt_alpha_hash_pcg(p_primitive)));
+	return p_alpha > float(hash >> 8u) * (1.0 / 16777216.0);
+}
+
+// ============================================================================
 // VERTEX ATTRIBUTES
 // ============================================================================
 struct VertexAttributes {

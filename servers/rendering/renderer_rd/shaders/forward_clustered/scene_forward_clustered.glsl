@@ -1189,9 +1189,10 @@ float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, f
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, rt_shadow_tlas, RT_SHADOWS_RAY_FLAGS, RT_SHADOWS_MASK | p_shadow_groups, world_origin, 0.001, world_direction, t_max - 0.001);
 	// The instances that are not opaque (alpha clip) are tested as the path tracer's ray queries test them.
+	const uint alpha_hash_seed = rt_alpha_hash_seed(world_origin, world_direction, scene_data_block.data.frame_number);
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-				ray_query_alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false), rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false))) {
+				ray_query_alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false), rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false), alpha_hash_seed)) {
 			rayQueryConfirmIntersectionEXT(rq);
 		}
 	}

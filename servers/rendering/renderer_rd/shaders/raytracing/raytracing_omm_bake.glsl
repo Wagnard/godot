@@ -58,7 +58,8 @@ struct OmmBakeJob {
 	vec2 uv1_offset;
 	uint use_vertex_color;
 	uint max_samples; // Per micro-triangle edge.
-	uint pad[2];
+	float alpha_threshold; // MaterialData::alpha_threshold.
+	uint alpha_hash; // MAT_FLAG_ALPHA_HASH: rt_omm_alpha_hash_margin().
 };
 
 layout(set = 0, binding = 30, std430) readonly buffer OmmBakeJobs {
@@ -287,6 +288,13 @@ void rt_omm_prepare_triangle(OmmBakeJob p_job) {
 // The bilinear filter's own rounding (rt_omm_grid_edge()): 2^-7 of alpha.
 #define RT_OMM_FILTER_TIE (1.0 / 128.0)
 
+// The alpha hash's margin (rt_alpha_hash_kept(): a ray keeps the hit with probability alpha): alpha 1 always stays, alpha
+// 0 never; in between each ray decides, and 0 (within RT_OMM_ALPHA_TIE of the threshold: both states) leaves the
+// micro-triangle unknown, for the any-hit shader.
+float rt_omm_alpha_hash_margin(float p_alpha) {
+	return p_alpha >= 1.0 ? 1.0 : (p_alpha <= 0.0 ? -1.0 : 0.0);
+}
+
 // How a ray fares in the any-hit test at barycentrics p_bary (weights of the triangle's vertices 0, 1, 2), the texture
 // footprint spanning p_bary_dx and p_bary_dy: the alpha's margin over the threshold (>= 0 the hit stays; -1 discarded,
 // 1 no alpha test).
@@ -301,7 +309,10 @@ float rt_omm_sample(vec3 p_bary, vec3 p_bary_dx, vec3 p_bary_dy) {
 	if (job.use_vertex_color != 0u) {
 		alpha *= (rt_omm_color[0] * p_bary.x + rt_omm_color[1] * p_bary.y + rt_omm_color[2] * p_bary.z).a;
 	}
-	return alpha - 0.5;
+	if (job.alpha_hash != 0u) {
+		return rt_omm_alpha_hash_margin(alpha);
+	}
+	return alpha - job.alpha_threshold;
 #else
 	rt_hit_bary = p_bary;
 	rt_hit_bary_ddx = p_bary_dx;
@@ -350,7 +361,13 @@ float rt_omm_sample(vec3 p_bary, vec3 p_bary_dx, vec3 p_bary_dy) {
 	if (rt_discarded) {
 		return -1.0;
 	}
-	return alpha_scissor_threshold > 0.0 ? alpha - alpha_scissor_threshold : 1.0;
+	const float scissor_margin = alpha_scissor_threshold > 0.0 ? alpha - alpha_scissor_threshold : 1.0;
+#ifdef ALPHA_HASH_USED
+	// Both tests keep the hit: the lower margin.
+	return min(rt_omm_alpha_hash_margin(alpha), scissor_margin);
+#else
+	return scissor_margin;
+#endif
 #endif
 }
 

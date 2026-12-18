@@ -168,9 +168,10 @@ float shadow_occluder_distance(vec3 p_view_pos, vec3 p_view_normal, vec3 p_world
 	const uint flags = p_closest ? gl_RayFlagsCullFrontFacingTrianglesEXT : SHADOW_RAY_FLAGS;
 	rayQueryInitializeEXT(rq, tlas, flags, p_mask, world_origin, 0.001, p_world_direction, t_max - 0.001);
 	// The instances that are not opaque (alpha clip) are tested as the path tracer's ray queries test them.
+	const uint alpha_hash_seed = rt_alpha_hash_seed(world_origin, p_world_direction, params.frame);
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-				ray_query_alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false), rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false))) {
+				ray_query_alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false), rayQueryGetIntersectionPrimitiveIndexEXT(rq, false), rayQueryGetIntersectionBarycentricsEXT(rq, false), alpha_hash_seed)) {
 			rayQueryConfirmIntersectionEXT(rq);
 		}
 	}

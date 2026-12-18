@@ -149,7 +149,7 @@ vec3 fog_shadows_transmittance(vec3 p_origin, vec3 p_direction, float p_distance
 				if (!shadow_transmittance_filter(transmittance, color.rgb, color.a)) {
 					rayQueryConfirmIntersectionEXT(shadow_rq);
 				}
-			} else if (ray_query_alpha_test(geometry_idx, primitive_id, bary)) {
+			} else if (ray_query_alpha_test(geometry_idx, primitive_id, bary, rt_alpha_hash_seed(p_origin, p_direction, fog_ray_query.frame_index))) {
 				rayQueryConfirmIntersectionEXT(shadow_rq);
 			}
 		}

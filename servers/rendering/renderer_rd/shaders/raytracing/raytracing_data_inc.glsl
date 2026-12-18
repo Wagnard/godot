@@ -123,7 +123,7 @@ struct MaterialData {
 
 	float metallic;
 	float roughness;
-	uint pad_emission;
+	float alpha_threshold; // The generic alpha test's (RT_MaterialData::alpha_threshold): alpha_scissor_threshold, or 0.5.
 	uint flags; // Bit 0: has_normal_map, Bit 1: has_emission
 
 	vec2 uv1_scale; // UV1 scale (default 1,1)
@@ -159,6 +159,7 @@ struct MaterialData {
 #define MAT_FLAG_AO_TEXTURE 16384u
 #define MAT_FLAG_AO_ORM 32768u
 #define MAT_FLAG_FOG_DISABLED (1u << 22) // RT_MAT_FLAG_FOG_DISABLED: render_mode fog_disabled.
+#define MAT_FLAG_ALPHA_HASH (1u << 23) // RT_MAT_FLAG_ALPHA_HASH: an alpha hash (rt_alpha_hash_kept()).
 // The channels of the roughness (orm_texture_idx) and metallic (metallic_texture_idx) textures, 3 bits each:
 // 0-3 red to alpha, 4 the mean of red, green and blue (RTTextureChannel).
 #define MAT_ROUGHNESS_CHANNEL_SHIFT 16u

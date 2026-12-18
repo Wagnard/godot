@@ -2927,6 +2927,8 @@ bool RenderRaytracing::_omm_fill_job(RTOmmEntry &r_entry, void *p_mesh_surface, 
 	job.uv1_offset[0] = p_mat_data->data.uv1_offset[0];
 	job.uv1_offset[1] = p_mat_data->data.uv1_offset[1];
 	job.use_vertex_color = (p_mat_data->data.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO) ? 1 : 0;
+	job.alpha_threshold = p_mat_data->data.alpha_threshold;
+	job.alpha_hash = (p_mat_data->data.flags & RT_MAT_FLAG_ALPHA_HASH) ? 1 : 0;
 	mat_ubo_pool_ensure_initialized();
 	r_entry.material_buffer = p_mat_data->uniform_buffer.is_valid() ? p_mat_data->uniform_buffer : mat_ubo_pool_buffer;
 	return true;
@@ -3604,6 +3606,11 @@ const RenderRaytracing::BaseCodeFeatures &RenderRaytracing::_get_base_code_featu
 	if (code.contains("BACKLIGHT = (backlight.rgb")) {
 		features.flags |= BASE_CODE_BACKLIGHT;
 	}
+	if (code.contains("ALPHA_SCISSOR_THRESHOLD = alpha_scissor_threshold;")) {
+		features.flags |= BASE_CODE_ALPHA_SCISSOR;
+	} else if (code.contains("ALPHA_HASH_SCALE = alpha_hash_scale;")) {
+		features.flags |= BASE_CODE_ALPHA_HASH;
+	}
 	if (code.contains("varying vec3 uv1_triplanar_pos;")) {
 		features.flags |= BASE_CODE_UV1_TRIPLANAR;
 		if (code.contains("uv1_triplanar_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz")) {
@@ -3841,6 +3848,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	mat.roughness = 1.0f;
 	mat.specular = 0.5f;
 	mat.flags = 0;
+	mat.alpha_threshold = 0.5f;
 	mat.albedo_texture_idx = 0;
 	mat.normal_texture_idx = 0;
 	mat.orm_texture_idx = 0;
@@ -4129,6 +4137,10 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				// material's (UV, 0.5): what the cut-out does to them is the micromap's job.
 				mat.albedo_texture_idx = alpha_texture_idx;
 			}
+			// An alpha hash (ALPHA_HASH_SCALE): the generic test draws its threshold per ray as well (rt_alpha_hash_kept()).
+			if (cse->defines.contains("ALPHA_HASH_USED")) {
+				mat.flags |= RT_MAT_FLAG_ALPHA_HASH;
+			}
 
 			// Try the suballoc pool first. Common materials (UBO <= slot size)
 			// just buffer_update an existing slot - O(1), no driver allocation,
@@ -4279,6 +4291,16 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		if (code_features & BASE_CODE_SPECULAR_DISABLED) {
 			mat.flags |= RT_MAT_FLAG_SPECULAR_DISABLED;
 		}
+		// The cut-out raster's alpha test makes (scene_forward_clustered.glsl): ALPHA_SCISSOR_THRESHOLD at the material's
+		// alpha_scissor_threshold, or ALPHA_HASH_SCALE (rt_alpha_hash_kept()).
+		if (code_features & BASE_CODE_ALPHA_SCISSOR) {
+			const Variant threshold_var = material_storage->material_get_param(p_material_rid, "alpha_scissor_threshold");
+			if (threshold_var.get_type() == Variant::FLOAT) {
+				mat.alpha_threshold = threshold_var;
+			}
+		} else if (code_features & BASE_CODE_ALPHA_HASH) {
+			mat.flags |= RT_MAT_FLAG_ALPHA_HASH;
+		}
 		if (code_features & BASE_CODE_BACKLIGHT) {
 			mat.flags |= RT_MAT_FLAG_BACKLIGHT;
 			Variant backlight_var = material_storage->material_get_param(p_material_rid, "backlight");
@@ -4341,13 +4363,13 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	if (!mat_data->is_custom_shader) {
 		const Variant albedo_var = material_storage->material_get_param(p_material_rid, "texture_albedo");
 		alpha_texture_add(albedo_rd, albedo_rd.is_valid() && (albedo_var.get_type() == Variant::OBJECT || albedo_var.get_type() == Variant::RID) ? RID(albedo_var) : RID());
-		const float inputs[5] = { mat.albedo_color[3], mat.uv1_scale[0], mat.uv1_scale[1], mat.uv1_offset[0], mat.uv1_offset[1] };
+		const float inputs[6] = { mat.albedo_color[3], mat.uv1_scale[0], mat.uv1_scale[1], mat.uv1_offset[0], mat.uv1_offset[1], mat.alpha_threshold };
 		for (const float input : inputs) {
 			uint32_t bits;
 			memcpy(&bits, &input, 4);
 			alpha_key_add(bits);
 		}
-		alpha_key_add(mat.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO);
+		alpha_key_add(mat.flags & (RT_MAT_FLAG_VERTEX_COLOR_ALBEDO | RT_MAT_FLAG_ALPHA_HASH));
 	}
 	if (!uniforms_uploaded) {
 		// The GPU holds other values than these: nothing is traced with them, and what the displacement and the micromap bakes

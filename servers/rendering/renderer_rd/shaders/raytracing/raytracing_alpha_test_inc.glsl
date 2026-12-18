@@ -4,9 +4,10 @@
 // Requires: raytracing_hit_inc.glsl, geometries[], materials[], bindless_textures[] and SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT
 // declared, GL_EXT_nonuniform_qualifier.
 
-/// Inline alpha test for ray query candidates. Returns true if the hit is opaque (alpha >= 0.5).
-/// Mirrors the any-hit shader logic for use with inline ray queries.
-bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_bary) {
+/// Inline alpha test for ray query candidates. Returns true if the hit is opaque: alpha at the material's threshold
+/// (MaterialData::alpha_threshold), or kept by the alpha hash (MAT_FLAG_ALPHA_HASH) of the ray's p_alpha_hash_seed
+/// (rt_alpha_hash_seed()). Mirrors the any-hit shader logic for use with inline ray queries.
+bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_bary, uint p_alpha_hash_seed) {
 	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
 
 	GeometryData geom = geometries[geometry_idx];
@@ -24,7 +25,10 @@ bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_b
 		alpha *= fetch_color(geom, i0, i1, i2, bary).a;
 	}
 
-	return alpha >= 0.5;
+	if ((mat.flags & MAT_FLAG_ALPHA_HASH) != 0u) {
+		return rt_alpha_hash_kept(alpha, p_alpha_hash_seed, geometry_idx, primitive_id);
+	}
+	return alpha >= mat.alpha_threshold;
 }
 
 #ifdef RT_TRANSPARENT_SHADOWS

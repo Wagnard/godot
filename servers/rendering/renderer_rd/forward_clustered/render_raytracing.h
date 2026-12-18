@@ -174,7 +174,9 @@ struct alignas(16) RT_MaterialData {
 	float emission_strength;
 	float metallic;
 	float roughness;
-	uint32_t pad_emission;
+	// The generic alpha test's threshold (hit group 0's any-hit, ray_query_alpha_test(), the standard micromap bake): a
+	// BaseMaterial3D's alpha_scissor_threshold, 0.5 for any other material that is not opaque.
+	float alpha_threshold = 0.5f;
 	uint32_t flags;
 	float uv1_scale[2];
 	float uv1_offset[2];
@@ -395,6 +397,9 @@ enum {
 	RT_MAT_FLAG_AO_ORM = 32768u, // Ambient occlusion from the ORM texture's red channel.
 	// Bits 16-21: RT_MAT_ROUGHNESS_CHANNEL_SHIFT, RT_MAT_METALLIC_CHANNEL_SHIFT; 28-31: the shading modes (below).
 	RT_MAT_FLAG_FOG_DISABLED = 1u << 22, // render_mode fog_disabled: no fog over the segments that reach the surface.
+	// BaseMaterial3D's TRANSPARENCY_ALPHA_HASH, a ShaderMaterial's ALPHA_HASH_SCALE: the generic alpha test keeps a hit with
+	// probability alpha (rt_alpha_hash_kept()).
+	RT_MAT_FLAG_ALPHA_HASH = 1u << 23,
 };
 
 // The channels BaseMaterial3D reads its roughness (orm_texture_idx) and metallic (metallic_texture_idx) textures in, in
@@ -553,7 +558,8 @@ struct alignas(16) RT_OmmBakeJob {
 	float uv1_offset[2];
 	uint32_t use_vertex_color;
 	uint32_t max_samples; // Evaluations per micro-triangle edge, beyond which it stays unknown.
-	uint32_t pad[2];
+	float alpha_threshold; // RT_MaterialData::alpha_threshold.
+	uint32_t alpha_hash; // RT_MAT_FLAG_ALPHA_HASH: unknown wherever the alpha is between 0 and 1.
 };
 static_assert(sizeof(RT_OmmBakeJob) == 240, "RT_OmmBakeJob must be 240 bytes for std430");
 
@@ -1539,6 +1545,8 @@ private:
 		BASE_CODE_BACKLIGHT = 1 << 7,
 		BASE_CODE_UV1_TRIPLANAR = 1 << 8,
 		BASE_CODE_UV1_WORLD_TRIPLANAR = 1 << 9,
+		BASE_CODE_ALPHA_SCISSOR = 1 << 10,
+		BASE_CODE_ALPHA_HASH = 1 << 11,
 	};
 	struct BaseCodeFeatures {
 		uint64_t hash_b = 0;
