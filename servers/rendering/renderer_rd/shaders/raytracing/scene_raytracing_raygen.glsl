@@ -203,6 +203,10 @@ void probe_path_store(vec3 p_radiance) {
 	probe_data[RT_PROBE_MAX + (gl_LaunchIDEXT.y * RT_PROBE_RAYS + gl_LaunchIDEXT.x) * 2u] = vec4(p_radiance, 0.0);
 }
 
+bool inside_front_layer_rect(uvec2 p_pixel) {
+	return all(greaterThanEqual(p_pixel, front_layer_rect.xy)) && all(lessThan(p_pixel, front_layer_rect.zw));
+}
+
 /// Where the front layer ray of a camera ray starts: raster clips the transparent surfaces at the near plane, so one nearer to
 /// a perspective camera is not drawn, and it must not hide the drawn one behind it. front_layer_rect leaves out the same ones
 /// (RenderRaytracing::build_tlas()). An orthogonal camera's rays start on that plane (camera_ray()).
@@ -281,9 +285,11 @@ void debug_transparency_layers(uvec2 p_pixel, vec3 p_origin, vec3 p_direction) {
 	const vec3 heat = heat_x < 0.5 ? mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 1.0, 0.0), heat_x * 2.0) : mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), heat_x * 2.0 - 1.0);
 	const ivec2 pixel = ivec2(p_pixel);
 	imageStore(image, pixel, vec4(heat, 1.0));
+#ifndef RT_TRANSPARENCY_PEELING
 	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
-		imageStore(front_layer_image, pixel, vec4(0.0)); // Read by nothing without such surfaces.
+		imageStore(front_layer_image, pixel, vec4(0.0));
 	}
+#endif
 #ifdef NRD_ENABLED
 	// Nothing for NRD to add back (raytracing_nrd_composite.glsl).
 	imageStore(nrd_diffuse_image, pixel, vec4(0.0));
@@ -423,7 +429,7 @@ void main() {
 		return;
 	}
 #endif
-	if (any(lessThan(pixel, front_layer_rect.xy)) || any(greaterThanEqual(pixel, front_layer_rect.zw))) {
+	if (!inside_front_layer_rect(pixel)) {
 		imageStore(front_layer_image, ivec2(pixel), vec4(0.0)); // No such surface there: no ray.
 		return;
 	}
@@ -858,11 +864,8 @@ void main() {
 		rr_depth = peel_write_dominant_guides(peel_first, peel_first_alpha, origin.xyz, direction.xyz);
 	}
 #endif
-	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
-		imageStore(front_layer_image, ivec2(pixel), vec4(0.0));
-	}
 #else
-	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0) {
+	if (get_rt_param(RT_PARAM_FRONT_LAYER_COUNT) > 0.0 && inside_front_layer_rect(pixel)) {
 		// The front layer pass (RT_FRONT_LAYER_PASS, a dispatch of its own after this one) writes the front layer.
 		imageStore(front_layer_opaque_t_image, ivec2(pixel), vec4(opaque_t));
 	}

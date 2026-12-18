@@ -840,7 +840,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 
 	// The path traced reflections of the transparent surfaces, in place of their probes and sky where they match: read by
 	// _setup_environment() (the scene data's flag) and by the transparent pass' sets, until the last of them is made.
-	front_layer_reflection = (raytracing && raytracing->get_front_layer_instance_count() > 0) ? raytracing->rt_get_front_layer_texture(rb.ptr()) : RID();
+	front_layer_reflection = (raytracing && SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) ? raytracing->rt_get_front_layer_texture(rb.ptr()) : RID();
 
 	// render_mode draw_after_upscaler: as raster, such surfaces are drawn after the temporal resolve (after DLSS-RR, or NRD
 	// and the upscaler). Never traced (unshaded, no depth test: rt_never_traced()), they are among the transparent list's
