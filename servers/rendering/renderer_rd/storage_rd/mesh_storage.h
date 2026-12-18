@@ -294,6 +294,10 @@ private:
 	void _multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb);
 	void _multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances);
 	_FORCE_INLINE_ void _multimesh_create_indirect_command_buffer(MultiMesh *multimesh);
+	// The instance count an indirect MultiMesh's command buffer starts with: visible_instances, all of them for -1.
+	static uint32_t _multimesh_indirect_instance_count(const MultiMesh *p_multimesh) {
+		return p_multimesh->visible_instances >= 0 ? uint32_t(MIN(p_multimesh->visible_instances, p_multimesh->instances)) : uint32_t(p_multimesh->instances);
+	}
 
 	/* Skeleton */
 

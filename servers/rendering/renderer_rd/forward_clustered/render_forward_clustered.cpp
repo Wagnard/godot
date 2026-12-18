@@ -2396,8 +2396,10 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 			surf->sort.uses_lightmap = 0;
 			surf->uses_lightmap_specular = false;
 
-			// LOD
-			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
+			// LOD. An indirect MultiMesh stays at LOD 0: its command buffer holds LOD 0's index count, which the game may
+			// write too (RenderingServer.multimesh_get_command_buffer_rd_rid), and a LOD's smaller index buffer would be
+			// read past its end.
+			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface) && !(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
 				uint32_t indices = 0;
 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
 				if (p_render_data->render_info && !p_alpha_only) {

@@ -2027,15 +2027,24 @@ void MeshStorage::_multimesh_create_indirect_command_buffer(MultiMesh *multimesh
 	Vector<uint8_t> new_vector;
 	new_vector.resize_initialized(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count);
 
+	// The instance count starts as the one the CPU knows (visible_instances, -1 = all of them), as
+	// _multimesh_set_visible_instances() writes it: the draw and the path tracer's instances agree until the GPU writes it.
+	const uint32_t instance_count = _multimesh_indirect_instance_count(multimesh);
 	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		// The index (or vertex) count of the surface's LOD 0: an indirect MultiMesh is drawn at LOD 0 only
+		// (RenderForwardClustered / RenderForwardMobile::_fill_render_list()).
 		uint32_t count = mesh_surface_get_vertices_drawn_count(mesh->surfaces[i]);
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE, static_cast<uint8_t>(count));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 1, static_cast<uint8_t>(count >> 8));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 2, static_cast<uint8_t>(count >> 16));
-		new_vector.set(i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE + 3, static_cast<uint8_t>(count >> 24));
+		uint32_t *command = reinterpret_cast<uint32_t *>(new_vector.ptrw() + i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE);
+		command[0] = count;
+		command[1] = instance_count;
 	}
 
-	RID new_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count, new_vector, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	// The path tracer reads the instance count through the buffer's address, as the MultiMesh buffer (_multimesh_allocate_data()).
+	BitField<RD::BufferCreationBits> command_flags = 0;
+	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) || RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		command_flags.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
+	}
+	RID new_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count, new_vector, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT, command_flags);
 	multimesh->command_buffer = new_buffer;
 }
 
@@ -2409,11 +2418,14 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 
 	multimesh->visible_instances = p_visible;
 
-	if (multimesh->indirect) { //we have to update the command buffer for the instance counts, in each stride this will be the second integer.
+	if (multimesh->indirect && multimesh->command_buffer.is_valid()) { //we have to update the command buffer for the instance counts, in each stride this will be the second integer.
+		// The command's instanceCount is unsigned (VkDrawIndexedIndirectCommand, D3D12_DRAW_INDEXED_ARGUMENTS): -1 (all
+		// the instances) is written as their number, not as 0xFFFFFFFF.
+		const uint32_t instance_count = _multimesh_indirect_instance_count(multimesh);
 		Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
 		if (mesh != nullptr) {
 			for (uint32_t i = 0; i < mesh->surface_count; i++) {
-				RD::get_singleton()->buffer_update(multimesh->command_buffer, (i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE) + sizeof(uint32_t), sizeof(uint32_t), &p_visible);
+				RD::get_singleton()->buffer_update(multimesh->command_buffer, (i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE) + sizeof(uint32_t), sizeof(uint32_t), &instance_count);
 			}
 		}
 	}
