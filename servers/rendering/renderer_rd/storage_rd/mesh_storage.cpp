@@ -647,10 +647,15 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	mesh->surfaces[p_surface]->rt_invalidation_counter = _next_rt_invalidation_counter();
 }
 
+// The RIDs below are handed to the game only (RenderingServer), which may write the buffers from a compute shader: the
+// surface is marked so that the path tracer keeps nothing derived from them (RTGpuWritten).
 RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	if (mesh->surfaces[p_surface]->vertex_buffer.is_valid()) {
+		mesh->surfaces[p_surface]->rt_gpu_written |= RT_GPU_WRITTEN_VERTEX;
+	}
 	return mesh->surfaces[p_surface]->vertex_buffer;
 }
 
@@ -658,6 +663,9 @@ RID MeshStorage::mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surf
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	if (mesh->surfaces[p_surface]->attribute_buffer.is_valid()) {
+		mesh->surfaces[p_surface]->rt_gpu_written |= RT_GPU_WRITTEN_ATTRIBUTE;
+	}
 	return mesh->surfaces[p_surface]->attribute_buffer;
 }
 
@@ -672,6 +680,9 @@ RID MeshStorage::mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface)
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	if (mesh->surfaces[p_surface]->index_buffer.is_valid()) {
+		mesh->surfaces[p_surface]->rt_gpu_written |= RT_GPU_WRITTEN_INDEX;
+	}
 	return mesh->surfaces[p_surface]->index_buffer;
 }
 
@@ -2459,6 +2470,11 @@ RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {
 RID MeshStorage::_multimesh_get_buffer_rd_rid(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, RID());
+	// Handed to the game only (RenderingServer.multimesh_get_buffer_rd_rid()), which may write the instances from a compute
+	// shader: the path tracer then reads them on the GPU every frame (MultiMesh::rt_gpu_written).
+	if (multimesh->buffer.is_valid()) {
+		multimesh->rt_gpu_written = true;
+	}
 	return multimesh->buffer;
 }
 

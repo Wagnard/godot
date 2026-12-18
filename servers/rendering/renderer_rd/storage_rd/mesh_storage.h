@@ -142,6 +142,9 @@ private:
 			RID material;
 
 			uint32_t rt_invalidation_counter = 0; // Bump on geometry changes for RT cache invalidation.
+			// RT_GPU_WRITTEN_* bits: the buffers whose RenderingDevice RIDs the game was handed
+			// (RenderingServer.mesh_surface_get_*_buffer_rd_rid()), which it may write on the GPU unseen by the counter above.
+			uint32_t rt_gpu_written = 0;
 
 			uint32_t render_index = 0;
 			uint64_t render_pass = 0;
@@ -256,6 +259,9 @@ private:
 		uint32_t motion_vectors_previous_offset = 0;
 		uint64_t motion_vectors_last_change = -1;
 		uint64_t data_change_version = 0; // Bumped whenever the instances written to the buffer change, with or without motion vectors.
+		// The game was handed the buffer's RenderingDevice RID (RenderingServer.multimesh_get_buffer_rd_rid()): it may write the
+		// instances on the GPU, which data_change_version never sees.
+		bool rt_gpu_written = false;
 		uint32_t stride_cache = 0;
 		uint32_t color_offset_cache = 0;
 		uint32_t custom_data_offset_cache = 0;
@@ -634,6 +640,19 @@ public:
 	// Advances whenever any mesh surface's rt_invalidation_counter is assigned.
 	uint64_t mesh_get_rt_invalidation_version() const { return rt_invalidation_version; }
 
+	// The buffers of a surface the game may write on the GPU, through the RenderingDevice RIDs it was handed: no counter sees
+	// those writes, so the path tracer derives nothing lasting from them (it rebuilds, re-merges or leaves the cache out).
+	enum RTGpuWritten : uint32_t {
+		RT_GPU_WRITTEN_VERTEX = 1 << 0, // Positions, normals, tangents.
+		RT_GPU_WRITTEN_ATTRIBUTE = 1 << 1, // Color, UV, UV2, custom.
+		RT_GPU_WRITTEN_INDEX = 1 << 2, // LOD 0's indices.
+		// The skin buffer has none: only the skinning reads it, which the path tracer shares with raster.
+	};
+	_FORCE_INLINE_ uint32_t mesh_surface_get_rt_gpu_written(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->rt_gpu_written;
+	}
+
 	_FORCE_INLINE_ void mesh_surface_get_vertex_arrays_and_format(void *p_surface, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, RID &r_vertex_array_rd, RD::VertexFormatID &r_vertex_format) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
@@ -902,6 +921,12 @@ public:
 	_FORCE_INLINE_ uint64_t multimesh_get_last_change(RID p_multimesh) const {
 		MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
 		return mm ? mm->data_change_version : (uint64_t)-1;
+	}
+
+	// See MultiMesh::rt_gpu_written.
+	_FORCE_INLINE_ bool multimesh_is_rt_gpu_written(RID p_multimesh) const {
+		MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+		return mm && mm->rt_gpu_written;
 	}
 
 	_FORCE_INLINE_ RID multimesh_get_gpu_buffer(RID p_multimesh) const {

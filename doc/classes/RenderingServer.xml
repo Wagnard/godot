@@ -2714,6 +2714,7 @@
 				Returns the [RenderingDevice] [RID] handle of the attribute buffer of the given mesh surface (Color, UV, UV2, Custom0-3). The returned [RID] can be used like any other buffer on the [RenderingDevice], so the surface attributes can be read or written from a compute shader without a CPU round-trip.
 				To bind the buffer as a storage buffer in compute, the surface must have been created with the [constant ARRAY_FLAG_USE_STORAGE_BUFFER] flag set in its format.
 				Returns an invalid [RID] if the surface has no attribute buffer or if the rendering backend does not expose [RenderingDevice] [RID]s (such as the OpenGL backend).
+				[b]Note:[/b] Once this method has been called for a surface, the path tracer bakes no opacity micromap from it, and a [MultiMesh] that it merges with this surface is merged again every frame, so that the attributes written on the GPU are seen.
 			</description>
 		</method>
 		<method name="mesh_surface_get_blend_shape_arrays" qualifiers="const">
@@ -2781,6 +2782,7 @@
 				Returns the [RenderingDevice] [RID] handle of the index buffer of the given mesh surface. The returned [RID] can be used like any other buffer on the [RenderingDevice], so the indices can be read or written from a compute shader without a CPU round-trip.
 				To bind the buffer as a storage buffer in compute, the surface must have been created with the [constant ARRAY_FLAG_USE_STORAGE_BUFFER] flag set in its format.
 				Returns an invalid [RID] if the surface is not indexed or if the rendering backend does not expose [RenderingDevice] [RID]s (such as the OpenGL backend).
+				[b]Note:[/b] Once this method has been called for a surface, the path tracer rebuilds the surface's acceleration structure every frame it is traced and bakes no opacity micromap from it, so that the indices written on the GPU are seen.
 			</description>
 		</method>
 		<method name="mesh_surface_get_material" qualifiers="const">
@@ -2809,6 +2811,7 @@
 				Returns the [RenderingDevice] [RID] handle of the vertex buffer of the given mesh surface (Vertex, Normal, Tangent). The returned [RID] can be used like any other buffer on the [RenderingDevice], so the surface vertices can be read or written from a compute shader without a CPU round-trip. This is the [Mesh] equivalent of [method multimesh_get_buffer_rd_rid] and is intended for GPU-driven mesh workflows (procedural meshes, ribbon trails, cloth, hair, grass) implemented from a [GDExtension].
 				To bind the buffer as a storage buffer in compute, the surface must have been created with the [constant ARRAY_FLAG_USE_STORAGE_BUFFER] flag set in its format.
 				Returns an invalid [RID] if the surface has no vertex buffer or if the rendering backend does not expose [RenderingDevice] [RID]s (such as the OpenGL backend).
+				[b]Note:[/b] Once this method has been called for a surface, the path tracer rebuilds the surface's acceleration structure every frame it is traced and bakes no opacity micromap from it, so that the vertices written on the GPU are seen.
 			</description>
 		</method>
 		<method name="mesh_surface_remove">
@@ -2915,6 +2918,7 @@
 			<param index="0" name="multimesh" type="RID" />
 			<description>
 				Returns the [RenderingDevice] [RID] handle of the [MultiMesh], which can be used as any other buffer on the Rendering Device.
+				[b]Note:[/b] Once this method has been called for a [MultiMesh], the path tracer reads its instances on the GPU every frame (merging the [MultiMesh] again every frame where it merges it), so that the instances written on the GPU are seen.
 			</description>
 		</method>
 		<method name="multimesh_get_command_buffer_rd_rid" qualifiers="const">

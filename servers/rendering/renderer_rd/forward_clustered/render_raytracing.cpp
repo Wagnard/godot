@@ -1182,6 +1182,13 @@ void RenderRaytracing::prepare_frame() {
 // Surface processing
 // ---------------------------------------------------------------------------
 
+// The positions or indices of a surface the game may write on the GPU (RendererRD::MeshStorage::RTGpuWritten), which its
+// rt_invalidation_counter never sees: anything built from them is built again every frame it is traced.
+static bool _rt_gpu_written_geometry(void *p_mesh_surface) {
+	return RendererRD::MeshStorage::get_singleton()->mesh_surface_get_rt_gpu_written(p_mesh_surface) &
+			(RendererRD::MeshStorage::RT_GPU_WRITTEN_VERTEX | RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX);
+}
+
 RTSurfaceData *RenderRaytracing::process_surface(
 		const void *p_surf,
 		void *p_mesh_surface,
@@ -1207,9 +1214,19 @@ RTSurfaceData *RenderRaytracing::process_surface(
 			entry->cached_rid_version != mesh_version ||
 			entry->cached_counter != p_surface_invalidation_counter ||
 			(p_no_duplicate_any_hit && !entry->ptr->no_duplicate_any_hit);
+	// Positions or indices the game may write on the GPU through the RIDs it was handed
+	// (RenderingServer.mesh_surface_get_vertex_buffer_rd_rid(), mesh_surface_get_index_buffer_rd_rid()), which no counter
+	// sees: the BLAS is built again, in place, once a frame, as engines do for a geometry declared dynamic (Unity's
+	// RayTracingMode.DynamicGeometry, Unreal's ERayTracingPrimitiveFlags::Dynamic). A build, not a refit: the game may
+	// rewrite the triangles, and NVIDIA's RTX best practices ask for builds after unpredictable deformations (fast build).
+	const bool gpu_written = _rt_gpu_written_geometry(p_mesh_surface);
 
 	if (!needs_refresh && entry->ptr->blas.is_valid()) {
 		cache_hits++;
+		if (gpu_written && entry->last_used_frame != current_frame) {
+			r_dirty_blas_list.push_back(entry->ptr->blas);
+			render_info_counters.dynamic_updated++;
+		}
 		entry->last_used_frame = current_frame;
 		return entry->ptr;
 	}
@@ -1233,7 +1250,7 @@ RTSurfaceData *RenderRaytracing::process_surface(
 	// Kept once set: the BLAS is shared by every instance of the mesh surface, transparent shadow casters or not.
 	surf_data->no_duplicate_any_hit = surf_data->no_duplicate_any_hit || p_no_duplicate_any_hit;
 
-	_populate_surface_blas(p_mesh_surface, RID(), false, false, false, cache_key, surf_data, r_dirty_blas_list);
+	_populate_surface_blas(p_mesh_surface, RID(), false, gpu_written, false, cache_key, surf_data, r_dirty_blas_list);
 
 	surf->cached_final_transform_valid = false;
 
@@ -1294,7 +1311,8 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 	bool layout_changed = entry.cached_vertex_count != vertex_count || entry.cached_full_size != full_size;
 	bool data_changed = layout_changed ||
 			entry.cached_change_stamp != p_source.change_stamp ||
-			entry.cached_buffer_id != buffer_id;
+			entry.cached_buffer_id != buffer_id ||
+			(p_source.rebuild_every_frame && entry.updated_frame != current_frame);
 	// The BLAS is built over the mesh's own index buffer: RenderingDevice frees it with that buffer (a surface of the mesh
 	// replaced, or freed with its mesh). A dead BLAS is neither refit nor traced, nor freed again, but built again.
 	if (entry.ptr && entry.ptr->blas.is_valid() && !rd->acceleration_structure_is_valid(entry.ptr->blas)) {
@@ -2194,8 +2212,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// moves the geometry too.
 			const uint32_t instance_uniforms_hash = _rt_vertex_uniforms_hash(entry->vertex_uniforms, inst->shader_uniforms_offset, material_counter, cse);
 			const bool first = entry->displaced_frame == 0;
-			// A skinned surface follows its skinning (its deformed buffer is vertex()'s input).
-			const uint64_t deformation = skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : 0;
+			// A skinned surface follows its skinning (its deformed buffer is vertex()'s input); a surface whose positions or
+			// triangles the game may write on the GPU (_rt_gpu_written_geometry()) is evaluated again every frame, and built.
+			const bool gpu_written = !skinned && _rt_gpu_written_geometry(mesh_surface);
+			const uint64_t deformation = skinned ? mesh_storage->mesh_instance_get_last_change(inst->mesh_instance, surf->surface_index) : (gpu_written ? current_frame : 0);
 			// rt_vertex_frozen: only what changes the surface or its shader evaluates it again.
 			bool reshaped = first || entry->displaced_slot != mat_data->rt_sbt_offset;
 			// The instance moved (Terrain3D's clipmap and a sea that follow the camera: vertex() reads the world position):
@@ -2263,7 +2283,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 				entry->displaced_inactive_unknown = true;
 			}
 			const bool has_inactive = entry->displaced_inactive_unknown || int32_t(entry->displaced_inactive_until - current_frame) > 0;
-			const bool rebuild_only = !displaced_refit || blas_update == RSE::RT_BLAS_UPDATE_REBUILD || has_inactive;
+			const bool rebuild_only = !displaced_refit || blas_update == RSE::RT_BLAS_UPDATE_REBUILD || has_inactive || gpu_written;
 			const bool rebuild = required_rebuild || rebuild_only || periodic_rebuild;
 			entry->displaced_frame = current_frame;
 			entry->displaced_rebuild = evaluate && rebuild;
@@ -2747,6 +2767,12 @@ RTOmmEntry *RenderRaytracing::_omm_entry(void *p_mesh_surface, RID p_mesh, uint3
 	// A cut-out reading a texture whose writes the engine does not see (a ViewportTexture, a Texture2DRD): nothing baked
 	// from it stays true, the any-hit decides.
 	if (p_mat_data->omm_alpha_untracked) {
+		return nullptr;
+	}
+	// Nor from a surface whose UVs, colors, positions or triangles the game may write on the GPU (RenderingServer's
+	// mesh_surface_get_*_buffer_rd_rid(), RendererRD::MeshStorage::RTGpuWritten): a micromap is baked once, per triangle,
+	// from them, and its static BLAS built once.
+	if (RendererRD::MeshStorage::get_singleton()->mesh_surface_get_rt_gpu_written(p_mesh_surface)) {
 		return nullptr;
 	}
 
@@ -4905,7 +4931,15 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	// we'd re-merge + refit every frame even for fully-static MultiMeshes, which
 	// is significant wasted compute for high-instance-count crowds/foliage.
 	const uint64_t mm_last_change = mesh_storage->multimesh_get_last_change(p_mm_rid);
-	const bool transforms_changed = (entry.cached_mm_last_change != mm_last_change);
+	// The instances (RenderingServer.multimesh_get_buffer_rd_rid()) or the mesh's vertices, attributes or triangles
+	// (mesh_surface_get_*_buffer_rd_rid()) the game may write on the GPU, which no version sees: merged again every frame, as
+	// engines update a geometry declared dynamic (Unity's RayTracingMode.DynamicGeometry). Rewritten triangles are built again.
+	const uint32_t surface_gpu_written = mesh_storage->mesh_surface_get_rt_gpu_written(p_mesh_surface);
+	const bool gpu_written = surface_gpu_written || mesh_storage->multimesh_is_rt_gpu_written(p_mm_rid);
+	if (surface_gpu_written & RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX) {
+		p_rebuild_only = true;
+	}
+	const bool transforms_changed = gpu_written || entry.cached_mm_last_change != mm_last_change;
 
 	bool structure_changed = (entry.last_mm_count != p_mm_count ||
 			entry.last_surface_counter != p_surface_counter ||
@@ -6106,6 +6140,13 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					// One TLAS instance per instance, without writing them on the GPU, needs the instances on the CPU. A copy
 					// of the buffer that waited for the GPU stalled the frame for every new MultiMesh (foliage streamed in as
 					// the camera moves): the copy is asynchronous, and the MultiMesh traced once it is there.
+					if (mesh_storage->multimesh_is_rt_gpu_written(mm_rid)) {
+						// Instances the game may write on the GPU (multimesh_get_buffer_rd_rid()): a copy on the CPU would keep
+						// the old ones. Left out, as GPU particles are without the standard instance layout (pt_traces_particles()).
+						WARN_PRINT_ONCE("Path tracing: a MultiMesh whose buffer RID was handed out (multimesh_get_buffer_rd_rid()) is not traced on this device: it lacks the GPU TLAS expansion and the MultiMesh is too large to merge.");
+						mm_surf = mm_surf->next;
+						continue;
+					}
 					if (!mesh_storage->multimesh_get_local_data_ptr_async(mm_rid)) {
 						mm_surf = mm_surf->next;
 						continue;
@@ -6364,6 +6405,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					src.surface_counter = surface_counter;
 					src.defer_update = !turns.turn(inst->transformed_aabb, mi_index) || (displaced && displaced->budget_held_frame == current_frame);
 					src.rebuild_only = _rt_blas_update(inst, surf->shader) == RSE::RT_BLAS_UPDATE_REBUILD;
+					// Built over the mesh's own indices, which the game may rewrite on the GPU: an update keeps the triangles
+					// it was built with. Its positions come from the skinning, which reads the mesh's when raster's does.
+					src.rebuild_every_frame = mesh_storage->mesh_surface_get_rt_gpu_written(mesh_surface) & RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX;
+					src.force_rebuild = src.rebuild_every_frame;
 					src.no_duplicate_any_hit = transparent_shadow;
 					src.omm_micromap = omm ? omm->micromap : RID();
 					src.omm_level = omm ? omm->level : 0;

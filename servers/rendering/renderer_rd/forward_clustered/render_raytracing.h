@@ -672,6 +672,7 @@ struct RTDeformedGeometrySource {
 	uint32_t surface_counter = 0; ///< Changes when the underlying mesh surface changes.
 	bool force_rebuild = false; ///< Rebuild instead of refitting when the data changed.
 	bool rebuild_only = false; ///< RT_BLAS_UPDATE_REBUILD: as force_rebuild, the update still waiting for its turn (defer_update).
+	bool rebuild_every_frame = false; ///< Indices the game may write on the GPU (RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX): built once a frame.
 	uint32_t prev_offset = UINT32_MAX; ///< When set and the data changed: previous positions read from `prev_vb` there.
 	bool defer_update = false; ///< A change of `current_vb` waits for a later frame (out of view and far): the BLAS keeps the positions it has.
 	bool no_duplicate_any_hit = false; ///< The BLAS needs RTSurfaceData::no_duplicate_any_hit (kept once built with it).
