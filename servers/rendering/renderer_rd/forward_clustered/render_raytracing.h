@@ -1492,6 +1492,9 @@ private:
 	HashMap<RTOmmKey, RTOmmKey, RTOmmKey> omm_current_keys;
 	// The entries whose bake is under way, oldest first (_omm_dispatch_bakes()).
 	LocalVector<RTOmmKey> omm_bake_queue;
+	// What is left of the frame's bake budget, shared by the views that build a TLAS in it (_omm_dispatch_bakes()).
+	uint64_t omm_bake_budget_left = 0;
+	uint32_t omm_bake_budget_frame = UINT32_MAX;
 	// The estimates on their way back: serial -> key.
 	HashMap<uint64_t, RTOmmKey> omm_estimates_pending;
 	uint64_t omm_bake_serial = 0;

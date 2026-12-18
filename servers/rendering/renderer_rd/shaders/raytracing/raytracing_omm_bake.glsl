@@ -98,6 +98,8 @@ layout(push_constant, std430) uniform Params {
 	uint never; // Always 0: keeps every binding statically used, so all slots share the set layouts.
 	uint first; // The dispatch's first triangle (estimate) or micro-triangle (bake).
 	uint estimate; // 1: one thread per triangle estimates its bake's samples (omm_cost); 0: one per micro-triangle bakes.
+	uint count; // The dispatch's threads: _rt_dispatch_linear()'s last row of groups runs whole, past them.
+	uint pad[3];
 }
 params;
 
@@ -516,7 +518,8 @@ void main() {
 		omm_cost.v[0] = floatBitsToUint(value);
 	}
 
-	if (triangle >= job.triangle_count) {
+	// Past the dispatch's share (the next frames' work: the budget, _omm_dispatch_bakes()), or past the surface.
+	if (thread >= params.count || triangle >= job.triangle_count) {
 		return;
 	}
 

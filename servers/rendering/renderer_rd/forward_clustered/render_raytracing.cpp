@@ -2984,7 +2984,14 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 	static constexpr uint64_t RT_OMM_BAKE_BUDGET = uint64_t(64) << 20;
 	// The estimate pass: vertex() at a triangle's corners and one evaluation, counted as this many evaluations.
 	static constexpr uint64_t RT_OMM_ESTIMATE_COST = 16;
-	uint64_t budget = RT_OMM_BAKE_BUDGET;
+	// One budget per frame, whatever the number of path traced views: build_tlas() runs for each.
+	if (omm_bake_budget_frame != current_frame) {
+		omm_bake_budget_frame = current_frame;
+		omm_bake_budget_left = RT_OMM_BAKE_BUDGET;
+	} else if (omm_bake_budget_left == 0) {
+		return;
+	}
+	uint64_t budget = omm_bake_budget_left;
 
 	struct Work {
 		RTOmmKey key;
@@ -3054,6 +3061,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 		}
 	}
 	omm_bake_queue = remaining;
+	omm_bake_budget_left = budget;
 	if (work.is_empty()) {
 		return;
 	}
@@ -3108,7 +3116,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
 		job_sets.push_back(job_set);
 
-		const uint32_t push_constant[4] = { i, 0, w.first, w.estimate ? 1u : 0u };
+		const uint32_t push_constant[8] = { i, 0, w.first, w.estimate ? 1u : 0u, w.count, 0, 0, 0 };
 		rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
 		_rt_dispatch_linear(rd, compute_list, w.count);
 	}
@@ -5021,7 +5029,11 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		entry.blas_built_once = false;
 	}
 	if (omm_index_stale) {
-		const bool use_16bit = prim_count <= 65536;
+		// The top values of a 16-bit index are special indices, not entries: -1 to -4 (fully transparent, fully opaque,
+		// unknown transparent, unknown opaque: D3D12_RAYTRACING_OPACITY_MICROMAP_SPECIAL_INDEX, Vulkan's
+		// VkOpacityMicromapSpecialIndexEXT) and -5 (VK_NV_cluster_acceleration_structure's
+		// VK_OPACITY_MICROMAP_SPECIAL_INDEX_CLUSTER_GEOMETRY_DISABLE_OPACITY_MICROMAP_NV). Entries 0 to 0xFFFA only.
+		const bool use_16bit = prim_count <= 0xFFFBu;
 		Vector<uint8_t> omm_indices;
 		omm_indices.resize(STEPIFY(cap_triangles * (use_16bit ? 2u : 4u), 4u));
 		uint32_t entry_index = 0;
