@@ -221,8 +221,13 @@ void main() {
 	current = current * aabb;
 	previous = previous * aabb;
 #else
-	mat4 current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride) * aabb;
-	mat4 previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * multimesh_transform(mm, (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride) * aabb;
+	// Past the indirect count, nothing of the instance is read.
+	mat4 current = mat4(0.0);
+	mat4 previous = mat4(0.0);
+	if (!dead) {
+		current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride) * aabb;
+		previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * multimesh_transform(mm, (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride) * aabb;
+	}
 #endif
 	if (dead) {
 		// An inactive instance: "one whose acceleration structure reference is 0" (Vulkan, Inactive Primitives and
@@ -246,6 +251,9 @@ void main() {
 		instances[instance_word + 13u] = jobs[j].instance_tail.y;
 		instances[instance_word + 14u] = 0u;
 		instances[instance_word + 15u] = 0u;
+		// Its records are never read: an inactive instance is never hit, and the geometry, material and motion records
+		// are only read at a hit's custom index (Vulkan / DXR, Inactive Primitives and Instances).
+		return;
 	} else {
 		instances[instance_word + 12u] = (jobs[j].instance_tail.x & 0xFF000000u) | (slot & 0x00FFFFFFu);
 		instances[instance_word + 13u] = jobs[j].instance_tail.y;
