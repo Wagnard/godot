@@ -1115,7 +1115,8 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 #endif
 
 #ifdef RT_SHADOW_HIT_GROUP
-// The shadow ray type's closest hit (SceneShaderRaytracing::hit_sbt_records_per_slot(), with hit group 0's any-hit): the
+// The shadow ray type's closest hit (SceneShaderRaytracing::hit_sbt_records_per_slot(), with hit group 0's any-hit or a
+// cut-out's own): the
 // hit's distance, for the rays that ask for the nearest occluder (nrd_sigma_occluder_distance()); the shadow rays skip it
 // (gl_RayFlagsSkipClosestHitShaderEXT). A motion ray (rt_motion_trace(), traced without SER) also gets the hit's geometry
 // index and motion (rt_point_motion()). The motion rays cull back faces, as the camera's and the reflections' rays

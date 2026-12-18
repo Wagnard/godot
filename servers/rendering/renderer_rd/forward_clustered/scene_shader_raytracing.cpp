@@ -519,11 +519,13 @@ struct SceneShaderRaytracing::PipelineBuildTask {
 	// new_slot_groups the bundle's next PipelineBundle::slot_groups.
 	RID base_pipeline;
 	LocalVector<uint32_t> base_slot_groups;
+	LocalVector<uint32_t> base_slot_shadow_groups; // PipelineBundle::slot_shadow_groups of base_pipeline.
 	uint32_t base_group_count = 0;
 	uint32_t base_empty_group = 0;
 	uint32_t base_sbt_capacity = 0;
 	bool incremental = false;
 	LocalVector<uint32_t> new_slot_groups;
+	LocalVector<uint32_t> new_slot_shadow_groups; // The bundle's next PipelineBundle::slot_shadow_groups.
 	uint32_t new_group_count = 0;
 
 	SafeFlag abort_requested;
@@ -1618,7 +1620,8 @@ bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, 
 	// The shadow hit group's closest hit (hit_sbt_records_per_slot()): a program of its own, as a custom hit group's, its
 	// ray generation and miss the layout stub. It keeps hit group 0's any-hit stage, as a custom hit group's program does:
 	// its declarations are part of the program's uniform set formats, which must be the pipeline's
-	// (raytracing_pipeline_create(), "All shaders must have compatible layouts"). The hit group takes the base's any-hit.
+	// (raytracing_pipeline_create(), "All shaders must have compatible layouts"). The hit group takes the base's any-hit,
+	// or a cut-out's own (_shadow_hit_group()).
 	r_ctx.shadow_hit_group_sources.clear();
 	r_ctx.shadow_hit_group_key = String();
 	if (hit_sbt_records_per_slot(p_rt_flags) > 1) {
@@ -2141,11 +2144,15 @@ const SceneShaderRaytracing::PipelineBundle &SceneShaderRaytracing::ensure_pipel
 // Minimal HG0 + empty sentinel pipeline/SBT for first use of a variant.
 
 // The shadow ray type's hit group (hit_sbt_records_per_slot()): its own closest hit, which writes the hit's distance only,
-// and hit group 0's any-hit, the generic alpha test.
-static RD::HitGroup _shadow_hit_group(RID p_shadow_shader, RID p_base_shader, const Vector<RD::PipelineSpecializationConstant> &p_spec_constants) {
+// and an any-hit.
+// p_any_hit_shader: the program whose any-hit stage it takes, the base's (generic), or a cut-out's own hit group's
+// (SceneShaderRaytracing::_material_shadow_any_hit()): the same any-hit stage as its material hit group, already compiled,
+// with the shadow closest hit: the material's own cut-out decides what occludes, as Cycles evaluates an occluder's own
+// shader for its shadow rays (kernel/integrator/shade_shadow.h).
+static RD::HitGroup _shadow_hit_group(RID p_shadow_shader, RID p_any_hit_shader, const Vector<RD::PipelineSpecializationConstant> &p_spec_constants) {
 	RD::HitGroup hg;
 	hg.closest_hit_shader = { p_shadow_shader, p_spec_constants };
-	hg.any_hit_shader = { p_base_shader, p_spec_constants };
+	hg.any_hit_shader = { p_any_hit_shader, p_spec_constants };
 	return hg;
 }
 
@@ -2196,7 +2203,7 @@ RID SceneShaderRaytracing::_create_initial_pipeline(RID p_base_shader, uint32_t 
 	return new_pipeline;
 }
 
-void SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group) const {
+void SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups) const {
 	const uint32_t per_slot = hit_sbt_records_per_slot(p_rt_flags);
 	if (per_slot == 1) {
 		RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, p_slot_groups);
@@ -2205,16 +2212,19 @@ void SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTa
 	// The variants with a shadow ray type: each slot's hit group, then the one that ray type takes. That is the shadow hit
 	// group for a triangle slot: hit group 0's any-hit, the generic alpha test (and, with transparent shadows, the generic
 	// transmittance filter) on the material's albedo, the test the shadow ray queries ran before, and a closest hit that
-	// only gives the hit's distance. A procedural slot keeps its own hit group: an AABB needs its intersection shader, which
-	// a triangle hit group has not (DXR spec, "Hit groups": the hit group type must match the geometry). A slot with no
-	// hit group in the pipeline keeps the empty one (no instance points to it).
+	// only gives the hit's distance (p_shadow_group). A procedural slot keeps its own hit group: an AABB needs its
+	// intersection shader, which a triangle hit group has not (DXR spec, "Hit groups": the hit group type must match the
+	// geometry). A slot with no hit group in the pipeline keeps the empty one (no instance points to it). A cut-out with an
+	// any-hit of its own has a shadow hit group of its own where the variant runs it (_material_shadow_any_hit():
+	// p_slot_shadow_groups).
 	thread_local LocalVector<uint32_t> records;
 	records.resize(p_slot_groups.size() * per_slot);
 	for (uint32_t i = 0; i < p_slot_groups.size(); i++) {
 		const uint32_t group = p_slot_groups[i];
 		const bool own_shadow_group = group == p_empty_group || (i < hit_group_slots.size() && hit_group_slots[i].entry.is_procedural);
+		const uint32_t slot_shadow_group = i < p_slot_shadow_groups.size() ? p_slot_shadow_groups[i] : UINT32_MAX;
 		records[i * per_slot] = group;
-		records[i * per_slot + 1] = own_shadow_group ? group : p_shadow_group;
+		records[i * per_slot + 1] = own_shadow_group ? group : (slot_shadow_group != UINT32_MAX ? slot_shadow_group : p_shadow_group);
 	}
 	RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, records);
 }
@@ -2260,6 +2270,7 @@ bool SceneShaderRaytracing::_install_initial_pipeline(uint32_t p_rt_flags, Pipel
 	r_bundle.live_ready_mask.push_back(true);
 	r_bundle.slot_groups.clear();
 	r_bundle.slot_groups.push_back(0);
+	r_bundle.slot_shadow_groups.clear(); // Hit group 0 is the generic test itself: the shared shadow hit group.
 	r_bundle.pipeline_group_count = HIT_GROUP_COUNT;
 	r_bundle.empty_group = 1;
 	return true;
@@ -2283,6 +2294,7 @@ SceneShaderRaytracing::PipelineBuildTask *SceneShaderRaytracing::_make_pipeline_
 	task->base_shadow_group = p_bundle.shadow_group;
 	task->base_pipeline = p_bundle.pipeline;
 	task->base_slot_groups = p_bundle.slot_groups;
+	task->base_slot_shadow_groups = p_bundle.slot_shadow_groups;
 	task->base_group_count = p_bundle.pipeline_group_count;
 	task->base_empty_group = p_bundle.empty_group;
 	task->base_sbt_capacity = p_bundle.hit_sbt_capacity;
@@ -2676,6 +2688,15 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	// The hit groups compiled now added to the bundle's pipeline when the driver allows it: the driver compiles them
 	// alone instead of the whole pipeline again (seconds that grew with every material). Each new slot's SBT record then
 	// points to the group appended for it; a slot still pending to the empty group.
+	// A cut-out with its own any-hit gets a shadow hit group of its own where the variant's shadow ray type runs it
+	// (_material_shadow_any_hit()): the same any-hit stage, no shader compile of its own (RD dedups the stage). The driver
+	// compiles it again where each hit group is a collection (D3D12) or a library (Vulkan's added hit groups), once in
+	// Vulkan's full build (one library): RTX 5070, +0.1 to +0.6 s for 32 cut-outs, in the background.
+	const bool material_shadows = _material_shadow_any_hit(p_task->rt_flags) && p_task->shadow_shader.is_valid();
+	auto own_shadow_group = [&](uint32_t p_slot) {
+		const PipelineBuildTask::SlotInput &si = p_task->slots[p_slot];
+		return material_shadows && si.uses_alpha_clip && !si.is_procedural;
+	};
 	if (p_task->base_pipeline.is_valid() && RD::get_singleton()->raytracing_pipeline_can_add_hit_groups(p_task->base_pipeline)) {
 		// Within the SBT range the bundle has: beyond it, a full build makes a larger one.
 		bool mapped = p_task->base_slot_groups.size() <= n && n <= p_task->base_sbt_capacity;
@@ -2684,8 +2705,12 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 		for (uint32_t i = p_task->base_slot_groups.size(); i < n; i++) {
 			p_task->new_slot_groups[i] = p_task->base_empty_group;
 		}
+		p_task->new_slot_shadow_groups.resize(n);
+		for (uint32_t i = 0; i < n; i++) {
+			p_task->new_slot_shadow_groups[i] = i < p_task->base_slot_shadow_groups.size() ? p_task->base_slot_shadow_groups[i] : UINT32_MAX;
+		}
 		LocalVector<RD::HitGroup> added;
-		LocalVector<uint32_t> added_slots;
+		LocalVector<uint32_t> added_slots; // Parallel to added: the slot of a material hit group, UINT32_MAX after its shadow one.
 		for (uint32_t i = 1; i < n && mapped; i++) {
 			const PipelineBuildTask::SlotInput &si = p_task->slots[i];
 			if (si.existing_per_hg_shader.is_valid()) {
@@ -2707,6 +2732,10 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 			}
 			added.push_back(hg);
 			added_slots.push_back(i);
+			if (own_shadow_group(i)) {
+				added.push_back(_shadow_hit_group(p_task->shadow_shader, p_task->new_per_hg_shaders[i], p_task->spec_constants));
+				added_slots.push_back(UINT32_MAX);
+			}
 		}
 		if (mapped) {
 			const uint64_t pipeline_begin = OS::get_singleton()->get_ticks_usec();
@@ -2716,6 +2745,10 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 			}
 			if (new_pipeline.is_valid()) {
 				for (uint32_t j = 0; j < added_slots.size(); j++) {
+					if (added_slots[j] == UINT32_MAX) {
+						p_task->new_slot_shadow_groups[added_slots[j - 1]] = p_task->base_group_count + j;
+						continue;
+					}
 					p_task->new_slot_groups[added_slots[j]] = p_task->base_group_count + j;
 				}
 				p_task->new_group_count = p_task->base_group_count + added.size();
@@ -2763,6 +2796,16 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	if (p_task->shadow_shader.is_valid()) {
 		hit_groups.push_back(_shadow_hit_group(p_task->shadow_shader, p_task->base_shader, p_task->spec_constants));
 	}
+	// [n + 2...] the cut-outs' own shadow hit groups (_material_shadow_any_hit()), in slot order.
+	p_task->new_slot_shadow_groups.resize(n);
+	for (uint32_t i = 0; i < n; i++) {
+		p_task->new_slot_shadow_groups[i] = UINT32_MAX;
+		if (i > 0 && own_shadow_group(i) && p_task->new_ready_mask[i] && p_task->new_per_hg_shaders[i].is_valid()) {
+			p_task->new_slot_shadow_groups[i] = hit_groups.size();
+			hit_groups.push_back(_shadow_hit_group(p_task->shadow_shader, p_task->new_per_hg_shaders[i], p_task->spec_constants));
+		}
+	}
+	p_task->new_group_count = hit_groups.size();
 
 	const uint64_t pipeline_begin = OS::get_singleton()->get_ticks_usec();
 	const LocalVector<RD::PipelineShader> raygens = _raygen_shaders(p_task->base_shader, p_task->front_layer_shader, p_task->spec_constants);
@@ -2839,8 +2882,10 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 			pipeline_swap_count++;
 		}
 		// The shadow hit group stays where the base pipeline has it: added hit groups come after its groups.
-		_hit_sbt_write(bundle.hit_sbt, bundle.hit_sbt_range, p_task->rt_flags, { p_task->new_slot_groups.ptr(), (uint64_t)p_task->new_slot_groups.size() }, bundle.empty_group, p_task->base_shadow_group);
+		_hit_sbt_write(bundle.hit_sbt, bundle.hit_sbt_range, p_task->rt_flags, { p_task->new_slot_groups.ptr(), (uint64_t)p_task->new_slot_groups.size() }, bundle.empty_group, p_task->base_shadow_group,
+				{ p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() });
 		bundle.slot_groups = p_task->new_slot_groups;
+		bundle.slot_shadow_groups = p_task->new_slot_shadow_groups;
 		bundle.live_hg_count = n;
 		bundle.live_ready_mask = p_task->new_ready_mask;
 		return;
@@ -2873,7 +2918,7 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 		indices[i] = (i < n) ? i : n;
 	}
 	const bool shadow_ray_type = p_task->shadow_shader.is_valid();
-	_hit_sbt_write(new_sbt, sbt_range, p_task->rt_flags, indices, n, n + 1);
+	_hit_sbt_write(new_sbt, sbt_range, p_task->rt_flags, indices, n, n + 1, { p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() });
 
 	if (bundle.hit_sbt.is_valid()) {
 		RD::get_singleton()->free_rid(bundle.hit_sbt);
@@ -2893,9 +2938,10 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 	for (uint32_t i = 0; i < n; i++) {
 		bundle.slot_groups[i] = i;
 	}
-	bundle.pipeline_group_count = n + 1 + (shadow_ray_type ? 1 : 0);
+	bundle.pipeline_group_count = p_task->new_group_count; // n + 1 + the shadow hit groups (_build_pipeline_worker()).
 	bundle.empty_group = n;
 	bundle.shadow_group = shadow_ray_type ? n + 1 : 0;
+	bundle.slot_shadow_groups = p_task->new_slot_shadow_groups;
 	pipeline_swap_count++;
 }
 

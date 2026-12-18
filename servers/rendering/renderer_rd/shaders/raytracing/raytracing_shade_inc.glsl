@@ -184,7 +184,7 @@ void rt_primary_outputs_store(ivec2 p_pixel) {
 /// hit along it, no TerminateOnFirstHit (DXR "Ray flags": with ACCEPT_FIRST_HIT_AND_END_SEARCH "the hit returned may not
 /// be the closest"; PT-RR-SPEC-HITDIST-NEAREST-FIXES).
 /// - Pipeline ray: the shadow ray type (RT_SHADOW_RAY_TYPE), whose any-hit is the generic alpha test, the test
-///   ray_query_alpha_test() ran.
+///   ray_query_alpha_test() ran, or, outside use_simple_shadows, a cut-out's own any-hit (PT-SHADOW-HIT-GROUPS).
 /// - Before PT-RR-RAYQUERIES-PIPELINE-FIXES these were inline ray queries next to the raygen's TraceRay calls, the shape
 ///   Intel's D3D12 driver miscompiled for the shadows (PT-FAST-SHADOWS-SBT-FIXES). Intel: "DXR 1.0 with hit shaders is
 ///   recommended where possible".
@@ -200,8 +200,9 @@ bool rt_specular_trace(vec3 p_origin, vec3 p_dir, bool p_motion, out float r_t, 
 	r_t = 10000.0;
 	r_motion = vec3(0.0);
 #ifdef USE_SER
-	// No payload write first: the generic any-hit reads it only for the shadow rays' transparent copies, which this mask
-	// leaves out (PT-VK-SER-PAYLOAD-WA.md: NVIDIA's Vulkan driver can hand the raygen's own payload writes back).
+	// No payload write first: the any-hits (generic or a cut-out's own) read it only for the shadow rays' transparent
+	// copies, which this mask leaves out (PT-VK-SER-PAYLOAD-WA.md: NVIDIA's Vulkan driver can hand the raygen's own
+	// payload writes back).
 	hitObjectEXT hit_object;
 	hitObjectTraceRayEXT(hit_object, tlas, RT_RAY_FLAGS, RT_MASK_BOUNCE, RT_SHADOW_RAY_TYPE, 0, 0, p_origin, 0.001, p_dir, 10000.0, 0);
 	if (!hitObjectIsHitEXT(hit_object)) {

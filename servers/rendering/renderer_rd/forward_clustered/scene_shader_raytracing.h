@@ -550,6 +550,10 @@ public:
 		// sentinel in a full build, after the initial pipeline's first two in the initial one).
 		RID shadow_hit_group_shader;
 		uint32_t shadow_group = 0;
+		// Parallel to slot_groups: the pipeline's hit group behind record 2s + 1 of a triangle slot whose cut-out has an
+		// any-hit of its own (_material_shadow_any_hit()), that any-hit with the shadow closest hit; UINT32_MAX for the
+		// others, which take shadow_group.
+		LocalVector<uint32_t> slot_shadow_groups;
 		// The front layer pass's program (has_front_layer_pass()): its ray generation stage, its other stages those of a
 		// custom hit group's binary (the layout). Null in the peeling variant.
 		RID front_layer_shader;
@@ -647,7 +651,9 @@ public:
 	// geometry of a BLAS takes its instance's records). Every variant has a second record per slot, the shadow ray type
 	// (RT_SHADOW_RAY_TYPE, raytracing_lights_inc.glsl): the shadow hit group (PipelineBundle::shadow_group), a closest hit
 	// that writes the hit's distance (and a motion ray's motion) and hit group 0's any-hit, the generic alpha test, instead
-	// of the material's own hit group; a procedural slot's own (an AABB needs its intersection shader). The ray types
+	// of the material's own hit group; a cut-out with an any-hit of its own, that any-hit with the same closest hit
+	// (PipelineBundle::slot_shadow_groups, _material_shadow_any_hit()); a procedural slot's own (an AABB needs its
+	// intersection shader). The ray types
 	// adjacent per instance, as the DXR spec lays them out. rendering/pathtracing/use_simple_shadows
 	// (RT_FLAG_RAY_QUERY_SHADOWS_ENABLED) traces its shadow rays with it; NRD (RT_FLAG_NRD_ENABLED) its occluder distances
 	// (nrd_sigma_occluder_distance()); Ray Reconstruction (RT_FLAG_DLSS_RR_ENABLED) its reflection rays
@@ -689,8 +695,16 @@ private:
 	// Its shader binding table, on the render thread; takes p_pipeline (freed on failure).
 	bool _install_initial_pipeline(uint32_t p_rt_flags, PipelineBundle &r_bundle, RID p_pipeline);
 	// Writes the hit SBT records of p_slot_groups (the pipeline's hit group behind each material slot) from record 0 of
-	// p_range, hit_sbt_records_per_slot() records per slot; p_shadow_group: the shadow hit group's index in the pipeline.
-	void _hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group) const;
+	// p_range, hit_sbt_records_per_slot() records per slot; p_shadow_group: the shadow hit group's index in the pipeline;
+	// p_slot_shadow_groups (PipelineBundle::slot_shadow_groups, may be shorter): a slot's own shadow hit group, UINT32_MAX
+	// where it takes p_shadow_group.
+	void _hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups = Span<uint32_t>()) const;
+	// Whether the shadow ray type of p_rt_flags runs a cut-out's own any-hit (a shadow hit group per such slot), rather than
+	// hit group 0's generic alpha test: every variant but rendering/pathtracing/use_simple_shadows', whose shadows trade the
+	// material's own cut-out for the generic test on purpose (PT-FAST-SHADOWS-SBT).
+	static bool _material_shadow_any_hit(uint32_t p_rt_flags) {
+		return !(p_rt_flags & RT_FLAG_RAY_QUERY_SHADOWS_ENABLED);
+	}
 	void _kick_rebuild_if_idle();
 	const PipelineBundle *_get_last_traced_bundle() const;
 	// Hit groups compiled or compiling whose slot is not live in p_bundle's pipeline yet.

@@ -350,7 +350,10 @@ uint rt_light_shadow_mask(RTLightData p_light, bool p_self_shadowing_receiver) {
 // records. That record holds the shadow hit group: hit group 0's any-hit, the generic alpha test (the material's albedo
 // alpha, as ray_query_alpha_test()) and, with transparent shadows, the generic transmittance filter, instead of the
 // material's own any-hit, and a closest hit that writes the hit's distance, and for a motion ray (rt_motion_trace()) the
-// hit's motion; a procedural slot's holds its own hit group, intersection shader included.
+// hit's motion; a procedural slot's holds its own hit group, intersection shader included. Outside use_simple_shadows, a
+// cut-out with an any-hit of its own (ALPHA_SCISSOR_THRESHOLD, ALPHA_HASH_SCALE) has that any-hit there instead, with the
+// same closest hit (SceneShaderRaytracing::PipelineBundle::slot_shadow_groups): its own cut-out decides what the nearest
+// occluder is (PT-SHADOW-HIT-GROUPS).
 // Through TraceRay, not inline ray queries in the ray generation shader: Intel's D3D12 driver gave non-finite pixels with
 // the queries next to the shader's TraceRay calls (INTEL-D3D12-SIMPLE-SHADOWS-DOTS-DIAG, PT-FAST-SHADOWS-SBT-FIXES).
 #define RT_SHADOW_RAY_TYPE 1
@@ -875,14 +878,15 @@ uint nrd_sigma_sun_index() {
 // The distance to the nearest opaque occluder along a ray toward a light, as NRD's README asks of SIGMA's input ("Distance
 // to occluder (SIGMA)": cast from the point toward the light, and "ACCEPT_FIRST_HIT_AND_END_SEARCH ray flag can't be used",
 // so the search runs to the nearest hit) and of the direct light signal's hit distance: no TerminateOnFirstHit. Through
-// the shadow ray type (RT_SHADOW_RAY_TYPE): cut-outs through the generic alpha test, procedural geometry through its own
-// hit group. With SER, the hit object's distance (hitObjectGetRayTMaxEXT(), no shader executed); without, the shadow hit
-// group's closest hit writes it into the payload, and the miss shader ends a shadow ray at once. 0 when nothing is hit.
+// the shadow ray type (RT_SHADOW_RAY_TYPE): cut-outs through the generic alpha test or their own any-hit, procedural
+// geometry through its own hit group. With SER, the hit object's distance (hitObjectGetRayTMaxEXT(), no shader
+// executed); without, the shadow hit group's closest hit writes it into the payload, and the miss shader ends a shadow
+// ray at once. 0 when nothing is hit.
 float nrd_sigma_occluder_distance(vec3 p_origin, vec3 p_direction, float p_max_dist RT_SHADOW_MASK_PARAM) {
 	if (!rt_ray_is_finite(p_origin, p_direction, p_max_dist) || !(p_max_dist > 0.002)) {
 		return 0.0; // Untraceable or empty (tmin 0.001 must not exceed tmax): an occluder at the point.
 	}
-	// A shadow ray for the miss shader and, with transparent shadows, for hit group 0's any-hit (the copies filter it, as
+	// A shadow ray for the miss shader and, with transparent shadows, for the any-hit (the copies filter it, as
 	// the shadow rays' own). With SER no miss runs and the payload is written only where the any-hit reads it, as
 	// lights_trace_shadow_ray_pipeline() / lights_trace_shadow_transmittance_pipeline() do (PT-VK-SER-PAYLOAD-WA: NVIDIA's
 	// Vulkan driver can hand the raygen's own payload writes back after a later call).
