@@ -277,8 +277,13 @@ void main() {
 	}
 
 	// Its motion, as raster's motion vectors see it (its previous transform equals the current one when it did not move).
-	if (jobs[j].first_motion == NO_MOTION) {
-		motion_indices[slot] = -1; // As the instances the CPU writes: the hits compute no motion (rt_geometry_has_motion()).
+	// A MultiMesh with no motion, or an instance of a moving one that stood still (its previous transform, made by the same
+	// arithmetic, is the current one bit for bit: units waiting while others walk), gets none: as the instances the CPU
+	// writes, the hits compute no object motion and read no motion transform (rt_geometry_has_motion()), where
+	// rt_point_motion() would have found 0 the long way.
+	const bool still = all(equal(current[0], previous[0])) && all(equal(current[1], previous[1])) && all(equal(current[2], previous[2])) && all(equal(current[3], previous[3]));
+	if (jobs[j].first_motion == NO_MOTION || still) {
+		motion_indices[slot] = -1;
 		return;
 	}
 	const uint motion = jobs[j].first_motion + index;

@@ -2771,8 +2771,8 @@ RTOmmEntry *RenderRaytracing::_omm_entry(void *p_mesh_surface, RID p_mesh, uint3
 	} else if (p_multimesh && (p_mat_data->data.flags & RT_MAT_FLAG_VERTEX_COLOR_ALBEDO)) {
 		return nullptr;
 	}
-	// A cut-out reading a texture whose writes the engine does not see (a ViewportTexture, a Texture2DRD): nothing baked
-	// from it stays true, the any-hit decides.
+	// A cut-out reading a texture whose writes the engine does not see (a ViewportTexture, a Texture2DRD, a texture the
+	// RenderingServer handed out: TextureStorage::_texture_handed_out()): nothing baked from it stays true, the any-hit decides.
 	if (p_mat_data->omm_alpha_untracked) {
 		return nullptr;
 	}
