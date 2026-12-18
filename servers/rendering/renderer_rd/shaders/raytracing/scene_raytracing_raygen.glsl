@@ -143,6 +143,11 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 // clang-format off
 #include "raytracing_environment_inc.glsl"
 #include "raytracing_motion_inc.glsl"
+layout(set = 0, binding = 54, rgba16f) uniform readonly image2D previous_emission;
+layout(set = 0, binding = 55, rgba16f) uniform writeonly image2D current_emission;
+#ifdef DLSS_RR_ENABLED
+vec3 diffuse_emission = vec3(0.0);
+#endif
 #include "raytracing_shade_inc.glsl"
 // clang-format on
 
@@ -811,6 +816,32 @@ void main() {
 #endif
 	}
 #else
+#ifdef DLSS_RR_ENABLED
+	// Reproject the first diffuse bounce's emission only. A single nearest sample avoids
+	// spreading a bright path onto neighboring receivers. Zero depth rejects the history.
+	ivec2 history_size = imageSize(current_emission);
+	if (history_size.x > 1) {
+		float depth = rt_primary_depth;
+#ifdef RT_TRANSPARENCY_PEELING
+		if (peel_first_t > 0.0) {
+			depth = 0.0;
+		}
+#endif
+		vec3 signal = clamp(diffuse_emission, vec3(0.0), max(final_radiance, vec3(0.0)));
+		vec2 prev_pixel = vec2(pixel) + 0.5 + rt_primary_velocity * vec2(history_size);
+		if (depth > 0.0 && all(greaterThanEqual(prev_pixel, vec2(0.0))) && all(lessThan(prev_pixel, vec2(history_size)))) {
+			vec4 previous = imageLoad(previous_emission, ivec2(prev_pixel));
+			vec3 relative = rt_camera_relative(origin.xyz, direction.xyz, opaque_t);
+			vec4 clip = prev_clip_from_camera_relative * vec4(relative + rt_primary_point_motion, 1.0);
+			if (clip.w > 0.0 && abs(previous.a * clip.w - clip.z) < 0.005 * clip.z) {
+				vec3 averaged = mix(previous.rgb, signal, 0.25);
+				final_radiance += averaged - signal;
+				signal = averaged;
+			}
+		}
+		imageStore(current_emission, ivec2(pixel), vec4(signal, depth));
+	}
+#endif
 	imageStore(image, ivec2(pixel), vec4(final_radiance, image_alpha));
 #endif
 

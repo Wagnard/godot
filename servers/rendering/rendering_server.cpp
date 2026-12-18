@@ -3924,6 +3924,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/pathtracing/specular_motion_vectors", false);
 	GLOBAL_DEF("rendering/pathtracing/transparent_shadows", true);
 	GLOBAL_DEF("rendering/pathtracing/trace_gpu_particles", true);
+	GLOBAL_DEF("rendering/pathtracing/emission_history", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/decals", PROPERTY_HINT_ENUM, "All Hits,Skip After Diffuse,Singular Only"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/max_transparency_layers", PROPERTY_HINT_RANGE, "0,64,1"), 0);
 	GLOBAL_DEF("rendering/pathtracing/shadow_groups", true);

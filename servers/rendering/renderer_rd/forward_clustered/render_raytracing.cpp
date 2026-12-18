@@ -8283,6 +8283,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 
 	// Binding 6: Raytracing params + the motion vectors' unjittered clip matrices (RaytracingParams,
 	// raytracing_common_inc.glsl).
+	bool single_sample_color = false;
 	{
 		struct {
 			//TODO: I see no reason why we need to pass this as a float array
@@ -8300,6 +8301,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VIS_MODE] = (float)env_storage->environment_get_pathtracing_debug_mode(env);
 			// Read by the shaders instead of specialization constants: changing them keeps the pipeline.
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = (float)MAX(1, env_storage->environment_get_pathtracing_samples_per_pixel(env));
+			single_sample_color = rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] == 1.0f && rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VIS_MODE] == 0.0f;
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = (float)CLAMP(env_storage->environment_get_pathtracing_max_bounces(env), 1, SceneShaderRaytracing::RT_MAX_BOUNCES);
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_DENOISER] = (float)(int)env_storage->environment_get_pathtracing_denoiser(env);
 		}
@@ -8459,6 +8461,38 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 	// The denoisers' images: every variant declares all of them (raytracing_common_inc.glsl), so that the variants share one
 	// layout and their hit groups; each binds its denoiser's, and a placeholder of the declared format where it writes none.
 	const bool rr_variant = p_rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED;
+	// The first diffuse bounce's emission, per view. Never read and write the same
+	// history image: reprojection can read another invocation's pixel.
+	const StringName &scope_emission = SNAME("rt_emission_history");
+	const bool use_history = rr_variant && single_sample_color && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/emission_history");
+	RID previous_emission, current_emission;
+	if (use_history) {
+		const StringName &a = SNAME("emission_a");
+		const StringName &b = SNAME("emission_b");
+		const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		const bool initialize = !rb->has_texture(scope_emission, a) || !rb->has_texture(scope_emission, b);
+		if (initialize) {
+			rb->create_texture(scope_emission, a, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
+			rb->create_texture(scope_emission, b, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
+		}
+		const bool odd = (p_state->frame_counter & 1u) != 0;
+		previous_emission = rb->get_texture(scope_emission, odd ? a : b);
+		current_emission = rb->get_texture(scope_emission, odd ? b : a);
+		if (previous_emission.is_null() || current_emission.is_null()) {
+			// Drop both entries so a failed allocation can be retried next frame.
+			rb->clear_context(scope_emission);
+			previous_emission = current_emission = _get_denoiser_placeholder(DENOISER_PLACEHOLDER_RGBA16F);
+		} else if (initialize || rb->get_temporal_history_reset()) {
+			RD::get_singleton()->texture_clear(previous_emission, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+	} else {
+		if (rb->has_texture(scope_emission, SNAME("emission_a"))) {
+			rb->clear_context(scope_emission);
+		}
+		previous_emission = current_emission = _get_denoiser_placeholder(DENOISER_PLACEHOLDER_RGBA16F);
+	}
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 54, previous_emission));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 55, current_emission));
 	const bool nrd_variant = p_rt_flags & SceneShaderRaytracing::RT_FLAG_NRD_ENABLED;
 	if (!rr_variant && !nrd_variant) {
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, _get_denoiser_placeholder(DENOISER_PLACEHOLDER_RGBA16F)));

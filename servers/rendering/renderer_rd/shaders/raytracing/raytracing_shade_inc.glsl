@@ -394,7 +394,13 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	// Emissive contribution; raster's unshaded output is the albedo alone. An unshaded surface is seen, in reflections too,
 	// but lights nothing, as in raster: its albedo after a diffuse bounce made small unshaded shapes (candle flames) into
 	// lights only rare paths reach, noise the denoiser turned into a shimmer.
-	ps.radiance += ps.throughput * (unshaded ? (diffuse_bounces == 0u ? r.albedo : vec3(0.0)) : r.emissive);
+	const vec3 emission = ps.throughput * (unshaded ? (diffuse_bounces == 0u ? r.albedo : vec3(0.0)) : r.emissive);
+	ps.radiance += emission;
+#ifdef DLSS_RR_ENABLED
+	if (total_bounces == 1u && diffuse_bounces == 1u) {
+		diffuse_emission = emission;
+	}
+#endif
 	if (unshaded) {
 		metalness = 0.0;
 		roughness = 1.0;
