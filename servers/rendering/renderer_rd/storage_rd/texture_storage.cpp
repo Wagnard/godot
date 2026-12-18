@@ -2510,6 +2510,40 @@ RID TextureStorage::texture_get_rd_texture(RID p_texture, bool p_srgb) const {
 	return (p_srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
 }
 
+// The texture is in the game's hands (RenderingServer.texture_get_rd_texture(), texture_get_native_handle()), which may write
+// it on the GPU, RenderingDevice.texture_update() or a compute shader, where this storage does not see it: its contents are
+// no longer tracked (texture_get_content_version()), as a render target's. The path tracer then bakes no opacity micromap
+// from it and evaluates again every frame the displaced geometry that reads it, as for a texture made from an RD texture.
+// The source of a proxy and every proxy share the RD texture.
+void TextureStorage::_texture_handed_out(RID p_texture) {
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	if (tex && tex->is_proxy) {
+		tex = texture_owner.get_or_null(tex->proxy_to);
+	}
+	if (!tex || tex->content_untracked) {
+		return;
+	}
+	tex->content_untracked = true;
+	for (const RID &proxy : tex->proxies) {
+		Texture *proxy_tex = texture_owner.get_or_null(proxy);
+		if (proxy_tex) {
+			proxy_tex->content_untracked = true;
+		}
+	}
+	// The caches that compare texture_get_content_serial() read the versions again.
+	content_serial++;
+}
+
+RID TextureStorage::texture_get_rd_texture_handed_out(RID p_texture, bool p_srgb) {
+	_texture_handed_out(p_texture);
+	return texture_get_rd_texture(p_texture, p_srgb);
+}
+
+uint64_t TextureStorage::texture_get_native_handle_handed_out(RID p_texture, bool p_srgb) {
+	_texture_handed_out(p_texture);
+	return texture_get_native_handle(p_texture, p_srgb);
+}
+
 uint64_t TextureStorage::texture_get_native_handle(RID p_texture, bool p_srgb) const {
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL_V(tex, 0);

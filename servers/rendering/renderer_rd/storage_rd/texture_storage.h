@@ -219,7 +219,8 @@ private:
 
 		// texture_get_content_version(): content_serial's value at the last update of this texture's data in place (its RD
 		// texture kept), 0 if none. content_untracked: its data is written where TextureStorage does not see it (a render
-		// target, kept by the ViewportTexture proxies copied from it; a texture of an RD texture).
+		// target, kept by the ViewportTexture proxies copied from it; a texture of an RD texture; a texture handed to the game,
+		// _texture_handed_out()).
 		uint64_t content_version = 0;
 		bool content_untracked = false;
 
@@ -264,6 +265,7 @@ private:
 	// Advanced at every update of a texture's data in place (texture_get_content_version()).
 	uint64_t content_serial = 0;
 	void _texture_content_changed(Texture *p_texture);
+	void _texture_handed_out(RID p_texture);
 
 	struct TextureToRDFormat {
 		RD::DataFormat format;
@@ -717,6 +719,8 @@ public:
 
 	virtual RID texture_get_rd_texture(RID p_texture, bool p_srgb = false) const override;
 	virtual uint64_t texture_get_native_handle(RID p_texture, bool p_srgb = false) const override;
+	virtual RID texture_get_rd_texture_handed_out(RID p_texture, bool p_srgb) override;
+	virtual uint64_t texture_get_native_handle_handed_out(RID p_texture, bool p_srgb) override;
 
 	//internal usage
 	_FORCE_INLINE_ TextureType texture_get_type(RID p_texture) {

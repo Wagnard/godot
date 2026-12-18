@@ -4169,6 +4169,7 @@
 				Returns the internal graphics handle for this texture object. For use when communicating with third-party APIs mostly with GDExtension.
 				[param srgb] should be [code]true[/code] when the texture uses nonlinear sRGB encoding and [code]false[/code] when the texture uses linear encoding.
 				[b]Note:[/b] This function returns a [code]uint64_t[/code] which internally maps to a [code]GLuint[/code] (OpenGL) or [code]VkImage[/code] (Vulkan).
+				[b]Note:[/b] Once this method has been called for a texture, the path tracer bakes no opacity micromap from it and evaluates again every frame the vertex displacement that reads it, so that the contents written on the GPU are seen.
 			</description>
 		</method>
 		<method name="texture_get_path" qualifiers="const">
@@ -4185,6 +4186,7 @@
 			<description>
 				Returns a texture [RID] that can be used with [RenderingDevice].
 				[param srgb] should be [code]true[/code] when the texture uses nonlinear sRGB encoding and [code]false[/code] when the texture uses linear encoding.
+				[b]Note:[/b] Once this method has been called for a texture, the path tracer bakes no opacity micromap from it and evaluates again every frame the vertex displacement that reads it, so that the contents written on the GPU are seen.
 			</description>
 		</method>
 		<method name="texture_proxy_create" deprecated="ProxyTexture was removed in Godot 4.">

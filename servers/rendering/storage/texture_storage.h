@@ -119,6 +119,11 @@ public:
 	virtual void texture_rd_initialize(RID p_texture, const RID &p_rd_texture, const RSE::TextureLayeredType p_layer_type = RSE::TEXTURE_LAYERED_2D_ARRAY) = 0;
 	virtual RID texture_get_rd_texture(RID p_texture, bool p_srgb = false) const = 0;
 	virtual uint64_t texture_get_native_handle(RID p_texture, bool p_srgb = false) const = 0;
+	// What RenderingServer.texture_get_rd_texture() and texture_get_native_handle() return. The texture is then in the game's
+	// hands, which may write it on the GPU where the storage does not see it: a storage that tracks texture contents stops
+	// trusting them. The renderer's own code uses the getters above.
+	virtual RID texture_get_rd_texture_handed_out(RID p_texture, bool p_srgb) { return texture_get_rd_texture(p_texture, p_srgb); }
+	virtual uint64_t texture_get_native_handle_handed_out(RID p_texture, bool p_srgb) { return texture_get_native_handle(p_texture, p_srgb); }
 
 	/* AREA LIGHT ATLAS API */
 	virtual void texture_add_to_area_light_atlas(RID p_texture) = 0;
