@@ -48,11 +48,13 @@ using SL = ShaderLanguage;
 // Kinds (what a value of fragment() is made of over a triangle, flags; none: the same over the whole triangle):
 //   KIND_VARYING   interpolated from the vertices (UV, UV2, COLOR, a varying): affine in the barycentrics, then combined
 //                  by sums and by products with uniform values only.
-//   KIND_TEXEL     a texture lookup at such coordinates, then combined with the above by sums, products, mix(), dot(),
-//                  clamp(), min(), max(), step(), smoothstep(), comparisons and monotonic functions (pow(), sqrt(), exp(),
-//                  log()).
-//   KIND_COMPUTED  anything else: a function of the coordinates that no texture holds (sin(), fract(), noise, the
-//                  product of two varyings, a dependent lookup), or a threshold on varyings alone (`UV.x > 0.5`).
+//   KIND_TEXEL     a texture lookup at such coordinates, then combined with the above by sums, products with values the
+//                  same over the triangle, mix(), dot(), clamp(), min(), max(), step(), smoothstep(), comparisons and
+//                  monotonic functions (pow(), sqrt(), exp(), log()).
+//   KIND_COMPUTED  anything else: a function of the coordinates that no texture holds (sin(), fract(), noise, a dependent
+//                  lookup), a threshold on varyings alone (`UV.x > 0.5`), the product, min() or max() of two values that
+//                  vary over the triangle (`tex.a * COLOR.a`, two lookups): its extremes may lie between the points
+//                  evaluated. BaseMaterial3D's vertex color alpha is bounded by the standard bake instead.
 // The bake (raytracing_omm_bake.glsl) classifies a micro-triangle from the alpha at the texel grid of the textures it
 // reads and at its corners and edges, which follows a texture lookup chain, as NVIDIA's OMM SDK, whose input is an alpha
 // texture ("a generalized form of resampling for arbitrary functions does not exist"). A computed alpha can hold
@@ -79,8 +81,11 @@ class Analyzer {
 	HashMap<String, uint8_t> kinds; // Of the symbols assigned outside vertex(), joined over their assignments.
 
 	static uint8_t _kind_product(uint8_t p_a, uint8_t p_b) {
-		// Two varyings multiplied: a quadratic over the triangle.
-		return ((p_a & KIND_VARYING) && (p_b & KIND_VARYING)) ? (p_a | p_b | KIND_COMPUTED) : (p_a | p_b);
+		// Two values that vary over the triangle multiplied: two varyings make a quadratic, a lookup by a varying (COLOR.a)
+		// or by another lookup a cubic or a biquadratic, whose extremes may lie between the points the bake evaluates
+		// (along a grid line, where each factor is linear, their product peaks between two half-grid points).
+		const uint8_t varies = KIND_VARYING | KIND_TEXEL;
+		return ((p_a & varies) && (p_b & varies)) ? (p_a | p_b | KIND_COMPUTED) : (p_a | p_b);
 	}
 
 	static uint8_t _kind_threshold(uint8_t p_kind) {
@@ -256,6 +261,17 @@ class Analyzer {
 		}
 		if (name == "pow" && p_kinds.size() == 2) {
 			return p_kinds[1] ? _kind_other(all) : _kind_threshold(p_kinds[0]);
+		}
+		if (name == "clamp" || name == "min" || name == "max" || name == "smoothstep") {
+			// Of two values that vary over the triangle, the lower or the higher peaks where they cross, between the
+			// points the bake evaluates; smoothstep() divides by its edges.
+			uint32_t varying_arguments = 0;
+			for (uint8_t k : p_kinds) {
+				varying_arguments += (k & (KIND_VARYING | KIND_TEXEL)) ? 1 : 0;
+			}
+			if (varying_arguments > 1) {
+				return all | KIND_COMPUTED;
+			}
 		}
 		if (name == "clamp" || name == "min" || name == "max" || name == "step" || name == "smoothstep" || name == "sqrt" ||
 				name == "exp" || name == "exp2" || name == "log" || name == "log2" || name == "lessThan" ||

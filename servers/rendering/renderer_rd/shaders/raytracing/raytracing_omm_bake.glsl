@@ -211,6 +211,12 @@ uint rt_omm_i2;
 #ifdef RT_OMM_BAKE_STANDARD
 vec2 rt_omm_uv[3];
 vec4 rt_omm_color[3];
+// The vertex alpha the texture's alpha is multiplied by: its lowest or its highest value over the micro-triangle. The
+// product of a bilinear texture and an alpha interpolated over the triangle is a cubic, whose extremes may lie inside a
+// texel's cell, between the points rt_omm_classify_grid() evaluates (u v (1 - u - v): 0 on the edges, positive inside).
+// Each bound keeps the texture alone deciding, so its classification holds: all opaque at the lowest is opaque, all
+// transparent at the highest is transparent (alpha and the vertex alpha are not negative).
+float rt_omm_vertex_alpha = 1.0;
 #endif
 
 // Prepares the triangle's corners (vertex() for a custom shader).
@@ -307,7 +313,8 @@ float rt_omm_sample(vec3 p_bary, vec3 p_bary_dx, vec3 p_bary_dy) {
 	float alpha = textureGrad(sampler2D(bindless_textures[nonuniformEXT(job.albedo_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, uv_dx, uv_dy).a;
 	alpha *= job.albedo_alpha;
 	if (job.use_vertex_color != 0u) {
-		alpha *= (rt_omm_color[0] * p_bary.x + rt_omm_color[1] * p_bary.y + rt_omm_color[2] * p_bary.z).a;
+		// One bound of the vertex alpha over the micro-triangle, not its interpolation (main()).
+		alpha *= rt_omm_vertex_alpha;
 	}
 	if (job.alpha_hash != 0u) {
 		return rt_omm_alpha_hash_margin(alpha);
@@ -517,6 +524,24 @@ void rt_omm_classify_grid(vec2 p_p0, vec2 p_e1, vec2 p_e2) {
 	}
 }
 
+// The micro-triangle's state from the points evaluated (rt_omm_b0..2 set): 1 opaque, 0 transparent, 3 unknown.
+uint rt_omm_classify_micro(uint p_steps) {
+	rt_omm_any_opaque = false;
+	rt_omm_any_transparent = false;
+	if (rt_omm_grid_footprint >= rt_omm_other_footprint) {
+		rt_omm_classify_grid(rt_omm_grid_point, rt_omm_grid_dx, rt_omm_grid_dy);
+	} else {
+		// A 3D texture decides: points half of its texels apart.
+		const vec2 step_st = vec2(1.0 / float(p_steps));
+		for (uint j = 0u; j <= p_steps && !rt_omm_mixed(); j++) {
+			for (uint i = 0u; i + j <= p_steps && !rt_omm_mixed(); i++) {
+				rt_omm_eval(vec2(float(i), float(j)) * step_st);
+			}
+		}
+	}
+	return rt_omm_mixed() ? 3u : (rt_omm_any_opaque ? 1u : 0u);
+}
+
 void main() {
 	OmmBakeJob job = jobs[params.job_index];
 	const uint micro_count = 1u << (job.level * 2u);
@@ -628,18 +653,27 @@ void main() {
 		rt_omm_b0 = b0;
 		rt_omm_b1 = b1;
 		rt_omm_b2 = b2;
-		if (rt_omm_grid_footprint >= rt_omm_other_footprint) {
-			rt_omm_classify_grid(rt_omm_grid_point, rt_omm_grid_dx, rt_omm_grid_dy);
-		} else {
-			// A 3D texture decides: points half of its texels apart.
-			const vec2 step_st = vec2(1.0 / float(steps));
-			for (uint j = 0u; j <= steps && !rt_omm_mixed(); j++) {
-				for (uint i = 0u; i + j <= steps && !rt_omm_mixed(); i++) {
-					rt_omm_eval(vec2(float(i), float(j)) * step_st);
+#ifdef RT_OMM_BAKE_STANDARD
+		if (job.use_vertex_color != 0u) {
+			// The vertex alpha is affine over the micro-triangle: its extremes are at its corners.
+			const vec3 corner_alpha = vec3(rt_omm_color[0].a, rt_omm_color[1].a, rt_omm_color[2].a);
+			const vec3 alphas = vec3(dot(corner_alpha, b0), dot(corner_alpha, b1), dot(corner_alpha, b2));
+			const float lowest = min(alphas.x, min(alphas.y, alphas.z));
+			const float highest = max(alphas.x, max(alphas.y, alphas.z));
+			if (lowest >= 0.0) {
+				rt_omm_vertex_alpha = lowest;
+				state = rt_omm_classify_micro(steps);
+				if (state != 1u && highest > lowest) {
+					// Not opaque everywhere at the lowest: transparent only if transparent everywhere at the highest.
+					rt_omm_vertex_alpha = highest;
+					state = rt_omm_classify_micro(steps) == 0u ? 0u : 3u;
 				}
 			}
+		} else
+#endif
+		{
+			state = rt_omm_classify_micro(steps);
 		}
-		state = rt_omm_mixed() ? 3u : (rt_omm_any_opaque ? 1u : 0u);
 	}
 
 	if (state != 0u) {
