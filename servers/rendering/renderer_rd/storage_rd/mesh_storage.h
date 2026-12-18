@@ -264,8 +264,9 @@ private:
 		// With motion vectors, regions whose two halves differ: the next swap copies them into the half that becomes current.
 		bool *previous_data_cache_dirty_regions = nullptr;
 		uint32_t previous_data_cache_dirty_region_count = 0;
-		// Regions the buffer holds the data of; the ones after them were hidden when they last changed.
-		uint32_t uploaded_region_count = 0;
+		// Instances the buffer holds the data of, in both halves; the ones after them were hidden when they last changed. Per
+		// instance, not per region: an instance shown in a region already drawn has no previous position either.
+		uint32_t uploaded_instance_count = 0;
 
 		RID buffer; //storage buffer
 		RID uniform_set_3d;
@@ -288,6 +289,9 @@ private:
 	void _multimesh_make_local_from(MultiMesh *multimesh, const uint8_t *p_data, uint64_t p_size) const;
 	static void _multimesh_local_data_arrived(const Vector<uint8_t> &p_data, RID p_multimesh, RID p_buffer, uint64_t p_version);
 	void _multimesh_enable_motion_vectors(MultiMesh *multimesh);
+	// A 3D MultiMesh whose instance changes while a viewport or compositor effect uses motion vectors keeps its previous
+	// instances (transform, color, custom data), as raster's and the path tracer's motion vectors read them.
+	void _multimesh_enable_motion_vectors_if_used(MultiMesh *multimesh);
 	void _multimesh_update_motion_vectors_data_cache(MultiMesh *multimesh);
 	bool _multimesh_uses_motion_vectors(MultiMesh *multimesh);
 	void _multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb);
