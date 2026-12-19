@@ -58,7 +58,7 @@ void main() {
 	vec2 cell_pos_pixel = floor(pos_pixel / cell_size) * cell_size + (cell_size * 0.5f);
 	vec2 cell_pos_uv = cell_pos_pixel / params.resolution;
 	vec2 cell_pos_velocity = textureLod(source_velocity, cell_pos_uv, 0.0f).xy;
-	bool derive_velocity = bool(params.force_derive_from_depth) || all(lessThanEqual(cell_pos_velocity, vec2(-1.0f, -1.0f)));
+	bool derive_velocity = bool(params.force_derive_from_depth) || all(equal(cell_pos_velocity, vec2(-1.0)));
 	if (derive_velocity) {
 		float depth = textureLod(source_depth, cell_pos_uv, 0.0f).x;
 		cell_pos_velocity = depth > 0.0f ? derive_motion_vector(cell_pos_uv, depth, params.reprojection_matrix) : derive_background_motion_vector(cell_pos_uv, params.background_reprojection);

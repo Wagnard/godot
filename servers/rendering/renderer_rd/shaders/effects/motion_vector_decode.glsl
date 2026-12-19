@@ -23,9 +23,13 @@ params;
 
 void main() {
 	const ivec2 screen_pos = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(screen_pos, ivec2(params.resolution)))) {
+		return;
+	}
 	vec2 velocity = imageLoad(velocity_buffer, screen_pos).rg;
 
-	bool is_invalid_motion_vector = all(lessThanEqual(velocity, vec2(-1.0f, -1.0f)));
+	// A valid previous position can be more than one screen away on both axes.
+	bool is_invalid_motion_vector = all(equal(velocity, vec2(-1.0)));
 	if (is_invalid_motion_vector) {
 		float depth_value = texelFetch(depth_buffer, screen_pos, 0).r;
 		vec2 uv = (vec2(screen_pos) + float(0.5)) / params.resolution;

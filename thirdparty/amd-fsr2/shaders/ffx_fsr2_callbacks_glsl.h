@@ -362,7 +362,7 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
 	FfxFloat32x2 fSrcMotionVector = texelFetch(r_input_motion_vectors, iPxDilatedMotionVectorPos, 0).xy;
 
 #if FFX_FSR2_OPTION_GODOT_DERIVE_INVALID_MOTION_VECTORS
-	bool bInvalidMotionVector = all(lessThanEqual(fSrcMotionVector, vec2(-1.0f, -1.0f)));
+	bool bInvalidMotionVector = all(equal(fSrcMotionVector, vec2(-1.0f, -1.0f)));
 	if (bInvalidMotionVector)
 	{
 		FfxFloat32 fSrcDepth = LoadInputDepth(iPxDilatedMotionVectorPos);
