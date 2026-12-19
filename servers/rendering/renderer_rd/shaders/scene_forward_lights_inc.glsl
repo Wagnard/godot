@@ -748,7 +748,16 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifdef PT_FRONT_LAYER_LIGHTS
 	// area_width.x on an omni marks an emitter present in this view's TLAS.
 	if (front_layer_source_weight > 0.0 && omni_lights.data[idx].area_width.x != 0.0) {
-		omni_specular *= half(1.0 - front_layer_source_weight);
+		float source_weight = front_layer_source_weight;
+#ifdef DO_SIDE_CHECK
+		// Approximate enclosure by depth: on the far wall, only suppress the proxy
+		// highlight of a linked emitter between the two surfaces.
+		float light_depth = -omni_lights.data[idx].position.z;
+		if (front_layer_entry_depth > 0.0 && (light_depth <= front_layer_entry_depth || light_depth >= -vertex.z)) {
+			source_weight = 0.0;
+		}
+#endif
+		omni_specular *= half(1.0 - source_weight);
 	}
 #endif
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, omni_specular, albedo, alpha, screen_uv, energy_compensation,

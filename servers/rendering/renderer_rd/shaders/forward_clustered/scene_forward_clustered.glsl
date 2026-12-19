@@ -1214,9 +1214,12 @@ float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, f
 
 #include "../reflected_source_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
-// Zero in raster views and on fragments without a matching front-layer hit.
+// Zero in raster views and where no front layer was traced.
 #define PT_FRONT_LAYER_LIGHTS
 float front_layer_source_weight = 0.0;
+#ifdef DO_SIDE_CHECK
+float front_layer_entry_depth = 0.0;
+#endif
 #include "../scene_forward_lights_inc.glsl"
 
 #ifdef SDFGI_FORWARD_REFLECTIONS
@@ -2545,6 +2548,17 @@ void fragment_shader(in SceneData scene_data) {
 				indirect_specular_light = front_layer.rgb;
 				front_layer_source_weight = reflected_source_weight(float(roughness));
 			}
+#ifdef DO_SIDE_CHECK
+			// A two-sided enclosure (e.g. lantern glass) also draws its far wall. Only the
+			// entry has a traced reflection. Never copy that radiance onto the back face.
+			// WORKAROUND: light_process_omni() drops the far wall's highlight by a depth test, nothing
+			// replaces it. Remove it once every transparent layer has a traced reflection of its own,
+			// as with rendering/pathtracing/max_transparency_layers.
+			else if (!gl_FrontFacing && front_layer.a > 0.0 && front_layer.a < -vertex.z) {
+				front_layer_entry_depth = front_layer.a;
+				front_layer_source_weight = reflected_source_weight(float(roughness));
+			}
+#endif
 		}
 #endif
 	}
