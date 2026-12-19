@@ -1312,7 +1312,8 @@ void main() {
 		}
 	}
 #endif // RT_DEBUG_ENABLED
-	hit_pack(h, m);
+	const uint normal_flag = hit_normal_flag(h, rt_geo_normal);
+	hit_pack(h, m, normal_flag);
 #if defined(LIGHT_VERTEX_USED) && !defined(MODE_UNSHADED)
 #ifdef RT_DEBUG_ENABLED
 	// That view lights nothing, and its level in the emission is -1 without mipmaps, which RGB9E5 cannot hold.
@@ -1324,7 +1325,7 @@ void main() {
 		if (!rt_vec3_is_finite(light_offset)) {
 			light_offset = vec3(0.0);
 		}
-		payload_write_light_vertex(payload, m.albedo, m.roughness, m.emissive, m.backlight, h.geometry_idx, m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u, light_offset);
+		payload_write_light_vertex(payload, m.albedo, m.roughness, m.emissive, m.backlight, h.geometry_idx, (m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u) | normal_flag, light_offset);
 	}
 #endif
 #else
@@ -1509,7 +1510,7 @@ void main() {
 		}
 	}
 #endif // RT_DEBUG_ENABLED
-	hit_pack(h, m);
+	hit_pack(h, m, hit_normal_flag(h, h.geometry_normal));
 #endif
 }
 #endif // RT_SHADOW_HIT_GROUP

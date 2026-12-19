@@ -504,6 +504,16 @@ vec3 lights_backlight_term(vec3 p_brdf_diffuse, MaterialProperties p_material, v
 #define RT_LIT_FROM_BEHIND(m_backlight, m_material) m_backlight
 #endif
 
+// Whether a direction toward a light leaves above the surface: above the shading normal's horizon, and above that of the normal
+// its normal map leans from (p_horizon_normal; p_N itself where that one is not known, HIT_FLAG_NORMAL_FROM_GEOMETRY). A normal
+// map turns the shading, it opens no way through the surface: a light below the second horizon lit a wall or a ground without
+// thickness through its back, and on a closed object its shadow ray always met the far side. As the sky's light
+// (rt_environment_nee()) and the bounces (evalIndirectCombinedBRDF()) already had it, and as Cycles' bsdf_eval(): the
+// interpolated normal, not the triangle's, whose horizon would show the facets of a smooth mesh at the shadow's edge.
+bool lights_above_horizon(vec3 p_horizon_normal, vec3 p_N, vec3 p_L) {
+	return dot(p_N, p_L) > 0.0 && dot(p_horizon_normal, p_L) > 0.0;
+}
+
 // The weight a light is picked by (resampled importance sampling, below): its unshadowed contribution at the point,
 // estimated from the light's center (luminance of the emission, distance attenuation, spot cone, cosine). It is 0 only
 // where the light cannot light the point (other layers, out of range, the whole light outside the spot cone, behind a
@@ -574,7 +584,7 @@ float lights_target_weight(RTLightData p_light, vec3 p_hit_pos, vec3 p_N, bool p
 	return result;
 }
 
-vec3 lights_evaluate_light(RTLightData light, vec3 hit_pos, vec3 hit_pos_back, vec3 geometry_normal, vec3 N, vec3 V, MaterialProperties material, vec3 backlight, bool specular_disabled, inout uint rng_state, bool is_indirect_bounce, uint p_shadow_ray_flags RT_SHADOW_RECEIVER_PARAM NRD_SPECULAR_PARAM NRD_SHADOW_RAY_PARAM);
+vec3 lights_evaluate_light(RTLightData light, vec3 hit_pos, vec3 hit_pos_back, vec3 geometry_normal, vec3 horizon_normal, vec3 N, vec3 V, MaterialProperties material, vec3 backlight, bool specular_disabled, inout uint rng_state, bool is_indirect_bounce, uint p_shadow_ray_flags RT_SHADOW_RECEIVER_PARAM NRD_SPECULAR_PARAM NRD_SHADOW_RAY_PARAM);
 
 // Evaluate direct lighting using NEE: one light, picked among those that can light the point in proportion to
 // lights_target_weight() (resampled importance sampling with each of them as a candidate: Talbot et al. 2005, "Importance
@@ -593,6 +603,7 @@ vec3 lights_evaluate_direct_lighting(
 		vec3 hit_pos,
 		vec3 hit_pos_back,
 		vec3 geometry_normal,
+		vec3 horizon_normal,
 		vec3 N,
 		vec3 V,
 		MaterialProperties material,
@@ -695,11 +706,11 @@ vec3 lights_evaluate_direct_lighting(
 
 	if (light_select_pdf > 0.0) {
 #ifdef NRD_ENABLED
-		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG, r_specular NRD_SHADOW_RAY_ARG);
+		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, horizon_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG, r_specular NRD_SHADOW_RAY_ARG);
 		r_specular /= max(light_select_pdf, 1e-10);
 		light /= max(light_select_pdf, 1e-10);
 #else
-		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG) / max(light_select_pdf, 1e-10);
+		light = lights_evaluate_light(rt_lights[selected_idx], hit_pos, hit_pos_back, geometry_normal, horizon_normal, N, V, material, backlight, specular_disabled, rng_state, is_indirect_bounce, p_shadow_ray_flags RT_SHADOW_RECEIVER_ARG) / max(light_select_pdf, 1e-10);
 #endif
 	}
 	return light;
@@ -708,7 +719,7 @@ vec3 lights_evaluate_direct_lighting(
 // The light one light brings to the point, before the probability of having picked it: one shadow ray toward it.
 // With NRD, r_specular: the part of it the specular lobe reflects; with NRD_DIRECT_LIGHT, r_shadow_ray: the shadow ray's
 // direction and length (NRD_MISS_HIT_T for a directional light that reaches the point), the length negative when the ray is
-// blocked; the distance to the light where an omni or spot light's sample is behind the shading normal (no ray); 0 where
+// blocked; the distance to the light where an omni or spot light's sample is below the horizon (no ray); 0 where
 // nothing else was traced. NRD's direct light signal takes its hit distance from it: the distance to the light, or to the nearest
 // occluder (shade_and_bounce(): NRD's README, "Other": "For direct lighting a distance to an occluder or a light source is
 // needed"). The occluder search is not here: this function is inlined at every bounce.
@@ -717,6 +728,7 @@ vec3 lights_evaluate_light(
 		vec3 hit_pos,
 		vec3 hit_pos_back,
 		vec3 geometry_normal,
+		vec3 horizon_normal,
 		vec3 N,
 		vec3 V,
 		MaterialProperties material,
@@ -766,9 +778,9 @@ vec3 lights_evaluate_light(
 				shadow_dist = max(0.0, t_center - dt);
 			}
 
-			// Behind the shading normal, the point sampled on the light brings nothing: no shadow ray.
+			// Below the horizon, the point sampled on the light brings nothing: no shadow ray.
 			float spot_atten = 1.0;
-			lit = RT_LIT_FROM_BEHIND(has_backlight, material) || dot(N, L) > 0.0;
+			lit = RT_LIT_FROM_BEHIND(has_backlight, material) || lights_above_horizon(horizon_normal, N, L);
 #ifdef NRD_DIRECT_LIGHT
 			if (!lit) {
 				r_shadow_ray = vec4(L, shadow_dist); // The distance to the light is still this sample's hit distance.
@@ -806,7 +818,7 @@ vec3 lights_evaluate_light(
 			vec2 uv = vec2(0.0);
 			L = lights_sample_area(light, rect, u, shadow_dist, inv_pdf, uv);
 			atten = rect.attenuation * inv_pdf;
-			if (RT_LIT_FROM_BEHIND(has_backlight, material) || dot(N, L) > 0.0) {
+			if (RT_LIT_FROM_BEHIND(has_backlight, material) || lights_above_horizon(horizon_normal, N, L)) {
 				projector = lights_area_texture(light, uv);
 				lit = !all(lessThanEqual(projector, vec3(0.0)));
 			}
@@ -824,7 +836,7 @@ vec3 lights_evaluate_light(
 		L = lights_sample_cone(ls, u, light_pdf);
 		shadow_dist = ls.max_distance;
 
-		if (!(!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0)) {
+		if (RT_LIT_FROM_BEHIND(has_backlight, material) || lights_above_horizon(horizon_normal, N, L)) {
 			// Before the shadow ray: where the projector is black (a cloud's full shadow) there is nothing to trace.
 			projector = lights_directional_projector(light, hit_pos);
 			lit = !all(lessThanEqual(projector, vec3(0.0)));
@@ -925,6 +937,7 @@ vec3 lights_evaluate_sigma_sun(
 		vec3 hit_pos,
 		vec3 hit_pos_back,
 		vec3 geometry_normal,
+		vec3 horizon_normal,
 		vec3 N,
 		vec3 V,
 		MaterialProperties material,
@@ -947,7 +960,7 @@ vec3 lights_evaluate_sigma_sun(
 	vec3 L = lights_sample_cone(ls, u, light_pdf);
 	vec3 projector = vec3(0.0);
 	bool lit = false;
-	if (!(!RT_LIT_FROM_BEHIND(has_backlight, material) && dot(N, L) <= 0.0)) {
+	if (RT_LIT_FROM_BEHIND(has_backlight, material) || lights_above_horizon(horizon_normal, N, L)) {
 		projector = lights_directional_projector(light, hit_pos);
 		lit = !all(lessThanEqual(projector, vec3(0.0)));
 		if (!lit) {

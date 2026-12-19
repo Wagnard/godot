@@ -95,6 +95,8 @@ vec3 rt_hit_point(vec3 p_origin, vec3 p_dir, float p_t) {
 	return p;
 }
 
+// HIT_FLAG_NORMAL_FROM_GEOMETRY (bit 26, with the layouts below): the normal the material's normal map leans from is the hit's
+// geometry_normal, whose horizon then hides the lights below it (lights_evaluate_light()).
 #define HIT_FLAG_UNSHADED (1u << 28u)
 #define HIT_FLAG_SPECULAR_DISABLED (1u << 29u)
 #define HIT_FLAG_PASS_THROUGH (1u << 30u) // vertex() removed the point: the same ray goes on past the hit (path_drop_hit()).
@@ -120,6 +122,7 @@ vec3 unpack_rgb9e5(uint p_v) {
 
 #define HIT_FLAGS_MASK 0xF0000000u
 #define HIT_FLAG_LIGHT_VERTEX 0u // No room for it: the lights shade the hit itself.
+#define HIT_FLAG_NORMAL_FROM_GEOMETRY 0u // No room for it: the shading normal's horizon alone hides the lights.
 
 struct PathPayload {
 	uint packed_bounces_flags; // [flags:8][environment MIS:16][diffuse:4][total:4]; a miss sets PATH_TERMINATED_FLAG.
@@ -141,7 +144,8 @@ struct PathPayload {
 // The material wrote LIGHT_VERTEX: its colors are packed tighter, to make room for the shift of the point its lights shade
 // (payload_write_light_vertex()).
 #define HIT_FLAG_LIGHT_VERTEX (1u << 27u)
-#define HIT_FLAGS_MASK 0xF8000000u
+#define HIT_FLAG_NORMAL_FROM_GEOMETRY (1u << 26u)
+#define HIT_FLAGS_MASK 0xFC000000u
 
 struct PathPayload {
 	uint packed_bounces_flags; // [flags:8][environment MIS:16][diffuse:4][total:4]; a miss sets PATH_TERMINATED_FLAG.
@@ -155,10 +159,10 @@ struct PathPayload {
 	uint backlight_gb;
 	uint metalness_specular_spawn; // unorm12 pair (finer than the 8-bit textures they come from), the spawn offset's 8-bit code.
 	uint ao_ao_light_affect; // RT_RAY_CONES: unorm12 pair, and in bits 24-31 the hit's curvature spread (rt_cone_curvature_pack()).
-	uint geometry_idx_flags; // Bits 0-26: the geometry index (an instance custom index, 24 bits); 27-31: HIT_FLAG_*.
+	uint geometry_idx_flags; // Bits 0-25: the geometry index (an instance custom index, 24 bits); 26-31: HIT_FLAG_*.
 };
 
-#define HIT_GEOMETRY_IDX_MASK 0x07FFFFFFu
+#define HIT_GEOMETRY_IDX_MASK 0x03FFFFFFu
 
 #endif
 

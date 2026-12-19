@@ -448,8 +448,15 @@ float hit_spawn_offset(vec3 p_normal) {
 // THE HIT'S MATERIAL, FOR THE RAYGEN
 // ============================================================================
 
-/// The material evaluated at the hit, which the raygen shades (raytracing_shade_inc.glsl).
-void hit_pack(HitData h, MaterialResult m) {
+/// HIT_FLAG_NORMAL_FROM_GEOMETRY where p_base_normal, the normal the material's normal map leans from, is the hit's geometry
+/// normal. Not where fragment() wrote another NORMAL (an impostor's, a terrain's from its heightmap), nor on a displaced
+/// surface, whose geometry normal is its triangle's: the horizon of either would cut light off a surface shaded smooth.
+uint hit_normal_flag(HitData h, vec3 p_base_normal) {
+	return (geometries[h.geometry_idx].flags & FLAG_DISPLACED) == 0u && dot(p_base_normal, h.geometry_normal) > 0.9999 ? HIT_FLAG_NORMAL_FROM_GEOMETRY : 0u;
+}
+
+/// The material evaluated at the hit, which the raygen shades (raytracing_shade_inc.glsl). p_normal_flag: hit_normal_flag().
+void hit_pack(HitData h, MaterialResult m, uint p_normal_flag) {
 	payload.hit_t = gl_HitTEXT;
 #ifdef RT_RAY_CONES
 	{
@@ -461,11 +468,10 @@ void hit_pack(HitData h, MaterialResult m) {
 	}
 #endif
 	payload_write_material(payload, h.geometry_normal, m.normal, m.albedo, m.roughness, m.metalness, m.specular, m.emissive, m.backlight, m.ao, m.ao_light_affect,
-			h.geometry_idx, (m.unshaded ? HIT_FLAG_UNSHADED : 0u) | (m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u), hit_spawn_offset(h.geometry_normal));
+			h.geometry_idx, (m.unshaded ? HIT_FLAG_UNSHADED : 0u) | (m.specular_disabled ? HIT_FLAG_SPECULAR_DISABLED : 0u) | p_normal_flag, hit_spawn_offset(h.geometry_normal));
 #ifdef RT_TRANSPARENCY_PEELING
 	if (is_front_layer_ray(payload.packed_bounces_flags)) {
 		payload_write_peel_alpha(payload, m.ao, m.ao_light_affect, m.alpha);
 	}
 #endif
 }
-
