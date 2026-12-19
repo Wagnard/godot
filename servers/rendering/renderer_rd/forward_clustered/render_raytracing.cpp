@@ -91,6 +91,9 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 		lod_compact_shader.version_shader[i] = lod_compact_shader.shader.version_get_shader(lod_compact_shader.version, i);
 		lod_compact_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(lod_compact_shader.version_shader[i]);
 	}
+	strip_list_shader.shader.initialize({ "\n" });
+	strip_list_shader.version = strip_list_shader.shader.version_create();
+	strip_list_shader.pipeline = RD::get_singleton()->compute_pipeline_create(strip_list_shader.shader.version_get_shader(strip_list_shader.version, 0));
 	lod_view_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
 	displace_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
 
@@ -182,6 +185,7 @@ RenderRaytracing::~RenderRaytracing() {
 
 	mm_merge_shader.shader.version_free(mm_merge_shader.version);
 	lod_compact_shader.shader.version_free(lod_compact_shader.version);
+	strip_list_shader.shader.version_free(strip_list_shader.version);
 	if (lod_view_dummy_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(lod_view_dummy_buffer);
 	}
@@ -1180,6 +1184,12 @@ void RenderRaytracing::prepare_frame() {
 // Surface processing
 // ---------------------------------------------------------------------------
 
+// Lines and points have no triangles to trace, and the acceleration structures take no other primitive: read as triangles,
+// they would give wrong ones. A strip's come as a list (RendererRD::MeshStorage::mesh_surface_get_index_buffer()).
+static _FORCE_INLINE_ bool _rt_has_triangles(RSE::PrimitiveType p_primitive) {
+	return p_primitive == RSE::PRIMITIVE_TRIANGLES || p_primitive == RSE::PRIMITIVE_TRIANGLE_STRIP;
+}
+
 // The positions or indices of a surface the game may write on the GPU (RendererRD::MeshStorage::RTGpuWritten), which its
 // rt_invalidation_counter never sees: anything built from them is built again every frame it is traced.
 static bool _rt_gpu_written_geometry(void *p_mesh_surface) {
@@ -1665,8 +1675,12 @@ void RenderRaytracing::_populate_surface_blas(
 	}
 	_rt_set_unindexed_index_address(geom);
 
-	uint32_t vertex_count = geom.vertex_count;
+	if (r_surf_data->primitive_count == 0) {
+		return;
+	}
 	uint32_t index_count = (geom.index_format != RT_INDEX_FORMAT_NONE) ? r_surf_data->primitive_count * 3 : 0;
+	// The vertices after the last whole triangle belong to none: the geometry leaves them out.
+	uint32_t vertex_count = index_count > 0 ? geom.vertex_count : r_surf_data->primitive_count * 3;
 	uint32_t position_stride = geom.position_stride;
 
 	bool is_2d = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(p_mesh_surface) & RSE::ARRAY_FLAG_USE_2D_VERTICES;
@@ -1915,7 +1929,7 @@ void RenderRaytracing::_schedule_dynamic_updates(const RenderDataRD *p_render_da
 		}
 		const bool in_view = p_turns.in_view(inst->transformed_aabb);
 		for (const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf; surf = surf->next) {
-			if ((_front_layer_surface(surf) && _front_layer_skipped(surf) && !p_turns.is_reflected_effect(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
+			if ((_front_layer_surface(surf) && _front_layer_skipped(surf) && !p_turns.is_reflected_effect(surf)) || !_rt_has_triangles(surf->primitive)) {
 				continue;
 			}
 			RTDeformedCacheEntry *entry = deformed_pool.get_or_null(surf->rt_deformed_handle);
@@ -2152,7 +2166,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// Transparent surfaces too, as build_tlas() traces them for their reflections; not those it leaves out.
 			const bool front_layer = _front_layer_surface(surf);
 			const bool effect = front_layer && p_turns.is_reflected_effect(surf);
-			if ((front_layer && !effect && _front_layer_skipped(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
+			if ((front_layer && !effect && _front_layer_skipped(surf)) || !_rt_has_triangles(surf->primitive)) {
 				continue;
 			}
 			// Only a vertex() that writes VERTEX or MODELVIEW_MATRIX displaces (CustomShaderEntry::writes_vertex). The surface
@@ -4833,6 +4847,43 @@ const RTLodView *RenderRaytracing::_get_lod_view(void *p_mesh_surface, uint32_t 
 	return &lod_views.insert(key, new_view)->value;
 }
 
+// An indexed triangle strip is traced from the list of its triangles, made from the indices the CPU knows. The game may
+// write them on the GPU once it has their buffer (RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX): the list is made again from
+// that buffer whenever the strip is traced, before its BLAS, which is built every frame then.
+void RenderRaytracing::_update_gpu_written_strip(void *p_mesh_surface) {
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	const RID strip = mesh_storage->mesh_surface_get_strip_index_buffer(p_mesh_surface);
+	if (!strip.is_valid() || !(mesh_storage->mesh_surface_get_rt_gpu_written(p_mesh_surface) & RendererRD::MeshStorage::RT_GPU_WRITTEN_INDEX)) {
+		return;
+	}
+	const RID list = mesh_storage->mesh_surface_get_index_buffer(p_mesh_surface);
+	if (!list.is_valid() || multimesh_buffers_read_this_frame.has(list)) {
+		return;
+	}
+	multimesh_buffers_read_this_frame.push_back(list);
+
+	RD *rd = RD::get_singleton();
+	Vector<RD::Uniform> uniforms;
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, strip));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, list));
+	const RID uniform_set = rd->uniform_set_create(uniforms, strip_list_shader.shader.version_get_shader(strip_list_shader.version, 0), 0, /*p_linear_pool=*/true);
+	ERR_FAIL_COND(!uniform_set.is_valid());
+
+	const uint64_t strip_address = _buffer_address(strip);
+	const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(p_mesh_surface);
+	const bool is_16bit = vertex_count <= 65536 && vertex_count > 0;
+	const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(p_mesh_surface);
+	const uint32_t word_count = is_16bit ? Math::division_round_up(index_count, 2u) : index_count;
+	const uint32_t params[8] = { uint32_t(strip_address), uint32_t(strip_address >> 32), word_count, is_16bit ? 1u : 0u, 0, 0, 0, 0 };
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, strip_list_shader.pipeline);
+	rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+	rd->compute_list_set_push_constant(compute_list, params, sizeof(params));
+	_rt_dispatch_linear(rd, compute_list, word_count);
+	rd->compute_list_end();
+	rd->free_rid(uniform_set);
+}
+
 bool RenderRaytracing::_set_multimesh_instance_data(RT_GeometryData &r_geom, RID p_mm_rid, RID p_mm_gpu_buffer, uint32_t p_vertex_count) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	const bool uses_colors = mesh_storage->multimesh_uses_colors(p_mm_rid);
@@ -4871,6 +4922,11 @@ bool RenderRaytracing::_mm_fits_merged_blas(void *p_mesh_surface, uint32_t p_mm_
 	}
 	const uint32_t prim_count = (index_buffer.is_valid() && index_count > 0) ? (index_count / 3) : (vertex_count / 3);
 	if (prim_count == 0 || vertex_count == 0) {
+		return false;
+	}
+	// Vertices or indices left after the last whole triangle: merged one after the other, the next instance's triangles would
+	// start with them. One TLAS instance per instance instead, whose BLAS leaves them out.
+	if (((index_buffer.is_valid() && index_count > 0) ? index_count : vertex_count) % 3 != 0) {
 		return false;
 	}
 	// Too large: one TLAS instance per instance instead.
@@ -5981,12 +6037,15 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			const RenderForwardClustered::GeometryInstanceSurfaceDataCache *mm_surf = inst->surface_caches;
 			while (mm_surf) {
 				const bool effect = turns.is_reflected_effect(mm_surf) && _front_layer_surface(mm_surf);
-				if (!effect && (mm_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+				if ((!effect && (mm_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) || !_rt_has_triangles(mm_surf->primitive)) {
 					mm_surf = mm_surf->next;
 					continue;
 				}
 
 				void *mesh_surface = mm_surf->surface;
+				if (mm_surf->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) {
+					_update_gpu_written_strip(mesh_surface);
+				}
 				uint32_t surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 
 				RID material_rid;
@@ -6086,7 +6145,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				static const bool multimesh_lod = OS::get_singleton()->get_environment("GODOT_RT_MULTIMESH_LOD") != "0";
 				if (!per_instance && mm_gpu_buffer.is_valid()) {
 					// An indirect MultiMesh stays at LOD 0, as raster draws it (RenderForwardClustered::_fill_render_list()).
-					const bool lod_selected = multimesh_lod && p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(mesh_surface) && !mesh_storage->multimesh_uses_indirect(mm_rid);
+					const bool lod_selected = multimesh_lod && p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(mesh_surface) && mm_surf->primitive == RSE::PRIMITIVE_TRIANGLES && !mesh_storage->multimesh_uses_indirect(mm_rid);
 					uint32_t lod_indices = 0;
 					const float lod_model_scale = inst->lod_model_scale * inst->lod_bias;
 					const float lod_distance_scaled = lod_distance * p_render_data->scene_data->lod_distance_multiplier;
@@ -6286,10 +6345,13 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			for (const RenderForwardClustered::GeometryInstanceSurfaceDataCache *part_surf = inst->surface_caches; part_surf; part_surf = part_surf->next) {
 				// The opaque and cut-out draw passes (the cards of RenderForwardClustered::pt_traces_particles_surface(), or
 				// pathtracing_rasterized ones, traced for the other rays); transparent ones stay the raster transparent pass's.
-				if (!(part_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED)) {
+				if (!(part_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED) || !_rt_has_triangles(part_surf->primitive)) {
 					continue;
 				}
 				void *mesh_surface = part_surf->surface;
+				if (part_surf->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) {
+					_update_gpu_written_strip(mesh_surface);
+				}
 				const uint32_t surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 				const RID material_rid = part_surf->material_rid;
 				const uint16_t material_counter = material_storage->material_get_rt_invalidation_counter(material_rid);
@@ -6362,7 +6424,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			// Surfaces of the raster transparent pass are only seen by the front layer rays, for their reflections.
 			const bool front_layer = _front_layer_surface(surf);
 			const bool effect = front_layer && turns.is_reflected_effect(surf);
-			if (front_layer && !effect && _front_layer_skipped(surf)) {
+			if ((front_layer && !effect && _front_layer_skipped(surf)) || !_rt_has_triangles(surf->primitive)) {
 				surf = surf->next;
 				continue;
 			}
@@ -6372,6 +6434,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					(instance_mask(inst) & RT_INSTANCE_MASK_SHADOW) && _transparent_shadow_blend(surf);
 
 			void *mesh_surface = surf->surface;
+			if (surf->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) {
+				_update_gpu_written_strip(mesh_surface);
+			}
 			uint32_t surface_counter = mesh_storage->mesh_surface_get_rt_invalidation_counter(mesh_surface);
 
 			// Resolve material before TLAS so we can skip surfaces whose HG is not live yet (the surface's own, which is how

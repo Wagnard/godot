@@ -48,6 +48,7 @@
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_output_copy.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_sky_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_sky_sampling.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_strip_list.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/raytracing/raytracing_tlas_expand.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
@@ -1107,6 +1108,14 @@ class RenderRaytracing {
 		RID version_shader[MODE_MAX];
 		RID pipeline[MODE_MAX];
 	} lod_compact_shader;
+
+	// _update_gpu_written_strip() (raytracing_strip_list.glsl).
+	struct StripListShader {
+		RaytracingStripListShaderRD shader;
+		RID version;
+		RID pipeline;
+	} strip_list_shader;
+
 	RID lod_view_dummy_buffer; // Bound in the merge's LOD view slots when a MultiMesh keeps its full mesh.
 
 	// MultiMeshes traced as one TLAS instance per instance, the instances written on the GPU from the MultiMesh buffer
@@ -1376,7 +1385,8 @@ private:
 
 	RID_Owner<RTMergedMMEntry> merged_mm_pool;
 	LocalVector<RID> merged_mm_active_this_frame; // Once each per build_tlas() (RTMergedMMEntry::active_build).
-	// MultiMesh buffers the hit shaders read this frame for their instances' COLOR and INSTANCE_CUSTOM.
+	// MultiMesh buffers the hit shaders read this frame for their instances' COLOR and INSTANCE_CUSTOM, and the indices of the
+	// triangle strips converted on the GPU (_update_gpu_written_strip()).
 	LocalVector<RID> multimesh_buffers_read_this_frame;
 	// get_buffers_read_by_address() of the last build_tlas() (buffers_read_by_address_build: its tlas_build_serial):
 	// gathered once for the lists of its view that declare them.
@@ -1395,6 +1405,7 @@ private:
 
 	HashMap<RTLodViewKey, RTLodView> lod_views;
 	const RTLodView *_get_lod_view(void *p_mesh_surface, uint32_t p_lod);
+	void _update_gpu_written_strip(void *p_mesh_surface);
 	void _free_lod_view(RTLodView &p_view);
 
 	RTDeformedCacheEntry *_access_deformed_slot(RID &r_handle);

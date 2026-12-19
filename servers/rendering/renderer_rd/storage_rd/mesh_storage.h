@@ -115,6 +115,10 @@ private:
 			RID index_array;
 			uint32_t index_count = 0;
 
+			// The triangles of a PRIMITIVE_TRIANGLE_STRIP as a triangle list, for ray tracing, made when it is first traced.
+			RID strip_list_index_buffer;
+			Vector<uint8_t> strip_index_data; // The strip's own indices, if it has any.
+
 			struct LOD {
 				float edge_length = 0.0;
 				uint32_t index_count = 0;
@@ -229,6 +233,13 @@ private:
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);
+
+	_FORCE_INLINE_ static uint32_t _mesh_surface_get_strip_list_index_count(const Mesh::Surface *p_surface) {
+		const uint32_t strip_length = p_surface->index_count ? p_surface->index_count : p_surface->vertex_count;
+		return strip_length < 3 ? 0 : (strip_length - 2) * 3;
+	}
+	static Vector<uint8_t> _mesh_surface_strip_to_list(const Mesh::Surface *p_surface, uint32_t p_index_count);
+	static RID _mesh_surface_get_strip_list_index_buffer(Mesh::Surface *p_surface);
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -581,21 +592,29 @@ public:
 	}
 
 	// Index buffer for raytracing device address access. p_lod is 0 for the base mesh, else LOD index + 1.
+	// Always a triangle list, the only triangles an acceleration structure takes (Vulkan VkAccelerationStructureGeometryTrianglesDataKHR,
+	// DXR D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): a triangle strip, indexed or not, gives the list of its triangles.
 	_FORCE_INLINE_ RID mesh_surface_get_index_buffer(void *p_surface, uint32_t p_lod = 0) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		if (p_lod == 0) {
-			return s->index_buffer;
+			return unlikely(s->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) ? _mesh_surface_get_strip_list_index_buffer(s) : s->index_buffer;
 		} else {
 			ERR_FAIL_UNSIGNED_INDEX_V(p_lod - 1, s->lod_count, RID());
 			return s->lods[p_lod - 1].index_buffer;
 		}
 	}
 
-	// Index count for raytracing. p_lod is 0 for the base mesh, else LOD index + 1.
+	// The indices of an indexed triangle strip, as raster draws them.
+	_FORCE_INLINE_ RID mesh_surface_get_strip_index_buffer(void *p_surface) const {
+		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
+		return s->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP ? s->index_buffer : RID();
+	}
+
+	// Index count for raytracing, of mesh_surface_get_index_buffer(). p_lod is 0 for the base mesh, else LOD index + 1.
 	_FORCE_INLINE_ uint32_t mesh_surface_get_index_count(void *p_surface, uint32_t p_lod = 0) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		if (p_lod == 0) {
-			return s->index_count;
+			return unlikely(s->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) ? _mesh_surface_get_strip_list_index_count(s) : s->index_count;
 		} else {
 			ERR_FAIL_UNSIGNED_INDEX_V(p_lod - 1, s->lod_count, 0);
 			return s->lods[p_lod - 1].index_count;

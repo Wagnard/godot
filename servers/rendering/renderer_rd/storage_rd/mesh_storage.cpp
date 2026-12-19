@@ -433,6 +433,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 		s->index_buffer_size = new_surface.index_data.size();
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
+		if (s->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) {
+			s->strip_index_data = new_surface.index_data;
+		}
 		if (new_surface.lods.size()) {
 			s->lods = memnew_arr(Mesh::Surface::LOD, new_surface.lods.size());
 			s->lod_count = new_surface.lods.size();
@@ -529,6 +532,43 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->material_cache.clear();
 }
 
+// The triangles of a strip as a list, each with the winding and the first vertex raster gives it: (i, i + 1, i + 2), and
+// (i, i + 2, i + 1) for the odd ones (Vulkan specification, "Triangle Strips"; Direct3D's are the same).
+Vector<uint8_t> MeshStorage::_mesh_surface_strip_to_list(const Mesh::Surface *p_surface, uint32_t p_index_count) {
+	const bool is_index_16 = p_surface->vertex_count <= 65536 && p_surface->vertex_count > 0;
+	const uint8_t *strip = p_surface->index_count ? p_surface->strip_index_data.ptr() : nullptr;
+
+	Vector<uint8_t> list;
+	list.resize(p_index_count * (is_index_16 ? sizeof(uint16_t) : sizeof(uint32_t)));
+	uint8_t *w = list.ptrw();
+	for (uint32_t i = 0; i < p_index_count; i++) {
+		const uint32_t triangle = i / 3;
+		uint32_t corner = i % 3;
+		if ((triangle & 1) && corner > 0) {
+			corner = 3 - corner;
+		}
+		const uint32_t at = triangle + corner;
+		if (is_index_16) {
+			reinterpret_cast<uint16_t *>(w)[i] = strip ? reinterpret_cast<const uint16_t *>(strip)[at] : uint16_t(at);
+		} else {
+			reinterpret_cast<uint32_t *>(w)[i] = strip ? reinterpret_cast<const uint32_t *>(strip)[at] : at;
+		}
+	}
+	return list;
+}
+
+RID MeshStorage::_mesh_surface_get_strip_list_index_buffer(Mesh::Surface *p_surface) {
+	// Rounded up to whole 32-bit words with 16-bit indices: raytracing_strip_list.glsl writes words.
+	const uint32_t index_count = Math::division_round_up(_mesh_surface_get_strip_list_index_count(p_surface), 2u) * 2u;
+	if (p_surface->strip_list_index_buffer.is_null() && index_count > 0) {
+		// The format follows the vertex count, as the index buffer of any surface.
+		const bool is_index_16 = p_surface->vertex_count <= 65536 && p_surface->vertex_count > 0;
+		p_surface->strip_list_index_buffer = RD::get_singleton()->index_buffer_create(index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, _mesh_surface_strip_to_list(p_surface, index_count), false,
+				RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RD::BUFFER_CREATION_AS_STORAGE_BIT);
+	}
+	return p_surface->strip_list_index_buffer;
+}
+
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
 
@@ -547,6 +587,9 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 
 	if (s.index_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.index_buffer);
+	}
+	if (s.strip_list_index_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(s.strip_list_index_buffer);
 	}
 
 	if (s.lod_count) {
@@ -641,10 +684,20 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
-	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
+	Mesh::Surface &s = *mesh->surfaces[p_surface];
+	RD::get_singleton()->buffer_update(s.index_buffer, p_offset, data_size, r);
+
+	if (p_offset >= 0 && p_offset + data_size <= uint64_t(s.strip_index_data.size())) {
+		// A strip: the list of its triangles is made again when it is next traced.
+		memcpy(s.strip_index_data.ptrw() + p_offset, r, data_size);
+		if (s.strip_list_index_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(s.strip_list_index_buffer);
+			s.strip_list_index_buffer = RID();
+		}
+	}
 
 	// Invalidate RT cache for this surface.
-	mesh->surfaces[p_surface]->rt_invalidation_counter = _next_rt_invalidation_counter();
+	s.rt_invalidation_counter = _next_rt_invalidation_counter();
 }
 
 // The RIDs below are handed to the game only (RenderingServer), which may write the buffers from a compute shader: the
