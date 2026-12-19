@@ -1529,9 +1529,7 @@ static void _fill_surface_geometry_data(
 
 	// Normal/tangent layout
 	uint32_t normal_stride;
-	uint32_t tangent_stride = 0;
 	geom.normal_byte_offset = RT_OFFSET_NONE;
-	geom.tangent_byte_offset = RT_OFFSET_NONE;
 	uint32_t current_offset = position_stride * vertex_count;
 
 	bool has_normal = surface_format & RSE::ARRAY_FORMAT_NORMAL;
@@ -1546,9 +1544,7 @@ static void _fill_surface_geometry_data(
 	} else {
 		if (has_normal && has_tangent) {
 			normal_stride = sizeof(uint16_t) * 4;
-			tangent_stride = sizeof(uint16_t) * 4;
-			geom.normal_byte_offset = current_offset;
-			geom.tangent_byte_offset = current_offset;
+			geom.normal_byte_offset = current_offset; // The tangent follows the normal in each stride.
 			current_offset += normal_stride * vertex_count;
 		} else if (has_normal) {
 			normal_stride = sizeof(uint16_t) * 2;
@@ -1559,7 +1555,6 @@ static void _fill_surface_geometry_data(
 		}
 	}
 	geom.normal_stride = normal_stride;
-	geom.tangent_stride = tangent_stride;
 	geom.flags = compressed ? RT_GEOM_FLAG_COMPRESSED : (attributes_compressed ? RT_GEOM_FLAG_COMPRESSED_ATTRIBUTES : 0);
 
 	if (compressed) {
@@ -1619,10 +1614,10 @@ static void _fill_surface_geometry_data(
 	if (index_buffer.is_valid() && index_count > 0) {
 		bool is_16bit = vertex_count <= 65536 && vertex_count > 0;
 		geom.index_format = is_16bit ? RT_INDEX_FORMAT_UINT16 : RT_INDEX_FORMAT_UINT32;
-		geom.primitive_count = index_count / 3;
+		r_surf_data->primitive_count = index_count / 3;
 	} else {
 		geom.index_format = RT_INDEX_FORMAT_NONE;
-		geom.primitive_count = vertex_count / 3;
+		r_surf_data->primitive_count = vertex_count / 3;
 	}
 }
 
@@ -1671,7 +1666,7 @@ void RenderRaytracing::_populate_surface_blas(
 	_rt_set_unindexed_index_address(geom);
 
 	uint32_t vertex_count = geom.vertex_count;
-	uint32_t index_count = (geom.index_format != RT_INDEX_FORMAT_NONE) ? geom.primitive_count * 3 : 0;
+	uint32_t index_count = (geom.index_format != RT_INDEX_FORMAT_NONE) ? r_surf_data->primitive_count * 3 : 0;
 	uint32_t position_stride = geom.position_stride;
 
 	bool is_2d = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(p_mesh_surface) & RSE::ARRAY_FLAG_USE_2D_VERTICES;
@@ -2945,7 +2940,7 @@ bool RenderRaytracing::_omm_fill_job(RTOmmEntry &r_entry, void *p_mesh_surface, 
 		if (!index_buffer.is_valid() || lod_index_count == 0 || geometry.index_format == RT_INDEX_FORMAT_NONE) {
 			return false;
 		}
-		geometry.primitive_count = lod_index_count / 3;
+		rest.primitive_count = lod_index_count / 3;
 	}
 	if (vertex_buffer.is_valid()) {
 		geometry.vertex_buffer_address = _buffer_address(vertex_buffer);
@@ -2956,15 +2951,15 @@ bool RenderRaytracing::_omm_fill_job(RTOmmEntry &r_entry, void *p_mesh_surface, 
 	if (index_buffer.is_valid() && geometry.index_format != RT_INDEX_FORMAT_NONE) {
 		geometry.index_buffer_address = _buffer_address(index_buffer);
 	}
-	if (geometry.primitive_count == 0 || !vertex_buffer.is_valid()) {
+	if (rest.primitive_count == 0 || !vertex_buffer.is_valid()) {
 		return false;
 	}
 	// A bake under way keeps its triangles: the key holds the surface's counter, so they cannot change.
 	RT_OmmBakeJob &job = r_entry.job;
-	ERR_FAIL_COND_V(r_entry.bake_state != RTOmmEntry::BAKE_NONE && job.triangle_count != geometry.primitive_count, false);
+	ERR_FAIL_COND_V(r_entry.bake_state != RTOmmEntry::BAKE_NONE && job.triangle_count != rest.primitive_count, false);
 
 	job.geometry = geometry;
-	job.triangle_count = geometry.primitive_count;
+	job.triangle_count = rest.primitive_count;
 	job.material_address = p_mat_data->data.uniform_address;
 	job.albedo_texture_idx = p_mat_data->data.albedo_texture_idx;
 	job.albedo_alpha = p_mat_data->data.albedo_color[3];
@@ -4790,7 +4785,8 @@ const RTLodView *RenderRaytracing::_get_lod_view(void *p_mesh_surface, uint32_t 
 	new_view.surface_counter = surface_counter;
 	new_view.last_used_frame = current_frame;
 	// Freed with the caches when path tracing stops (_free_lod_view()): in the ray tracing memory pool.
-	new_view.vertex_remap_buffer = rd->storage_buffer_create(kept_bound * sizeof(uint32_t), Span<uint8_t>(zeros.ptr(), kept_bound * sizeof(uint32_t)), 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
+	// The hit shaders read it by its address (RT_GeometryData::multimesh_vertex_remap_address_lo).
+	new_view.vertex_remap_buffer = rd->storage_buffer_create(kept_bound * sizeof(uint32_t), Span<uint8_t>(zeros.ptr(), kept_bound * sizeof(uint32_t)), 0, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 	new_view.index_buffer = rd->storage_buffer_create(index_count * sizeof(uint32_t), Span<uint8_t>(), 0, RD::BUFFER_CREATION_RAYTRACING_POOL_BIT);
 	const RID kept_buffer = rd->storage_buffer_create(vertex_count * sizeof(uint32_t), Span<uint8_t>(zeros.ptr(), vertex_count * sizeof(uint32_t)));
 	const RID counter_buffer = rd->storage_buffer_create(16, Span<uint8_t>(zeros.ptr(), 16));
@@ -4946,6 +4942,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	// `last_used_frame` doubles as the per-frame guard, so capture the gate BEFORE bumping it.
 	const bool first_touch_this_frame = entry.last_used_frame != current_frame;
 	entry.last_used_frame = current_frame;
+	entry.lod_vertex_remap_buffer = lod_view ? lod_view->vertex_remap_buffer : RID();
 
 	// Detect whether instance transforms moved since our last bake. Without this
 	// we'd re-merge + refit every frame even for fully-static MultiMeshes, which
@@ -5478,14 +5475,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	if (has_tbn) {
 		uint32_t tbn_base = entry.cap_vertices * 12;
 		geom.normal_byte_offset = tbn_base;
-		geom.normal_stride = tbn_stride;
-		if (has_tangent) {
-			geom.tangent_byte_offset = tbn_base; // tangent is at +4 from normal within the same stride pair
-			geom.tangent_stride = tbn_stride;
-		} else {
-			geom.tangent_byte_offset = RT_OFFSET_NONE;
-			geom.tangent_stride = 0;
-		}
+		geom.normal_stride = tbn_stride; // A tangent is at +4 from its normal, in the same stride.
 	}
 
 	// Point attribute address at fully replicated attribute buffer.
@@ -5498,16 +5488,20 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		multimesh_buffers_read_this_frame.push_back(p_mm_gpu_buffer);
 	}
 
+	// VERTEX_ID: merged vertex % vertex_count, then the source mesh's vertex when a LOD kept only some of them.
+	const uint64_t remap_address = lod_view ? _buffer_address(lod_view->vertex_remap_buffer) : geom.vertex_buffer_address;
+	geom.multimesh_vertex_remap_address_lo = uint32_t(remap_address);
+	geom.multimesh_vertex_remap_address_hi = uint32_t(remap_address >> 32);
+
 	// Point index address at the replicated (uint32) index buffer.
 	if (indexed && entry.replicated_idx_buffer.is_valid()) {
 		geom.index_buffer_address = _buffer_address(entry.replicated_idx_buffer);
 		geom.index_format = RT_INDEX_FORMAT_UINT32; // always uint32 in replicated buffer
-		geom.primitive_count = p_mm_count * prim_count;
 	} else {
 		geom.index_format = RT_INDEX_FORMAT_NONE;
-		geom.primitive_count = p_mm_count * prim_count;
 		_rt_set_unindexed_index_address(geom);
 	}
+	r_surf_data->primitive_count = p_mm_count * prim_count;
 
 	return true;
 }
@@ -5708,13 +5702,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			source->traced_opaque |= !effect;
 		}
 	};
-	auto surface_mask = [&](const RenderForwardClustered::GeometryInstanceSurfaceDataCache *p_surf, RT_GeometryData &r_geometry, bool p_ready, uint32_t p_first_instance = 0) -> uint8_t {
+	auto surface_mask = [&](const RenderForwardClustered::GeometryInstanceSurfaceDataCache *p_surf, RT_GeometryData &r_geometry, bool p_ready) -> uint8_t {
 		mark_source(p_surf, r_geometry, p_ready);
 		if (_front_layer_surface(p_surf) && turns.is_reflected_effect(p_surf)) {
 			r_geometry.flags |= RT_GEOM_FLAG_REFLECTED_EFFECT | (_peel_blend(p_surf->shader) << RT_GEOM_PEEL_BLEND_SHIFT);
-			// No camera fade on this mask. The current transform buffer's base keeps INSTANCE_ID independent of
-			// the motion-vector half selected this frame.
-			r_geometry.visibility_fade = p_first_instance;
 			return RT_INSTANCE_MASK_REFLECTED_EFFECT;
 		}
 		return instance_mask(p_surf->owner);
@@ -6720,7 +6711,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			instance_masks.push_back(surface_mask(pending.mm_surf, geometry_data[geometry_data.size() - 1], pending.material_ready && !pending.mat_data->shader_failed));
 			if (collect_render_info) {
 				tlas_instance_count++;
-				uint32_t prim_count = merged_sd.geometry.primitive_count;
+				uint32_t prim_count = merged_sd.primitive_count;
 				tlas_primitive_count += prim_count;
 				uint32_t build_delta = dirty_blas_list.size() - mm_pre_build_size;
 				uint32_t refit_delta = dirty_blas_update_list.size() - mm_pre_refit_size;
@@ -6805,8 +6796,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					}
 				}
 			}
+			mm_geometry.multimesh_first_instance = job.data.mm_offset;
 			job.data.template_index = tlas_expand_geometry_templates.size();
-			job.mask = surface_mask(pending.mm_surf, mm_geometry, pending.material_ready && !pending.mat_data->shader_failed, job.data.mm_offset);
+			job.mask = surface_mask(pending.mm_surf, mm_geometry, pending.material_ready && !pending.mat_data->shader_failed);
 			tlas_expand_geometry_templates.push_back(mm_geometry);
 			tlas_expand_material_templates.push_back(mm_material);
 			job.blas = surf_data->blas;
@@ -6895,6 +6887,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				geometry_data.push_back(mm_geometry);
 				geometry_data[geometry_data.size() - 1].layer_mask = pending.mm_surf->owner->layer_mask;
 				geometry_data[geometry_data.size() - 1].flags |= shadow_group_flags(pending.mm_surf->owner);
+				geometry_data[geometry_data.size() - 1].multimesh_first_instance = mm_cur_offset;
 				geometry_data[geometry_data.size() - 1].multimesh_offset = mm_cur_offset + mi;
 				geometry_data[geometry_data.size() - 1].multimesh_previous_offset = mm_cur_offset + mi;
 				sbt_offsets.push_back(pending.mat_data->rt_sbt_offset);
@@ -6920,7 +6913,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				const RTTriangleFacing facing = triangle_facing(pending.mm_surf->shader, pending.mm_surf->owner->mirror, final_transform);
 				geometry_data[geometry_data.size() - 1].flags |= facing.geometry_flags;
 				instance_flags.push_back(pending.inst_flags | facing.instance_flags);
-				instance_masks.push_back(surface_mask(pending.mm_surf, geometry_data[geometry_data.size() - 1], pending.material_ready && !pending.mat_data->shader_failed, mm_cur_offset));
+				instance_masks.push_back(surface_mask(pending.mm_surf, geometry_data[geometry_data.size() - 1], pending.material_ready && !pending.mat_data->shader_failed));
 			}
 
 			if (collect_render_info) {
@@ -8917,6 +8910,9 @@ void RenderRaytracing::get_buffers_read_by_address(LocalVector<RID> &r_buffers) 
 		}
 		if (e->displaced && e->merged_prev_buffer.is_valid()) {
 			gathered.push_back(e->merged_prev_buffer);
+		}
+		if (e->lod_vertex_remap_buffer.is_valid()) {
+			gathered.push_back(e->lod_vertex_remap_buffer);
 		}
 	}
 	// MultiMesh buffers, written by every change of their instances.

@@ -62,7 +62,11 @@ if ((rt_geom.flags & FLAG_REFLECTED_EFFECT) != 0u) {
 	rt_eye = gl_WorldRayOriginEXT;
 	inv_view_matrix[3].xyz = rt_eye;
 	read_view_matrix[3].xyz = -(mat3(rt_view_matrix) * rt_eye);
-	rt_instance_id = int(rt_mm_merged ? rt_i0 / max(rt_geom.multimesh_vertex_count, 1u) : rt_geom.multimesh_offset - rt_geom.visibility_fade);
+}
+#endif
+#ifdef INSTANCE_ID_USED
+if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
+	rt_instance_id = fetch_instance_id(rt_geom, rt_i0);
 }
 #endif
 projection_matrix = scene_data_block.data.projection_matrix;
@@ -175,7 +179,9 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 #ifdef CUSTOM3_USED
 		custom3_attrib = fetch_custom(rt_geom, 3u, rt_index);
 #endif
-		rt_vertex_id = int(rt_index);
+#ifdef VERTEX_ID_USED
+		rt_vertex_id = int(fetch_source_vertex(rt_geom, rt_index));
+#endif
 
 		/* RT_CUSTOM_VERTEX_CALL */
 

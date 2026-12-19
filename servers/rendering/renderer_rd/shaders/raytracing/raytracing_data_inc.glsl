@@ -23,14 +23,16 @@ struct GeometryData {
 	uint position_stride;
 	uint normal_byte_offset;
 	uint normal_stride;
-	uint tangent_byte_offset;
-	uint tangent_stride;
+	// A merged BLAS's vertices in the source mesh (fetch_source_vertex()): a LOD's remap table, or vertex_address when they are
+	// the mesh's own.
+	uint multimesh_vertex_remap_address_lo;
+	uint multimesh_vertex_remap_address_hi;
 
 	uint attribute_stride;
 	uint uv_byte_offset;
 	uint uv_scale_packed; // fp16 x, fp16 y
 	uint index_format;
-	uint primitive_count;
+	uint multimesh_first_instance; // One instance: where the MultiMesh's begin in its buffer (fetch_instance_id()).
 	uint flags;
 	float aabb_size_x;
 	float aabb_size_y;

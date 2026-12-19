@@ -101,13 +101,16 @@ struct alignas(16) RT_GeometryData {
 	uint32_t position_stride;
 	uint32_t normal_byte_offset;
 	uint32_t normal_stride;
-	uint32_t tangent_byte_offset;
-	uint32_t tangent_stride;
+	// A merged BLAS's vertices in the source mesh, for VERTEX_ID: a LOD's remap table (RTLodView::vertex_remap_buffer), or
+	// vertex_buffer_address when they are the mesh's own. Never 0, as index_buffer_address: a hit shader may load it ahead of
+	// its test. 0 for any other geometry, whose hit shaders take vertex_buffer_address instead.
+	uint32_t multimesh_vertex_remap_address_lo;
+	uint32_t multimesh_vertex_remap_address_hi;
 	uint32_t attribute_stride;
 	uint32_t uv_byte_offset;
 	uint32_t uv_scale_packed;
 	uint32_t index_format;
-	uint32_t primitive_count;
+	uint32_t multimesh_first_instance; // One instance: where the MultiMesh's begin in its buffer. INSTANCE_ID is multimesh_offset minus this.
 	uint32_t flags;
 	float aabb_size_x;
 	float aabb_size_y;
@@ -619,6 +622,7 @@ struct RTProceduralState {
 struct RTSurfaceData {
 	RID blas;
 	RT_GeometryData geometry = {};
+	uint32_t primitive_count = 0;
 	Transform3D aabb_transform;
 	bool is_compressed = false;
 	uint64_t blas_size = 0;
@@ -871,6 +875,7 @@ struct RTMergedMMEntry {
 	uint32_t last_mm_count = 0;
 	uint32_t last_surface_counter = 0;
 	uint32_t last_lod = 0;
+	RID lod_vertex_remap_buffer; // This frame's RTLodView::vertex_remap_buffer (not owned), invalid at LOD 0.
 	uint32_t last_used_frame = 0;
 	uint64_t cached_mm_last_change = 0;
 	bool blas_built_once = false;

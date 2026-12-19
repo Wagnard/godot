@@ -501,6 +501,25 @@ mat4 merged_multimesh_instance_transform(in GeometryData geom, uint p_index) {
 	return fetch_multimesh_transform(geom, geom.multimesh_offset + p_index / max(geom.multimesh_vertex_count, 1u));
 }
 
+// INSTANCE_ID as raster's: the instance drawing vertex p_index, counted from the MultiMesh's first (the buffer may hold the
+// previous frame's instances before them); 0 for anything else.
+int fetch_instance_id(in GeometryData geom, uint p_index) {
+	return int(is_merged_multimesh(geom) ? p_index / max(geom.multimesh_vertex_count, 1u) : geom.multimesh_offset - geom.multimesh_first_instance);
+}
+
+// VERTEX_ID as raster's: vertex p_index in its mesh. A merged BLAS holds a copy of the vertices per instance, and at a LOD
+// only those its triangles use, which the remap table gives back.
+uint fetch_source_vertex(in GeometryData geom, uint p_index) {
+	const bool merged = is_merged_multimesh(geom);
+	const uint vertex_index = merged ? p_index % max(geom.multimesh_vertex_count, 1u) : p_index;
+	// Always a valid address, the vertices' own without a table: a driver may load from it ahead of the test.
+	const uint64_t remap_address = merged ? packUint2x32(uvec2(geom.multimesh_vertex_remap_address_lo, geom.multimesh_vertex_remap_address_hi)) : geom.vertex_address;
+	if (remap_address == geom.vertex_address) {
+		return vertex_index;
+	}
+	return Uint32Buffer(remap_address).v[vertex_index];
+}
+
 vec4 fetch_instance_color(in GeometryData geom, uint p_index) {
 	return fetch_multimesh_data(geom, p_index, geom.multimesh_data_offsets & 0xFFFFu, vec4(1.0));
 }

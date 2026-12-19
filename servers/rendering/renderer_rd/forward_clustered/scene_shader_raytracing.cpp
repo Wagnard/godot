@@ -937,7 +937,7 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 	r_entry.varyings = gen_code.varyings;
 	// The render modes the hit group and displacement templates test. Without DO_SIDE_CHECK a double-sided material's
 	// back face kept its normal, without SPECULAR_DISABLED and MODE_UNSHADED those render modes did nothing. The
-	// CUSTOM0-3 and INSTANCE_CUSTOM defines make the hit group fetch them for vertex(); with LIGHT_VERTEX_USED it returns
+	// CUSTOM0-3, INSTANCE_CUSTOM, INSTANCE_ID and VERTEX_ID defines make the hit group fetch them for vertex(); with LIGHT_VERTEX_USED it returns
 	// the point fragment() gives the lights. With ALPHA_HASH_USED the any-hit shader and the micromap bake test the alpha hash
 	// (rt_alpha_hash_kept()).
 	for (const String &define : gen_code.defines) {
@@ -945,7 +945,7 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 				define.contains("SPECULAR_DISABLED") || define.contains("MODE_UNSHADED") || define.contains("ENABLE_INSTANCE_CUSTOM") ||
 				define.contains("CUSTOM0_USED") || define.contains("CUSTOM1_USED") || define.contains("CUSTOM2_USED") || define.contains("CUSTOM3_USED") ||
 				define.contains("#define UV_USED") || define.contains("STREAMING_LOD_USED") || define.contains("LIGHT_VERTEX_USED") ||
-				define.contains("ALPHA_HASH_USED")) {
+				define.contains("ALPHA_HASH_USED") || define.contains("INSTANCE_ID_USED") || define.contains("VERTEX_ID_USED")) {
 			r_entry.defines += define;
 		}
 	}
@@ -3422,6 +3422,8 @@ void SceneShaderRaytracing::init(const String p_defines, bool p_start_probe) {
 		actions.usage_defines["NORMAL_MAP_DEPTH"] = "@NORMAL_MAP";
 		actions.usage_defines["COLOR"] = "#define COLOR_USED\n";
 		actions.usage_defines["INSTANCE_CUSTOM"] = "#define ENABLE_INSTANCE_CUSTOM\n";
+		actions.usage_defines["INSTANCE_ID"] = "#define INSTANCE_ID_USED\n";
+		actions.usage_defines["VERTEX_ID"] = "#define VERTEX_ID_USED\n";
 		actions.usage_defines["POSITION"] = "#define OVERRIDE_POSITION\n";
 		actions.usage_defines["LIGHT_VERTEX"] = "#define LIGHT_VERTEX_USED\n";
 		actions.usage_defines["PREMUL_ALPHA_FACTOR"] = "#define PREMUL_ALPHA_USED\n";
