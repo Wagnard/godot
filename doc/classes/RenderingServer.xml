@@ -1430,6 +1430,14 @@
 				Sets which objects out of view the path tracer leaves out of the scene it traces. See [member Environment.pathtracing_culling_enabled], [member Environment.pathtracing_culling_radius] and [member Environment.pathtracing_culling_angle] for more details.
 			</description>
 		</method>
+		<method name="environment_set_pathtracing_effect_reflections">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				Sets [member Environment.pathtracing_effect_reflections] for the environment.
+			</description>
+		</method>
 		<method name="environment_set_pathtracing_sky_sampling">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -2260,6 +2268,15 @@
 			<param index="1" name="mode" type="int" enum="RenderingServer.LightDirectionalSkyMode" />
 			<description>
 				If [code]true[/code], this light will not be used for anything except sky shaders. Use this for lights that impact your sky shader that you may want to hide from affecting the rest of the scene. For example, you may want to enable this when the sun in your sky shader falls below the horizon.
+			</description>
+		</method>
+		<method name="light_omni_set_reflection_source">
+			<return type="void" />
+			<param index="0" name="light" type="RID" />
+			<param index="1" name="instance" type="RID" />
+			<param index="2" name="automatic" type="bool" default="false" />
+			<description>
+				Sets the geometry instance RID of the effect representing this light in reflections. If [param automatic] is [code]true[/code], only a compatible transparent effect can replace the highlight. Pass an empty [RID] to clear the link. See [member OmniLight3D.omni_reflection_source].
 			</description>
 		</method>
 		<method name="light_omni_set_shadow_mode">

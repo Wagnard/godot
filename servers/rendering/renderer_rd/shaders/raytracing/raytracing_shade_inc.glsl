@@ -389,7 +389,12 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	// Emissive contribution; raster's unshaded output is the albedo alone. An unshaded surface is seen, in reflections too,
 	// but lights nothing, as in raster: its albedo after a diffuse bounce made small unshaded shapes (candle flames) into
 	// lights only rare paths reach, noise the denoiser turned into a shimmer.
-	const vec3 emission = ps.throughput * (unshaded ? (diffuse_bounces == 0u ? r.albedo : vec3(0.0)) : r.emissive);
+	// Only split the emission at a linked specular hit. Primary visibility and diffuse GI stay intact.
+	float emission_weight = 1.0;
+	if (ps.source_weight < 1.0 && (geometries[r.geometry_idx].flags & FLAG_REFLECTED_SOURCE) != 0u) {
+		emission_weight = ps.source_weight;
+	}
+	const vec3 emission = ps.throughput * emission_weight * (unshaded ? (diffuse_bounces == 0u ? r.albedo : vec3(0.0)) : r.emissive);
 	ps.radiance += emission;
 #ifdef DLSS_RR_ENABLED
 	if (total_bounces == 1u && diffuse_bounces == 1u) {
@@ -651,6 +656,7 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	}
 	// If the next ray leaves the scene, it takes the Environment's light by this lobe: as raster's ambient_light for the
 	// diffuse lobe and indirect_specular_light for the specular one (scene_forward_clustered.glsl).
+	ps.source_weight = brdfType == SPECULAR_TYPE && diffuse_bounces == 0u ? reflected_source_weight(roughness) : 1.0;
 	ps.packed_bounces_flags = set_specular_lobe(ps.packed_bounces_flags, brdfType == SPECULAR_TYPE);
 	// The share of that light next event estimation of the sky took for this direction, which the miss leaves to it.
 	ps.packed_bounces_flags = set_env_mis_share(ps.packed_bounces_flags, rt_env_bounce_share(env_sampling, brdfType == SPECULAR_TYPE, N, V, next_dir));
@@ -895,6 +901,9 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 
 // The hits one ray may drop. Past them a fading instance is kept, and a removed point ends the path as the background.
 const uint PATH_MAX_DROPS = 32u;
+// The reflected effect layers among them (RT_MASK_REFLECTED_EFFECT). Past them the ray no longer sees effects: it still
+// finds the background behind them, where running out of drops would show black.
+const uint PATH_MAX_EFFECT_LAYERS = 16u;
 
 // Where the path's ray starts, and the hits it dropped: 0 again once a hit or a miss is kept.
 float path_ray_tmin = 0.001;
@@ -972,7 +981,9 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #endif
 	// The camera ray leaves out what the raster pass draws over the traced image (RT_MASK_SECONDARY); every other ray sees
 	// it, the first ray of a front layer reflection included (it starts at bounce 0 too).
-	const uint mask = p_camera_ray ? RT_MASK_CAMERA : RT_MASK_BOUNCE;
+	// The first front layer reflection starts at bounce zero too. Probe paths start with a diffuse bounce.
+	const bool reflected = is_specular_lobe(ps.packed_bounces_flags) && get_diffuse_bounces(ps.packed_bounces_flags) == 0u && path_drop_count < PATH_MAX_EFFECT_LAYERS;
+	const uint mask = p_camera_ray ? RT_MASK_CAMERA : (RT_MASK_BOUNCE | (reflected ? RT_MASK_REFLECTED_EFFECT : 0));
 	// After a diffuse or rough bounce, opaque with the Performance preset (rt_performance_ray_flags()).
 	const uint ray_flags = RT_RAY_FLAGS | rt_performance_ray_flags(ps.packed_bounces_flags);
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
@@ -1036,6 +1047,22 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #endif
 	// A closest hit can still reject a point after traversal. Retry before writing any primary outputs.
 	if (!missed && (r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
+		// Composite nearest first, without consuming a bounce, moving the origin or altering the
+		// sampling sequence. The ray's ordinary hit (or sky) supplies the background and its distance.
+		if ((r.flags & HIT_FLAG_UNSHADED) != 0u) {
+			const uint layer_flags = uint(r.albedo.g);
+			const float weight = (layer_flags & 1u) != 0u ? ps.source_weight : 1.0;
+			const float opacity = (1.0 - r.albedo.r) * weight;
+			// Fog the layer independently. The background still travels the whole segment on retry.
+			// Additive layers absorb no background and therefore add no extra in-scattering.
+			vec3 scatter = vec3(0.0);
+			vec3 transmission = vec3(1.0);
+			if ((layer_flags & 2u) == 0u) {
+				apply_segment_fog(ray_origin, ray_dir, r.hit_t, false, scatter, transmission);
+			}
+			ps.radiance += ps.throughput * (transmission * r.emissive * weight + scatter * opacity);
+			ps.throughput *= 1.0 - opacity;
+		}
 		if (path_can_drop_hit(r.hit_t)) {
 			path_drop_hit(r.hit_t);
 			r_hit_t = 0.0;
@@ -1234,6 +1261,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 	vec3 chosen_origin = r_origin;
 	vec3 chosen_dir = r_dir;
 	float chosen_weight = 0.0;
+	float chosen_source_weight = 1.0;
 	float total_weight = 0.0;
 	bool layer_chosen = false;
 #ifdef RT_RAY_CONES
@@ -1269,6 +1297,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 			// Its light as raster blends it: by its alpha (Mix, Add, Subtract), whole (premultiplied alpha).
 			PathState ls;
 			ls.radiance = vec3(0.0);
+			ls.source_weight = 1.0;
 			ls.throughput = transmittance * (blend == PEEL_BLEND_PREMUL_ALPHA ? 1.0 : alpha);
 			// Not sample zero: the per pixel writes are the opaque hit's.
 			ls.packed_bounces_flags = pack_bounces(0u, 0u);
@@ -1291,6 +1320,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 				if (rand(ps.rng_state) * total_weight < weight) {
 					chosen_throughput = ls.throughput;
 					chosen_flags = ls.packed_bounces_flags;
+					chosen_source_weight = ls.source_weight;
 					chosen_origin = rt_spawn_point(rt_hit_point(p_camera_origin, p_camera_dir, r.hit_t), r, offset_normal);
 					chosen_dir = next_dir;
 					chosen_weight = weight;
@@ -1338,6 +1368,7 @@ bool peel_camera_segment(inout PathState ps, inout vec3 r_origin, inout vec3 r_d
 	ps.throughput = chosen_throughput * (total_weight / chosen_weight);
 	if (layer_chosen) {
 		ps.packed_bounces_flags = chosen_flags | (ps.packed_bounces_flags & SAMPLE_ZERO_FLAG);
+		ps.source_weight = chosen_source_weight;
 #ifdef RT_RAY_CONES
 		ps.cone_width = chosen_cone.x;
 		ps.cone_spread = chosen_cone.y;

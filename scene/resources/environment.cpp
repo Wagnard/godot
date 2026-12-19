@@ -714,6 +714,15 @@ bool Environment::is_pathtracing_sky_sampling() const {
 	return pathtracing_sky_sampling;
 }
 
+void Environment::set_pathtracing_effect_reflections(bool p_enabled) {
+	pathtracing_effect_reflections = p_enabled;
+	RS::get_singleton()->environment_set_pathtracing_effect_reflections(environment, pathtracing_effect_reflections);
+}
+
+bool Environment::is_pathtracing_effect_reflections() const {
+	return pathtracing_effect_reflections;
+}
+
 // Glow
 
 void Environment::set_glow_enabled(bool p_enabled) {
@@ -1560,7 +1569,9 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_pathtracing_culling_angle", "angle"), &Environment::set_pathtracing_culling_angle);
 	ClassDB::bind_method(D_METHOD("get_pathtracing_culling_angle"), &Environment::get_pathtracing_culling_angle);
 	ClassDB::bind_method(D_METHOD("set_pathtracing_sky_sampling", "enabled"), &Environment::set_pathtracing_sky_sampling);
+	ClassDB::bind_method(D_METHOD("set_pathtracing_effect_reflections", "enabled"), &Environment::set_pathtracing_effect_reflections);
 	ClassDB::bind_method(D_METHOD("is_pathtracing_sky_sampling"), &Environment::is_pathtracing_sky_sampling);
+	ClassDB::bind_method(D_METHOD("is_pathtracing_effect_reflections"), &Environment::is_pathtracing_effect_reflections);
 	ClassDB::bind_method(D_METHOD("set_pathtracing_sky_shader_enabled", "enabled"), &Environment::set_pathtracing_sky_shader_enabled);
 	ClassDB::bind_method(D_METHOD("is_pathtracing_sky_shader_enabled"), &Environment::is_pathtracing_sky_shader_enabled);
 	GLOBAL_DEF("rendering/pathtracing/use_simple_shadows", false);
@@ -1572,6 +1583,7 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "pathtracing_max_bounces", PROPERTY_HINT_RANGE, "1,8,1"), "set_pathtracing_max_bounces", "get_pathtracing_max_bounces");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "pathtracing_denoiser", PROPERTY_HINT_ENUM, "None,DLSS Ray Reconstruction,NRD ReBLUR"), "set_pathtracing_denoiser", "get_pathtracing_denoiser");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "pathtracing_sky_sampling"), "set_pathtracing_sky_sampling", "is_pathtracing_sky_sampling");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "pathtracing_effect_reflections"), "set_pathtracing_effect_reflections", "is_pathtracing_effect_reflections");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "pathtracing_sky_shader_enabled"), "set_pathtracing_sky_shader_enabled", "is_pathtracing_sky_shader_enabled");
 	ADD_SUBGROUP("Culling", "pathtracing_culling_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "pathtracing_culling_enabled"), "set_pathtracing_culling_enabled", "is_pathtracing_culling_enabled");

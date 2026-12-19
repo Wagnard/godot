@@ -34,6 +34,8 @@
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/multimesh_instance_3d.h"
 #include "scene/main/scene_tree.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -718,6 +720,66 @@ DirectionalLight3D::DirectionalLight3D() :
 	set_projector_offset(projector_offset);
 }
 
+void OmniLight3D::_update_reflection_source() {
+	GeometryInstance3D *source = nullptr;
+	if (is_inside_tree() && !reflection_source.is_empty()) {
+		source = Object::cast_to<GeometryInstance3D>(get_node_or_null(reflection_source));
+	} else if (is_inside_tree() && auto_reflection_source && !is_set_as_top_level()) {
+		// A light attached to a mesh, or a self-contained effect with one mesh at the light's origin.
+		// Resolve structure once on entry. Never search the world or switch between nearby moving lights.
+		Node *parent = get_parent();
+		if (Object::cast_to<MeshInstance3D>(parent) || Object::cast_to<MultiMeshInstance3D>(parent)) {
+			source = Object::cast_to<GeometryInstance3D>(parent);
+		} else if (Object::cast_to<Node3D>(parent)) {
+			for (int i = 0; i < parent->get_child_count(); i++) {
+				Node *child = parent->get_child(i);
+				if (child->get_owner() != get_owner() || !(Object::cast_to<MeshInstance3D>(child) || Object::cast_to<MultiMeshInstance3D>(child))) {
+					continue;
+				}
+				GeometryInstance3D *mesh = Object::cast_to<GeometryInstance3D>(child);
+				if (mesh->is_set_as_top_level() || !mesh->get_position().is_equal_approx(get_position())) {
+					continue;
+				}
+				if (source) {
+					source = nullptr; // Ambiguous. Keep the analytic highlight.
+					break;
+				}
+				source = mesh;
+			}
+		}
+	}
+	RS::get_singleton()->light_omni_set_reflection_source(light, source ? source->get_instance() : RID(), reflection_source.is_empty());
+}
+
+void OmniLight3D::_notification(int p_what) {
+	if (p_what == NOTIFICATION_POST_ENTER_TREE) {
+		_update_reflection_source();
+	}
+}
+
+void OmniLight3D::set_reflection_source(const NodePath &p_path) {
+	reflection_source = p_path;
+	// A pooled light can be unlinked outside the tree. Clear its RID even if it never resolves another path.
+	if (is_inside_tree() || reflection_source.is_empty()) {
+		_update_reflection_source();
+	}
+}
+
+NodePath OmniLight3D::get_reflection_source() const {
+	return reflection_source;
+}
+
+void OmniLight3D::set_auto_reflection_source(bool p_enabled) {
+	auto_reflection_source = p_enabled;
+	if (reflection_source.is_empty() && is_inside_tree()) {
+		_update_reflection_source();
+	}
+}
+
+bool OmniLight3D::is_auto_reflection_source_enabled() const {
+	return auto_reflection_source;
+}
+
 void OmniLight3D::set_shadow_mode(ShadowMode p_mode) {
 	shadow_mode = p_mode;
 	RS::get_singleton()->light_omni_set_shadow_mode(light, RSE::LightOmniShadowMode(p_mode));
@@ -742,6 +804,10 @@ PackedStringArray OmniLight3D::get_configuration_warnings() const {
 }
 
 void OmniLight3D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_reflection_source", "path"), &OmniLight3D::set_reflection_source);
+	ClassDB::bind_method(D_METHOD("get_reflection_source"), &OmniLight3D::get_reflection_source);
+	ClassDB::bind_method(D_METHOD("set_auto_reflection_source", "enabled"), &OmniLight3D::set_auto_reflection_source);
+	ClassDB::bind_method(D_METHOD("is_auto_reflection_source_enabled"), &OmniLight3D::is_auto_reflection_source_enabled);
 	ClassDB::bind_method(D_METHOD("set_shadow_mode", "mode"), &OmniLight3D::set_shadow_mode);
 	ClassDB::bind_method(D_METHOD("get_shadow_mode"), &OmniLight3D::get_shadow_mode);
 
@@ -749,6 +815,8 @@ void OmniLight3D::_bind_methods() {
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "omni_range", PROPERTY_HINT_RANGE, "0,4096,0.001,or_greater,exp,suffix:m"), "set_param", "get_param", PARAM_RANGE);
 	ADD_PROPERTYI(PropertyInfo(Variant::FLOAT, "omni_attenuation", PROPERTY_HINT_RANGE, "-10,10,0.001,or_greater,or_less"), "set_param", "get_param", PARAM_ATTENUATION);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "omni_shadow_mode", PROPERTY_HINT_ENUM, "Dual Paraboloid,Cube"), "set_shadow_mode", "get_shadow_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "omni_auto_reflection_source"), "set_auto_reflection_source", "is_auto_reflection_source_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "omni_reflection_source", PROPERTY_HINT_NODE_PATH_VALID_TYPES, "MeshInstance3D,MultiMeshInstance3D"), "set_reflection_source", "get_reflection_source");
 
 	BIND_ENUM_CONSTANT(SHADOW_DUAL_PARABOLOID);
 	BIND_ENUM_CONSTANT(SHADOW_CUBE);
@@ -756,6 +824,7 @@ void OmniLight3D::_bind_methods() {
 
 OmniLight3D::OmniLight3D() :
 		Light3D(RSE::LIGHT_OMNI) {
+	auto_reflection_source = GLOBAL_GET("rendering/pathtracing/auto_link_effects");
 	set_shadow_mode(SHADOW_CUBE);
 }
 

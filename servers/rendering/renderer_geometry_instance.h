@@ -39,6 +39,9 @@
 // API definition for our RenderGeometryInstance class so we can expose this through GDExtension in the near future
 class RenderGeometryInstance {
 public:
+	// The scene instance RID, for matching an OmniLight3D to the emitter in this view's TLAS.
+	RID scene_instance;
+
 	virtual ~RenderGeometryInstance() {}
 
 	virtual void _mark_dirty() = 0;

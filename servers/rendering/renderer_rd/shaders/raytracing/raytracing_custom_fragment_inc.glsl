@@ -54,6 +54,17 @@ inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
 		scene_data_block.data.inv_view_matrix[1],
 		scene_data_block.data.inv_view_matrix[2],
 		vec4(0.0, 0.0, 0.0, 1.0)));
+// A reflected volume integrates from the entry face along the reflected ray. Its eye is the ray origin,
+// not the main camera (also when the volume is behind the camera). Keep the same view-space basis for VIEW.
+vec3 rt_eye = rt_camera_origin();
+#ifdef MODE_UNSHADED
+if ((rt_geom.flags & FLAG_REFLECTED_EFFECT) != 0u) {
+	rt_eye = gl_WorldRayOriginEXT;
+	inv_view_matrix[3].xyz = rt_eye;
+	read_view_matrix[3].xyz = -(mat3(rt_view_matrix) * rt_eye);
+	rt_instance_id = int(rt_mm_merged ? rt_i0 / max(rt_geom.multimesh_vertex_count, 1u) : rt_geom.multimesh_offset - rt_geom.visibility_fade);
+}
+#endif
 projection_matrix = scene_data_block.data.projection_matrix;
 inv_projection_matrix = scene_data_block.data.inv_projection_matrix;
 read_viewport_size = scene_data_block.data.viewport_size;
@@ -88,7 +99,7 @@ rt_frag_coord = vec4(gl_LaunchIDEXT.xy, 0.0, 1.0);
 // Camera-relative: the model's origin less the camera's first, two floats whose difference is exact or correctly rounded,
 // then the view's rotation; never view * model, whose translations cancel to a millimeter far from the world's origin
 // (PT-CAMERA-RELATIVE-MOTION; Unreal's "Translated World Space"). The same as raytracing_displace.glsl's.
-precise vec3 rt_model_to_camera = read_model_matrix[3].xyz - rt_camera_origin();
+precise vec3 rt_model_to_camera = read_model_matrix[3].xyz - rt_eye;
 rt_modelview_matrix = mat4(mat3(rt_view_matrix) * mat3(read_model_matrix));
 rt_modelview_matrix[3] = vec4(mat3(rt_view_matrix) * rt_model_to_camera, 1.0);
 // As raster's modelview_normal (scene_forward_clustered.glsl): the view's rotation times model_normal_matrix, the inverse
@@ -256,7 +267,7 @@ if ((rt_geom.flags & FLAG_PROCEDURAL) == 0u) {
 	// vertex() already wrote view-space values.
 #elif defined(VERTEX_WORLD_COORDS_USED)
 	// Camera-relative, as rt_modelview_matrix.
-	precise vec3 rt_vertex_to_camera = vertex - rt_camera_origin();
+	precise vec3 rt_vertex_to_camera = vertex - rt_eye;
 	vertex = mat3(rt_view_matrix) * rt_vertex_to_camera;
 	normal = normalize(mat3(rt_view_matrix) * normal);
 	tangent = normalize(mat3(rt_view_matrix) * tangent);

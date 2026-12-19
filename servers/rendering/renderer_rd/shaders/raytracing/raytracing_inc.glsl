@@ -463,6 +463,7 @@ float rt_cone_lobe_sigma(bool p_specular, float p_roughness) {
 
 /// The raygen's path state (fp32).
 struct PathState {
+	float source_weight; // Previous receiver's share of a linked emitter at the next specular hit.
 	vec3 radiance;
 	vec3 throughput;
 	uint packed_bounces_flags;

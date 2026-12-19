@@ -68,6 +68,27 @@ static String _shader_debug_name(const String &p_path, const String &p_code) {
 	return vformat("<%s %08x> %s", origin, p_code.hash(), head);
 }
 
+bool SceneShaderForwardClustered::ShaderData::rt_reflection_compatible(const RTClassification *p_rt) const {
+	if (pathtracing_rasterized || (p_rt ? p_rt->depth_test : depth_test) != DEPTH_TEST_ENABLED) {
+		return false;
+	}
+	if (p_rt ? (!p_rt->unshaded || p_rt->force_opaque || p_rt->uses_screen_texture || p_rt->uses_depth_texture || p_rt->uses_normal_texture) : (!unshaded || uses_screen_texture || uses_depth_texture || uses_normal_texture)) {
+		return false;
+	}
+	const int blend = p_rt ? p_rt->blend_mode : blend_mode;
+	return blend == BLEND_MODE_ADD || blend == BLEND_MODE_PREMULTIPLIED_ALPHA ||
+			(blend == BLEND_MODE_MIX && (p_rt ? (p_rt->uses_alpha && !p_rt->uses_alpha_clip) : (uses_alpha && !uses_alpha_clip)));
+}
+
+// Classify once per shader, before precaching or building a TLAS. The baker uses the same
+// decision with the export preset's setting. Only the linked case needs a per-view lookup.
+SceneShaderForwardClustered::ShaderData::RTReflection SceneShaderForwardClustered::ShaderData::classify_reflection(const RTClassification *p_rt, bool p_auto_reflect_effects) const {
+	if (rt_reflection_disabled(p_rt) || !rt_reflection_compatible(p_rt)) {
+		return RT_REFLECTION_NONE;
+	}
+	return (p_auto_reflect_effects || (p_rt ? p_rt->pathtracing_reflected : pathtracing_reflected)) ? RT_REFLECTION_ALWAYS : RT_REFLECTION_LINKED;
+}
+
 void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	// The pipelines compiling with the previous code read the members and the version changed below.
 	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
@@ -119,6 +140,10 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	draw_after_upscaler = false;
 	bool draw_after_upscaler_requested = false;
 	pathtracing_rasterized = false;
+	pathtracing_reflected = false;
+	pathtracing_reflected_disabled = false;
+	reflected_effect = RT_REFLECTION_NONE;
+	uses_emission = false;
 	fog_disabled = false;
 	uses_vertex = false;
 	uses_position = false;
@@ -188,6 +213,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["transparent_motion_vectors"] = &transparent_motion_vectors;
 	actions.render_mode_flags["draw_after_upscaler"] = &draw_after_upscaler_requested;
 	actions.render_mode_flags["pathtracing_rasterized"] = &pathtracing_rasterized;
+	actions.render_mode_flags["pathtracing_reflected"] = &pathtracing_reflected;
+	actions.render_mode_flags["pathtracing_reflected_disabled"] = &pathtracing_reflected_disabled;
 	actions.render_mode_flags["fog_disabled"] = &fog_disabled;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -224,6 +251,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["PREV_TIME"] = &uses_time;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
+	actions.usage_flag_pointers["EMISSION"] = &uses_emission;
 	actions.usage_flag_pointers["NORMAL_MAP"] = &uses_normal_map;
 	actions.usage_flag_pointers["BENT_NORMAL_MAP"] = &uses_bent_normal_map;
 	actions.usage_flag_pointers["msdf_pixel_range"] = &uses_msdf;
@@ -368,6 +396,12 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+	// A reflection ray has no screen-space depth, normal or color to sample.
+	reflected_effect = classify_reflection(nullptr, GLOBAL_GET_CACHED(bool, "rendering/pathtracing/auto_reflect_effects"));
+	if (pathtracing_reflected && !pathtracing_reflected_disabled && reflected_effect == RT_REFLECTION_NONE) {
+		WARN_PRINT(vformat("Shader %s: pathtracing_reflected requires an unshaded additive, alpha or premultiplied surface with depth testing and no screen reads or pathtracing_rasterized.", path));
+		pathtracing_reflected = false;
+	}
 
 	if (traces_opaque_shadows() && (!uses_alpha_pass() || uses_alpha_pass_for_alpha_antialiasing_only())) {
 		// Compiled once a raster view traces its shadows. Asked for here, with the code, for the shader baker, which bakes
@@ -414,6 +448,10 @@ void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_r
 	bool local_uses_depth_prepass_alpha = false;
 	bool local_rt_force_opaque = false;
 	bool local_rt_force_transparent = false;
+	bool local_reflected = false;
+	bool local_reflected_disabled = false;
+	bool local_unshaded = false;
+	bool local_emission = false;
 
 	ShaderCompiler::IdentifierActions actions;
 	actions.entry_point_stages["vertex"] = ShaderCompiler::STAGE_VERTEX;
@@ -446,6 +484,10 @@ void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_r
 	actions.render_mode_values["cull_back"] = Pair<int *, int>(&cull_modei, RSE::CULL_MODE_BACK);
 
 	actions.render_mode_flags["depth_prepass_alpha"] = &local_uses_depth_prepass_alpha;
+	actions.render_mode_flags["pathtracing_reflected"] = &local_reflected;
+	actions.render_mode_flags["pathtracing_reflected_disabled"] = &local_reflected_disabled;
+	actions.render_mode_flags["unshaded"] = &local_unshaded;
+	actions.usage_flag_pointers["EMISSION"] = &local_emission;
 
 	actions.usage_flag_pointers["ALPHA"] = &local_uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &local_uses_alpha_clip;
@@ -509,6 +551,12 @@ void SceneShaderForwardClustered::ShaderData::set_code_rt(const String &p_code_r
 	rt->uses_screen_texture = rt_gen_code.uses_screen_texture;
 	rt->uses_depth_texture = rt_gen_code.uses_depth_texture || local_uses_scene_depth;
 	rt->uses_normal_texture = rt_gen_code.uses_normal_roughness_texture;
+	rt->uses_emission = local_emission;
+	rt->unshaded = local_unshaded;
+	// A screen-space effect can supply a separate, screen-independent reflection shader under #ifdef RT.
+	rt->pathtracing_reflected = local_reflected;
+	rt->pathtracing_reflected_disabled = local_reflected_disabled;
+	rt->reflected_effect = classify_reflection(rt, GLOBAL_GET_CACHED(bool, "rendering/pathtracing/auto_reflect_effects"));
 }
 
 bool SceneShaderForwardClustered::ShaderData::requires_custom_rt_hit_group() const {

@@ -352,6 +352,8 @@ ShaderTypes::ShaderTypes() {
 		// (shadows, reflections and bounces still trace it). For flat cards such as sprites: a thin surface lit by a
 		// one-sample path was noise the denoiser blurred away.
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("pathtracing_rasterized") });
+		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("pathtracing_reflected") });
+		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("pathtracing_reflected_disabled") });
 		// At most one of billboard / billboard_y / billboard_particles (enforced by ShaderLanguage).
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("billboard") });
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("billboard_y") });

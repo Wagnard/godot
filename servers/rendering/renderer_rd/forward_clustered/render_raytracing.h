@@ -275,7 +275,7 @@ struct alignas(16) RT_LightData {
 	// Its shadow rays' instance inclusion mask: the low byte RT_INSTANCE_MASK_SHADOW and the shadow groups it casts the
 	// shadows of, the next byte the bits a SELF_SHADOWING receiver adds (RTShadowGroups::shadow_ray_masks(), RT_SHADOW_GROUPS).
 	uint32_t shadow_ray_masks;
-	uint32_t pad;
+	uint32_t reflected_source;
 };
 static_assert(sizeof(RT_LightData) == 128, "RT_LightData must be 128 bytes for std430");
 
@@ -331,10 +331,9 @@ enum : uint8_t {
 	RT_INSTANCE_MASK_CAMERA = 1u,
 	RT_INSTANCE_MASK_SHADOW = 2u,
 	RT_INSTANCE_MASK_FRONT_LAYER = 4u, // Transparent surfaces, for their reflections only (RenderForwardClustered::front_layer_reflection).
-	// Procedural geometry (RTProceduralInstance3D) also carries these next to SHADOW and CAMERA: a ray query cannot run
-	// its intersection shader, so the ray query loops trace them apart with traceRay (RT_PARAM_PROCEDURAL_MASKS).
+	// Procedural geometry also carries this next to SHADOW for ray queries.
 	RT_INSTANCE_MASK_PROCEDURAL_SHADOW = 8u,
-	RT_INSTANCE_MASK_PROCEDURAL_CAMERA = 0x10u,
+	RT_INSTANCE_MASK_REFLECTED_EFFECT = 0x10u, // Only specular paths, never camera or visibility rays.
 	// In place of CAMERA for a surface the raster pass draws over the traced image (render_mode pathtracing_rasterized):
 	// every ray but the camera's sees it (RT_MASK_BOUNCE).
 	RT_INSTANCE_MASK_SECONDARY = 0x20u,
@@ -480,6 +479,8 @@ enum {
 	// The raygen leaves it out of the reactive alpha it returns, as raster's transparent pass writes it no alpha
 	// (PipelineKey::no_reactive_alpha).
 	RT_GEOM_FLAG_REACTIVE_MASK_DISABLED = 1u << 13,
+	RT_GEOM_FLAG_REFLECTED_EFFECT = 1u << 14,
+	RT_GEOM_FLAG_REFLECTED_SOURCE = 1u << 15, // The analytic specular lobe complements this emitter on rough receivers.
 };
 
 // The facing of the traced triangles of one TLAS instance.
@@ -1003,6 +1004,7 @@ struct RTViewportState {
 	RID raster_shadows_params_buffer;
 	// rendering/pathtracing/shadow_groups: the last TLAS's shadow groups, which give each light its shadow rays' mask.
 	RTShadowGroups shadow_groups;
+	HashSet<RID> reflected_lights; // Light instances represented by a traced emitter in this view.
 	String shadow_groups_description; // The last one printed (--verbose).
 
 	uint32_t frame_counter = 0;
@@ -1211,6 +1213,15 @@ class RenderRaytracing {
 		Vector3 view_points[8];
 		Vector3 camera_origin;
 		float update_distance = 0.0f; // 0: no turns.
+		bool reflect_effects = false;
+		struct Source {
+			bool specular = false;
+			bool explicit_specular = false;
+			bool traced_effect = false;
+			bool traced_opaque = false;
+		};
+		HashMap<RID, Source> linked_sources;
+		bool is_reflected_effect(const void *p_surf) const;
 		uint32_t frame = 0;
 		bool in_view(const AABB &p_aabb) const;
 		bool turn(const AABB &p_aabb, uint64_t p_key) const; // False when the update waits for a later frame.
@@ -1644,7 +1655,7 @@ public:
 	// filter, a repeat mode or an emission_indirect_energy hit group 0 does not have is traced by its own code, as any other shader.
 	static bool is_base_material(RID p_material, const Variant &p_albedo);
 	// p_shadow_groups: the last TLAS's, which give each light its shadow rays' mask (RT_LightData::shadow_ray_masks).
-	uint32_t gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, RT_LightData *r_light_data, uint32_t p_max_lights);
+	uint32_t gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, const HashSet<RID> &p_reflected_lights, RT_LightData *r_light_data, uint32_t p_max_lights);
 	// A hashed grid of the lights in world space for the choice of light at each hit; uploads it to p_state's buffer. Not
 	// uploaded (an error is returned), nothing may be traced.
 	Error build_light_grid(RTViewportState *p_state, const RT_LightData *p_lights, uint32_t p_count);

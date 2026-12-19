@@ -744,7 +744,14 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 	vec3 light_rel_vec_norm = light_rel_vec / light_length;
-	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, half(omni_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
+	half omni_specular = half(omni_lights.data[idx].specular_amount);
+#ifdef PT_FRONT_LAYER_LIGHTS
+	// area_width.x on an omni marks an emitter present in this view's TLAS.
+	if (front_layer_source_weight > 0.0 && omni_lights.data[idx].area_width.x != 0.0) {
+		omni_specular *= half(1.0 - front_layer_source_weight);
+	}
+#endif
+	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, omni_specular, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
 #endif

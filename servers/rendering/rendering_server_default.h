@@ -573,6 +573,7 @@ public:
 	FUNC2(light_set_max_sdfgi_cascade, RID, uint32_t)
 	FUNC2(light_set_allow_contact_shadows, RID, bool)
 
+	FUNC3(light_omni_set_reflection_source, RID, RID, bool)
 	FUNC2(light_omni_set_shadow_mode, RID, RSE::LightOmniShadowMode)
 
 	FUNC2(light_directional_set_shadow_mode, RID, RSE::LightDirectionalShadowMode)
@@ -978,6 +979,7 @@ public:
 	FUNC7(environment_set_pathtracing, RID, bool, int, int, int, RSE::PathtracingDenoiser, bool)
 	FUNC4(environment_set_pathtracing_culling, RID, bool, float, float)
 	FUNC2(environment_set_pathtracing_sky_sampling, RID, bool)
+	FUNC2(environment_set_pathtracing_effect_reflections, RID, bool)
 
 	FUNC3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
 

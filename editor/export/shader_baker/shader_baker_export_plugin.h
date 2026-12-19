@@ -110,6 +110,7 @@ protected:
 	bool raytracing_raster_brdf = false;
 	bool raytracing_nrd_direct_light = false; // rendering/pathtracing/nrd_direct_light_denoising, where NRD has its programs.
 	bool raytracing_ray_cones = false;
+	bool raytracing_auto_reflect_effects = false;
 	RenderingShaderContainerFormat *shader_container_format = nullptr;
 	String shader_container_driver;
 	Vector<Ref<ShaderBakerExportPluginPlatform>> platforms;

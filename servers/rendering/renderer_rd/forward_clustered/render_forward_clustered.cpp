@@ -8045,7 +8045,7 @@ void RenderForwardClustered::_rt_precache_surface_material(const GeometryInstanc
 	if ((p_surface->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) && !(p_surface->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED)) {
 		// Rasterized by the transparent pass; a mesh's is traced for the front layer's reflections, unless the TLAS leaves
 		// it out (rt_never_traced()). A pathtracing_rasterized surface is traced as an opaque one (for the rays but the camera's).
-		if (base_type == RSE::INSTANCE_MULTIMESH || !p_surface->shader || p_surface->shader->rt_front_layer_skipped()) {
+		if (!p_surface->shader || (!p_surface->shader->rt_reflected() && (base_type == RSE::INSTANCE_MULTIMESH || p_surface->shader->rt_front_layer_skipped()))) {
 			return;
 		}
 	}

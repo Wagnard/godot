@@ -1169,6 +1169,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_data.color[1] = linear_col.g * energy;
 		light_data.color[2] = linear_col.b * energy;
 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
+		// Only area lights need the width vector. An omni uses x to mark a traced reflection source.
+		light_data.area_width[0] = 0.0f;
 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
 		light_data.bake_mode = light->bake_mode;
 
@@ -1398,6 +1400,20 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	}
 
 	_upload_light_buffers();
+}
+
+// The transparent pass decides per fragment whether it actually has a traced reflection.
+void LightStorage::update_reflected_omni_lights(const HashSet<RID> &p_lights) {
+	bool changed = false;
+	for (uint32_t i = 0; i < omni_light_count; i++) {
+		if (p_lights.has(omni_light_sort[i].light_instance->self) && omni_lights[i].specular_amount != 0.0f) {
+			omni_lights[i].area_width[0] = 1.0f;
+			changed = true;
+		}
+	}
+	if (changed) {
+		RD::get_singleton()->buffer_update(omni_light_buffer, 0, sizeof(LightData) * omni_light_count, omni_lights);
+	}
 }
 
 void LightStorage::_upload_light_buffers() {

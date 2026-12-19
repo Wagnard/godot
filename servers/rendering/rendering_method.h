@@ -339,6 +339,7 @@ public:
 	virtual RSE::PathtracingDenoiser environment_get_pathtracing_denoiser(RID p_env) const = 0;
 	virtual void environment_set_pathtracing_culling(RID p_env, bool p_enable, float p_radius, float p_angle) = 0;
 	virtual void environment_set_pathtracing_sky_sampling(RID p_env, bool p_enable) = 0;
+	virtual void environment_set_pathtracing_effect_reflections(RID p_env, bool p_enable) = 0;
 
 	virtual void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction) = 0;
 

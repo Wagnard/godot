@@ -1818,8 +1818,10 @@ public:
 	// (RenderRaytracing::_front_layer_skipped()). Its hit group is neither precompiled nor baked at export: a 3D texture
 	// in godot3d's spell volumes made every such material warn and bake for nothing. pathtracing_rasterized and
 	// particle cards apply to opaque surfaces only, so the material alone decides it.
-	bool rt_never_traced(const SceneShaderForwardClustered::ShaderData *p_shader) const {
-		return rt_uses_alpha_pass(p_shader) && p_shader->rt_front_layer_skipped();
+	bool rt_never_traced(const SceneShaderForwardClustered::ShaderData *p_shader, bool p_auto_reflect_effects) const {
+		using ShaderData = SceneShaderForwardClustered::ShaderData;
+		const ShaderData::RTReflection mode = p_shader->classify_reflection(p_shader->rt, p_auto_reflect_effects);
+		return rt_uses_alpha_pass(p_shader) && p_shader->rt_front_layer_skipped(mode) && mode != ShaderData::RT_REFLECTION_ALWAYS;
 	}
 
 	// True when FRONT_FACING follows the mesh winding on mirrored instances instead of the screen winding.

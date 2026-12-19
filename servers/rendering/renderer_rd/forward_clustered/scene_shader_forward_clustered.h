@@ -390,6 +390,15 @@ public:
 		// render_mode pathtracing_rasterized: path traced, the raster transparent pass draws this surface over the traced
 		// image (lit there, so with no path tracing noise); the camera rays leave it out, the other rays keep it.
 		bool pathtracing_rasterized = false;
+		bool pathtracing_reflected = false;
+		bool pathtracing_reflected_disabled = false;
+		enum RTReflection {
+			RT_REFLECTION_NONE,
+			RT_REFLECTION_LINKED,
+			RT_REFLECTION_ALWAYS,
+		};
+		RTReflection reflected_effect = RT_REFLECTION_NONE;
+		bool uses_emission = false;
 		bool fog_disabled = false;
 		DiffuseMode diffuse_mode = DIFFUSE_LAMBERT;
 		SpecularMode specular_mode = SPECULAR_SCHLICK_GGX;
@@ -445,6 +454,11 @@ public:
 			bool uses_screen_texture = false;
 			bool uses_depth_texture = false;
 			bool uses_normal_texture = false;
+			bool pathtracing_reflected = false;
+			bool pathtracing_reflected_disabled = false;
+			RTReflection reflected_effect = RT_REFLECTION_NONE;
+			bool uses_emission = false;
+			bool unshaded = false;
 			bool force_opaque = false; // render_mode rt_force_opaque
 			bool force_transparent = false; // render_mode rt_force_transparent
 		};
@@ -566,6 +580,25 @@ public:
 			return rt ? rt->cull_mode : cull_mode;
 		}
 
+		_FORCE_INLINE_ bool rt_reflection_disabled(const RTClassification *p_rt) const {
+			return pathtracing_reflected_disabled || (p_rt && p_rt->pathtracing_reflected_disabled);
+		}
+
+		bool rt_reflection_compatible(const RTClassification *p_rt) const;
+		RTReflection classify_reflection(const RTClassification *p_rt, bool p_auto_reflect_effects) const;
+
+		_FORCE_INLINE_ RTReflection rt_reflection() const {
+			return rt ? rt->reflected_effect : reflected_effect;
+		}
+
+		_FORCE_INLINE_ bool rt_reflected() const {
+			return rt_reflection() == RT_REFLECTION_ALWAYS;
+		}
+
+		_FORCE_INLINE_ bool rt_emitter() const {
+			return (rt ? rt->uses_emission : uses_emission) && !rt_reflection_disabled(rt);
+		}
+
 		_FORCE_INLINE_ DepthTest rt_depth_test() const {
 			return rt ? rt->depth_test : depth_test;
 		}
@@ -573,8 +606,12 @@ public:
 		// A surface of the raster transparent pass with this shader is left out of the path tracer's TLAS
 		// (RenderRaytracing::_front_layer_skipped()): unshaded, it has no reflection; drawn without the depth test, it is not
 		// where its triangles are (a volume or decal projected from the depth buffer); or its shader opts out.
+		_FORCE_INLINE_ bool rt_front_layer_skipped(RTReflection p_reflection) const {
+			return unshaded || p_reflection == RT_REFLECTION_ALWAYS || (rt && rt->unshaded && rt_reflection_disabled(rt)) || front_layer_reflection_disabled || rt_depth_test() != DEPTH_TEST_ENABLED;
+		}
+
 		_FORCE_INLINE_ bool rt_front_layer_skipped() const {
-			return unshaded || front_layer_reflection_disabled || rt_depth_test() != DEPTH_TEST_ENABLED;
+			return rt_front_layer_skipped(rt_reflection());
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {

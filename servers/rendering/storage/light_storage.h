@@ -79,6 +79,7 @@ public:
 	virtual void light_set_shadow_ray_traced(RID p_light, bool p_enabled) {}
 	virtual bool light_get_shadow_ray_traced(RID p_light) const { return true; }
 
+	virtual void light_omni_set_reflection_source(RID p_light, RID p_instance, bool p_automatic) {}
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) = 0;
 
 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) = 0;

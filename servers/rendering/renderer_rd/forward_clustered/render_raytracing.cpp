@@ -1771,6 +1771,16 @@ bool RenderRaytracing::_transparent_shadow_blend(const void *p_surf) {
 	return blend_mode == SceneShaderForwardClustered::ShaderData::BLEND_MODE_MIX || blend_mode == SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT;
 }
 
+bool RenderRaytracing::UpdateTurns::is_reflected_effect(const void *p_surf) const {
+	const auto *surf = static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
+	if (!reflect_effects || surf->owner->rt_shadows_only || !surf->shader) {
+		return false;
+	}
+	using ShaderData = SceneShaderForwardClustered::ShaderData;
+	const ShaderData::RTReflection mode = surf->shader->rt_reflection();
+	return mode == ShaderData::RT_REFLECTION_ALWAYS || (mode == ShaderData::RT_REFLECTION_LINKED && linked_sources.has(surf->owner->scene_instance));
+}
+
 bool RenderRaytracing::_front_layer_skipped(const void *p_surf) {
 	const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf =
 			static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
@@ -1910,7 +1920,7 @@ void RenderRaytracing::_schedule_dynamic_updates(const RenderDataRD *p_render_da
 		}
 		const bool in_view = p_turns.in_view(inst->transformed_aabb);
 		for (const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf; surf = surf->next) {
-			if ((_front_layer_surface(surf) && _front_layer_skipped(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
+			if ((_front_layer_surface(surf) && _front_layer_skipped(surf) && !p_turns.is_reflected_effect(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
 				continue;
 			}
 			RTDeformedCacheEntry *entry = deformed_pool.get_or_null(surf->rt_deformed_handle);
@@ -2146,7 +2156,8 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		for (const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf; surf = surf->next) {
 			// Transparent surfaces too, as build_tlas() traces them for their reflections; not those it leaves out.
 			const bool front_layer = _front_layer_surface(surf);
-			if ((front_layer && _front_layer_skipped(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
+			const bool effect = front_layer && p_turns.is_reflected_effect(surf);
+			if ((front_layer && !effect && _front_layer_skipped(surf)) || surf->primitive != RSE::PRIMITIVE_TRIANGLES) {
 				continue;
 			}
 			// Only a vertex() that writes VERTEX or MODELVIEW_MATRIX displaces (CustomShaderEntry::writes_vertex). The surface
@@ -2154,7 +2165,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 			// surface before its material is looked up (godot3d's village: ~12,000 instances walked every frame).
 			// A surface without a material of its own (material_rid null: none, or one whose shader is invalid) is looked
 			// up as before.
-			if (surf->material_rid.is_valid() && surf->shader && !surf->shader->uses_vertex && !surf->shader->writes_modelview_or_projection) {
+			if (surf->material_rid.is_valid() && surf->shader && !surf->shader->uses_vertex && !surf->shader->writes_modelview_or_projection && !(effect && surf->shader->rt)) {
 				continue;
 			}
 			const RID material_rid = surface_material(surf);
@@ -5580,6 +5591,8 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	}
 
 	prepare_frame();
+	state->reflected_lights.clear();
+	const bool reflect_effects = !p_shadows_only && p_render_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_effect_reflections(p_render_data->environment);
 	last_trace_frame = MAX(RSG::rasterizer->get_frame_number(), 1u);
 
 	// Marks the bundle used (its base is built: the caller traces only with a ready variant); live_ready_mask drives TLAS
@@ -5609,6 +5622,32 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	// what is due past them (_schedule_dynamic_updates()).
 	static const float out_of_view_update_distance = GLOBAL_GET("rendering/pathtracing/out_of_view_update_distance");
 	UpdateTurns turns;
+	turns.reflect_effects = reflect_effects;
+	struct SourceLink {
+		RID light;
+		RID instance;
+		bool automatic;
+	};
+	LocalVector<SourceLink> specular_links;
+	// Resolve once per view, before vertex displacement. Opaque emitters keep their usual BLAS and ray mask.
+	// Do not put every emissive surface (or every MultiMesh element) in a per-view set.
+	if (reflect_effects && p_render_data->rt_lights) {
+		RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+		const PagedArray<RID> &lights = *p_render_data->rt_lights;
+		for (uint32_t li = 0; li < lights.size(); li++) {
+			const RID base = ls->light_instance_get_base_light(lights[li]);
+			bool automatic = false;
+			const RID source = ls->light_omni_get_reflection_source(base, automatic);
+			if (source.is_valid() && ls->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) > 0.0f) {
+				UpdateTurns::Source &entry = turns.linked_sources[source];
+				if (ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) > 0.0f) {
+					entry.specular = true;
+					entry.explicit_specular |= !automatic;
+					specular_links.push_back({ lights[li], source, automatic });
+				}
+			}
+		}
+	}
 	turns.update_distance = out_of_view_update_distance;
 	turns.camera_origin = p_render_data->scene_data->cam_transform.origin;
 	turns.frame = current_frame;
@@ -5651,6 +5690,34 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			}
 		}
 		return mask;
+	};
+	// Commit the link only when the source itself enters this view's TLAS. A culled, shadow-only or
+	// still compiling source leaves the light unchanged. The same rule applies to every MultiMesh path.
+	auto mark_source = [&](const RenderForwardClustered::GeometryInstanceSurfaceDataCache *p_surf, RT_GeometryData &r_geometry, bool p_ready) {
+		if (!p_ready || specular_links.is_empty() || p_surf->owner->rt_shadows_only || !p_surf->shader) {
+			return;
+		}
+		const bool effect = _front_layer_surface(p_surf) && turns.is_reflected_effect(p_surf);
+		if (!effect && !p_surf->shader->rt_emitter()) {
+			return;
+		}
+		UpdateTurns::Source *source = turns.linked_sources.getptr(p_surf->owner->scene_instance);
+		if (source && (effect ? source->specular : source->explicit_specular && !_front_layer_surface(p_surf))) {
+			r_geometry.flags |= RT_GEOM_FLAG_REFLECTED_SOURCE;
+			source->traced_effect |= effect;
+			source->traced_opaque |= !effect;
+		}
+	};
+	auto surface_mask = [&](const RenderForwardClustered::GeometryInstanceSurfaceDataCache *p_surf, RT_GeometryData &r_geometry, bool p_ready, uint32_t p_first_instance = 0) -> uint8_t {
+		mark_source(p_surf, r_geometry, p_ready);
+		if (_front_layer_surface(p_surf) && turns.is_reflected_effect(p_surf)) {
+			r_geometry.flags |= RT_GEOM_FLAG_REFLECTED_EFFECT | (_peel_blend(p_surf->shader) << RT_GEOM_PEEL_BLEND_SHIFT);
+			// No camera fade on this mask. The current transform buffer's base keeps INSTANCE_ID independent of
+			// the motion-vector half selected this frame.
+			r_geometry.visibility_fade = p_first_instance;
+			return RT_INSTANCE_MASK_REFLECTED_EFFECT;
+		}
+		return instance_mask(p_surf->owner);
 	};
 	// rendering/visibility_range/dithered_fade: in a view whose raster passes dither the visibility range fades, the camera
 	// rays keep or drop an instance fading through its range against the same noise threshold (visibility_fade_drops(),
@@ -5883,10 +5950,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				if (proc_mask & RT_INSTANCE_MASK_SHADOW) {
 					proc_mask |= RT_INSTANCE_MASK_PROCEDURAL_SHADOW;
 				}
-				if (proc_mask & RT_INSTANCE_MASK_CAMERA) {
-					proc_mask |= RT_INSTANCE_MASK_PROCEDURAL_CAMERA;
-				}
-				procedural_instance_masks |= proc_mask & (RT_INSTANCE_MASK_PROCEDURAL_SHADOW | RT_INSTANCE_MASK_PROCEDURAL_CAMERA);
+				procedural_instance_masks |= proc_mask & RT_INSTANCE_MASK_PROCEDURAL_SHADOW;
 				instance_masks.push_back(proc_mask);
 			}
 			continue;
@@ -5925,7 +5989,8 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 			const RenderForwardClustered::GeometryInstanceSurfaceDataCache *mm_surf = inst->surface_caches;
 			while (mm_surf) {
-				if (mm_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) {
+				const bool effect = turns.is_reflected_effect(mm_surf) && _front_layer_surface(mm_surf);
+				if (!effect && (mm_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
 					mm_surf = mm_surf->next;
 					continue;
 				}
@@ -5950,7 +6015,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 				uint16_t material_counter = material_storage->material_get_rt_invalidation_counter(material_rid);
 				RTMaterialData *mat_data = process_material(material_rid, material_counter);
-				if (_failed_shader_left_out(mat_data, mm_surf->shader)) {
+				if ((effect && (mat_data->shader_failed || mat_data->rt_sbt_offset == 0)) || _failed_shader_left_out(mat_data, mm_surf->shader)) {
 					mm_surf = mm_surf->next;
 					continue;
 				}
@@ -5959,12 +6024,12 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				if (mat_data->rt_sbt_offset > 0 && !p_shadows_only &&
 						!rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 					if (rt_shader_singleton->is_hg_failed_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
-						mat_data = _failed_hit_group_material(mat_data, mm_surf->shader);
+						mat_data = effect ? nullptr : _failed_hit_group_material(mat_data, mm_surf->shader);
 					} else {
 						mm_material_ready = false;
 						render_info_counters.pending_surfaces++;
 						request_hit_group(mat_data->rt_sbt_offset, inst->transformed_aabb);
-						mat_data = _compiling_material_fallback(mat_data, _shader_cuts_out(mm_surf->shader));
+						mat_data = effect ? nullptr : _compiling_material_fallback(mat_data, _shader_cuts_out(mm_surf->shader));
 					}
 					if (!mat_data) {
 						mm_surf = mm_surf->next;
@@ -5986,6 +6051,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					if (!is_alpha) {
 						inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
 					}
+				}
+				if (effect) {
+					inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
 				}
 				// Near the camera, a material whose vertex() moves the MultiMesh (wind) is evaluated on it, as raster draws it.
 				bool displace = false;
@@ -6302,7 +6370,8 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		while (surf) {
 			// Surfaces of the raster transparent pass are only seen by the front layer rays, for their reflections.
 			const bool front_layer = _front_layer_surface(surf);
-			if (front_layer && _front_layer_skipped(surf)) {
+			const bool effect = front_layer && turns.is_reflected_effect(surf);
+			if (front_layer && !effect && _front_layer_skipped(surf)) {
 				surf = surf->next;
 				continue;
 			}
@@ -6337,7 +6406,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			// transparent pass draws it either way. A stand-in (for a shader no hit group can run, or one still
 			// compiling) would hide the surfaces behind it with a reflection of the wrong material: they keep theirs. An
 			// opaque one is traced with the default material, a cut-out left out (_failed_shader_left_out()).
-			if ((front_layer && mat_data->shader_failed) || _failed_shader_left_out(mat_data, surf->shader)) {
+			if ((effect && mat_data->rt_sbt_offset == 0) || (front_layer && mat_data->shader_failed) || _failed_shader_left_out(mat_data, surf->shader)) {
 				surf = surf->next;
 				continue;
 			}
@@ -6363,7 +6432,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 			// Whether its rays run an any-hit (else the instance is FORCE_OPAQUE, below).
 			bool force_opaque = false;
-			if (front_layer) {
+			if (effect) {
+				// Run the shader once for the nearest layer, never in any-hit.
+				force_opaque = true;
+			} else if (front_layer) {
 				// A blended surface is the front layer wherever raster draws it: an alpha scissor cuts it, and so does a
 				// custom shader's `discard` (its any-hit runs the fragment code, SceneShaderRaytracing::_preprocess_shader()).
 				// Forced opaque, a quad that discards its empty texels (godot3d's health bars) took the whole rectangle from
@@ -6549,7 +6621,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					blass[blass.size() - 1] = omm_blas;
 				}
 			}
-			if (front_layer) {
+			if (effect) {
+				instance_masks.push_back(surface_mask(surf, geometry_data[geometry_data.size() - 1], material_ready));
+			} else if (front_layer) {
 				// The shadow rays' copy is made below, after the walk; a double-sided caster's has both faces.
 				const uint8_t shadow_copy = transparent_shadow ? (RT_INSTANCE_MASK_TRANSPARENT_SHADOW | (instance_mask(inst) & RT_INSTANCE_MASK_DOUBLE_SIDED_SHADOW)) : 0;
 				instance_masks.push_back(RT_INSTANCE_MASK_FRONT_LAYER | shadow_copy);
@@ -6580,13 +6654,13 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 			} else if (surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED) {
 				// The raster pass draws it over the traced image: hidden from the camera rays, seen by the others.
-				uint8_t mask = instance_mask(inst);
+				uint8_t mask = surface_mask(surf, geometry_data[geometry_data.size() - 1], material_ready && !mat_data->shader_failed);
 				if (mask & RT_INSTANCE_MASK_CAMERA) {
 					mask = (mask & ~RT_INSTANCE_MASK_CAMERA) | RT_INSTANCE_MASK_SECONDARY;
 				}
 				instance_masks.push_back(mask);
 			} else {
-				instance_masks.push_back(instance_mask(inst));
+				instance_masks.push_back(surface_mask(surf, geometry_data[geometry_data.size() - 1], material_ready && !mat_data->shader_failed));
 			}
 
 			surf = surf->next;
@@ -6643,7 +6717,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			const RTTriangleFacing facing = triangle_facing(pending.mm_surf->shader, pending.mm_surf->owner->mirror, pending.instance_transform);
 			geometry_data[geometry_data.size() - 1].flags |= facing.geometry_flags;
 			instance_flags.push_back(pending.inst_flags | facing.instance_flags);
-			instance_masks.push_back(instance_mask(pending.mm_surf->owner));
+			instance_masks.push_back(surface_mask(pending.mm_surf, geometry_data[geometry_data.size() - 1], pending.material_ready && !pending.mat_data->shader_failed));
 			if (collect_render_info) {
 				tlas_instance_count++;
 				uint32_t prim_count = merged_sd.geometry.primitive_count;
@@ -6732,6 +6806,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 			}
 			job.data.template_index = tlas_expand_geometry_templates.size();
+			job.mask = surface_mask(pending.mm_surf, mm_geometry, pending.material_ready && !pending.mat_data->shader_failed, job.data.mm_offset);
 			tlas_expand_geometry_templates.push_back(mm_geometry);
 			tlas_expand_material_templates.push_back(mm_material);
 			job.blas = surf_data->blas;
@@ -6747,7 +6822,6 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			job.count = pending.mm_count;
 			job.sbt_offset = pending.mat_data->rt_sbt_offset;
 			job.flags = pending.inst_flags | facing.instance_flags;
-			job.mask = instance_mask(pending.mm_surf->owner);
 			if (pending.particles && !RenderForwardClustered::pt_traces_particles_surface(pending.mm_surf) && (job.mask & RT_INSTANCE_MASK_CAMERA)) {
 				// pathtracing_rasterized particles: the raster pass draws them over the traced image, as a mesh's card.
 				job.mask = (job.mask & ~RT_INSTANCE_MASK_CAMERA) | RT_INSTANCE_MASK_SECONDARY;
@@ -6846,7 +6920,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				const RTTriangleFacing facing = triangle_facing(pending.mm_surf->shader, pending.mm_surf->owner->mirror, final_transform);
 				geometry_data[geometry_data.size() - 1].flags |= facing.geometry_flags;
 				instance_flags.push_back(pending.inst_flags | facing.instance_flags);
-				instance_masks.push_back(instance_mask(pending.mm_surf->owner));
+				instance_masks.push_back(surface_mask(pending.mm_surf, geometry_data[geometry_data.size() - 1], pending.material_ready && !pending.mat_data->shader_failed, mm_cur_offset));
 			}
 
 			if (collect_render_info) {
@@ -7186,6 +7260,14 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		front_layer_instance_count = 0;
 		return nullptr;
 	}
+	// A manually linked light and an inferred light can share a mesh. Only the former may replace
+	// its specular highlight with opaque emission (such as a character's glowing eyes).
+	for (const SourceLink &link : specular_links) {
+		const UpdateTurns::Source &source = turns.linked_sources[link.instance];
+		if (source.traced_effect || (!link.automatic && source.traced_opaque)) {
+			state->reflected_lights.insert(link.light);
+		}
+	}
 	return state;
 }
 
@@ -7355,7 +7437,7 @@ uint8_t RTShadowGroups::non_self_shadow_bits() const {
 // Light gathering
 // ---------------------------------------------------------------------------
 
-uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, RT_LightData *r_light_data, uint32_t p_max_lights) {
+uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, const RTShadowGroups &p_shadow_groups, const HashSet<RID> &p_reflected_lights, RT_LightData *r_light_data, uint32_t p_max_lights) {
 	uint32_t rt_light_count = 0;
 	rt_directional_projector = RID();
 
@@ -7508,7 +7590,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ld.projector_enabled = 0;
 		ld.projector_texture = 0;
 		ld.shadow_ray_masks = p_shadow_groups.shadow_ray_masks(ls->light_get_shadow_caster_mask(base));
-		ld.pad = 0;
+		ld.reflected_source = 0;
 		const RID projector = ls->light_get_projector(base);
 		if (projector.is_valid() && rt_directional_projector.is_null()) {
 			const RID projector_texture = RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(projector, true);
@@ -7594,7 +7676,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, cons
 		ld.projector_enabled = 0;
 		ld.projector_texture = 0;
 		ld.shadow_ray_masks = p_shadow_groups.shadow_ray_masks(ls->light_get_shadow_caster_mask(base));
-		ld.pad = 0;
+		ld.reflected_source = type == RSE::LIGHT_OMNI && p_reflected_lights.has(light_instance);
 
 		if (type == RSE::LIGHT_AREA) {
 			// The rectangle, as raster's update_light_buffers() gives it to light_process_area(): its axes without the node's scale.
@@ -8376,7 +8458,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		rt_light_data.resize(RT_LIGHTS_MAX);
 		memset(rt_light_data.ptr(), 0, RT_LIGHTS_MAX * sizeof(RT_LightData));
 
-		rt_light_count = gather_lights(p_render_data, p_state->shadow_groups, rt_light_data.ptr(), RT_LIGHTS_MAX);
+		rt_light_count = gather_lights(p_render_data, p_state->shadow_groups, p_state->reflected_lights, rt_light_data.ptr(), RT_LIGHTS_MAX);
 		ERR_FAIL_COND_V(build_light_grid(p_state, rt_light_data.ptr(), rt_light_count) != OK, RID()); // Nothing is traced.
 
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_LIGHT_COUNT] = float(rt_light_count);

@@ -26,9 +26,9 @@ layout(constant_id = 0) const uint RT_FLAGS = 0u;
 #define RT_MASK_CAMERA 0x01
 #define RT_MASK_SHADOW 0x02
 #define RT_MASK_FRONT_LAYER 0x04
-// Procedural geometry only, next to SHADOW and CAMERA: what a ray query loop traces apart (RT_PARAM_PROCEDURAL_MASKS).
 #define RT_MASK_PROCEDURAL_SHADOW 0x08
-#define RT_MASK_PROCEDURAL_CAMERA 0x10
+// Transparent emission visible only to specular paths. Camera, diffuse, shadow and guide rays ignore it.
+#define RT_MASK_REFLECTED_EFFECT 0x10
 // Seen by every ray but the camera's (render_mode pathtracing_rasterized: drawn by the raster transparent pass instead).
 #define RT_MASK_SECONDARY 0x20
 // What a ray from a surface sees: the camera's instances and the ones only bounces see.

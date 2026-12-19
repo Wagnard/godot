@@ -70,6 +70,8 @@ private:
 		uint32_t max_sdfgi_cascade = 2;
 		uint32_t cull_mask = 0xFFFFFFFF;
 		uint32_t shadow_caster_mask = 0xFFFFFFFF;
+		RID reflection_source;
+		bool automatic_source = false;
 		bool shadow_ray_traced = true;
 		uint32_t shadow_renderers = RSE::SHADOW_RENDERER_ALL;
 		bool distance_fade = false;
@@ -561,6 +563,19 @@ public:
 	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) override;
 	virtual bool light_get_allow_contact_shadows(RID p_light) const override;
 
+	virtual void light_omni_set_reflection_source(RID p_light, RID p_instance, bool p_automatic) override {
+		Light *light = light_owner.get_or_null(p_light);
+		ERR_FAIL_NULL(light);
+		light->reflection_source = p_instance;
+		light->automatic_source = p_automatic;
+	}
+	RID light_omni_get_reflection_source(RID p_light, bool &r_automatic) const {
+		const Light *light = light_owner.get_or_null(p_light);
+		ERR_FAIL_NULL_V(light, RID());
+		r_automatic = light->automatic_source;
+		return light->reflection_source;
+	}
+	void update_reflected_omni_lights(const HashSet<RID> &p_lights);
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) override;
 
 	virtual void light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) override;

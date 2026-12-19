@@ -44,8 +44,10 @@ struct RTLightData {
 #else
 	uint pad1;
 #endif
-	uint pad2;
+	uint reflected_source;
 };
+
+#include "../reflected_source_inc.glsl"
 
 // Light buffer SSBO (binding provided by the including shader via RT_LIGHT_BUFFER_BINDING).
 #ifndef RT_LIGHT_BUFFER_BINDING
@@ -844,6 +846,9 @@ vec3 lights_evaluate_light(
 			evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
 
 			float spec_mul = specular_disabled ? 0.0 : lights_get_specular_multiplier(light.specular_amount, material.roughness);
+			if (light.reflected_source != 0u && !is_indirect_bounce) {
+				spec_mul *= 1.0 - reflected_source_weight(material.roughness);
+			}
 			vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
 			if (has_backlight) {
 				brdf_value += lights_backlight_term(brdf_diffuse, material, backlight);

@@ -1212,7 +1212,11 @@ float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, f
 #define RT_SHADOWS_DIRECTIONAL_DISTANCE 10000.0
 #endif // USE_RT_SHADOWS
 
+#include "../reflected_source_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
+// Zero in raster views and on fragments without a matching front-layer hit.
+#define PT_FRONT_LAYER_LIGHTS
+float front_layer_source_weight = 0.0;
 #include "../scene_forward_lights_inc.glsl"
 
 #ifdef SDFGI_FORWARD_REFLECTIONS
@@ -2539,6 +2543,7 @@ void fragment_shader(in SceneData scene_data) {
 			vec4 front_layer = texelFetch(sampler2D(ssr_buffer, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
 			if (front_layer.a > 0.0 && abs(front_layer.a + vertex.z) < 0.05 + front_layer.a * 0.01) {
 				indirect_specular_light = front_layer.rgb;
+				front_layer_source_weight = reflected_source_weight(float(roughness));
 			}
 		}
 #endif

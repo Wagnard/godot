@@ -2015,7 +2015,7 @@ uint32_t SceneShaderRaytracing::nrd_direct_light_flag() {
 	return (RendererRD::NRDDenoiser::is_direct_light_available() && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/nrd_direct_light_denoising")) ? RT_FLAG_NRD_DIRECT_LIGHT : 0;
 }
 
-void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs) {
+void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	// Only spatial materials have hit groups: the export walks every material, particle process, canvas item, sky and fog
 	// ones included, which the hit group compiler would reject ("Invalid render mode").
@@ -2034,7 +2034,7 @@ void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_si
 		// A triangle hit group no ray can meet is not baked (the run time never precompiles it either).
 		const SceneShaderForwardClustered::MaterialData *material_data = static_cast<const SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		const RenderForwardClustered *renderer = RenderForwardClustered::get_singleton();
-		if (renderer && material_data->shader_data && renderer->rt_never_traced(material_data->shader_data)) {
+		if (renderer && material_data->shader_data && renderer->rt_never_traced(material_data->shader_data, p_auto_reflect_effects)) {
 			return;
 		}
 		entry = CustomShaderEntry();

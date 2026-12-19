@@ -500,6 +500,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// The surfaces built by the render list fill above, out of the TLAS ones included.
 		_rt_precache_hit_groups();
 		rt_state = raytracing->build_tlas(p_render_data, rt_flags);
+		if (rt_state && !rt_state->reflected_lights.is_empty() && SceneShaderRaytracing::has_front_layer_pass(rt_flags) && raytracing->get_front_layer_instance_count() > 0) {
+			RendererRD::LightStorage::get_singleton()->update_reflected_omni_lights(rt_state->reflected_lights);
+		}
 		if (p_render_data->shadows_from_ray_queries) {
 			_update_light_shadow_groups(rt_state);
 		}

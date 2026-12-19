@@ -339,6 +339,7 @@ public:
 
 	// Omni light
 
+	virtual void light_omni_set_reflection_source(RID p_light, RID p_instance, bool p_automatic = false) = 0;
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) = 0;
 
 	// Directional light
@@ -722,6 +723,7 @@ public:
 	virtual void environment_set_pathtracing(RID p_env, bool p_enable, int p_debug_mode, int p_samples_per_pixel, int p_max_bounces, RSE::PathtracingDenoiser p_denoiser, bool p_sky_shader_enabled) = 0;
 	virtual void environment_set_pathtracing_culling(RID p_env, bool p_enable, float p_radius, float p_angle) = 0;
 	virtual void environment_set_pathtracing_sky_sampling(RID p_env, bool p_enable) = 0;
+	virtual void environment_set_pathtracing_effect_reflections(RID p_env, bool p_enable) = 0;
 
 	virtual void environment_set_fog(RID p_env, bool p_enable, const Color &p_light_color, float p_light_energy, float p_sun_scatter, float p_density, float p_height, float p_height_density, float p_aerial_perspective, float p_sky_affect, RSE::EnvironmentFogMode p_mode = RSE::EnvironmentFogMode::ENV_FOG_MODE_EXPONENTIAL) = 0;
 	virtual void environment_set_fog_depth(RID p_env, float p_curve, float p_begin, float p_end) = 0;

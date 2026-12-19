@@ -770,6 +770,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance = scene_render->geometry_instance_create(p_base);
 
 				ERR_FAIL_NULL(geom->geometry_instance);
+				geom->geometry_instance->scene_instance = p_instance;
 
 				if (has_motion_history) {
 					geom->geometry_instance->set_motion_history(motion_history);

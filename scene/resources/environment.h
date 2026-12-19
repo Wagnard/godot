@@ -211,6 +211,7 @@ private:
 	float pathtracing_culling_angle = 1.0;
 	void _update_pathtracing_culling();
 	bool pathtracing_sky_sampling = false;
+	bool pathtracing_effect_reflections = true;
 
 	// Glow
 	bool glow_enabled = false;
@@ -417,7 +418,9 @@ public:
 	void set_pathtracing_culling_angle(float p_angle);
 	float get_pathtracing_culling_angle() const;
 	void set_pathtracing_sky_sampling(bool p_enabled);
+	void set_pathtracing_effect_reflections(bool p_enabled);
 	bool is_pathtracing_sky_sampling() const;
+	bool is_pathtracing_effect_reflections() const;
 	void set_pathtracing_sky_shader_enabled(bool p_enabled);
 	bool is_pathtracing_sky_shader_enabled() const;
 

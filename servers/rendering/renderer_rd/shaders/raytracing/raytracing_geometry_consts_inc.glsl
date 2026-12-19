@@ -20,8 +20,7 @@ const uint FLAG_PICTURE_CHANGED = 4096u;
 // The shadow rays' copy of a transparent surface (rendering/pathtracing/transparent_shadows): its any-hit filters their light.
 const uint FLAG_TRANSPARENT_SHADOW = 128u;
 #endif
-#ifdef RT_TRANSPARENCY_PEELING
-// Bits 8-10 of a front layer surface (rendering/pathtracing/max_transparency_layers): its blend mode, as the raygen peels it.
+// Bits 8-10: the raster blend mode of a peeled surface or a reflected effect.
 const uint FLAG_PEEL_BLEND_SHIFT = 8u;
 const uint FLAG_PEEL_BLEND_MASK = 7u;
 const uint PEEL_BLEND_MIX = 0u; // Mix, and OIT.
@@ -31,7 +30,8 @@ const uint PEEL_BLEND_MUL = 3u;
 const uint PEEL_BLEND_PREMUL_ALPHA = 4u;
 // A peeled surface with render_mode reactive_mask_disabled: it adds nothing to the reactive alpha (peel_camera_segment()).
 const uint FLAG_REACTIVE_MASK_DISABLED = 8192u;
-#endif
+const uint FLAG_REFLECTED_EFFECT = 16384u;
+const uint FLAG_REFLECTED_SOURCE = 32768u;
 #ifdef RT_SHADOW_GROUPS
 // rendering/pathtracing/shadow_groups: SHADOW_CASTING_SETTING_SELF_SHADOWING, its shadows fall on such instances only (a
 // receiver with it adds the SELF_SHADOWING casters' group bit to its shadow rays' mask, rt_light_shadow_mask()).

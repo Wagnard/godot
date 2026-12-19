@@ -234,11 +234,19 @@ public:
 
 private:
 	ShadowMode shadow_mode;
+	NodePath reflection_source;
+	bool auto_reflection_source = false;
+	void _update_reflection_source();
 
 protected:
 	static void _bind_methods();
+	void _notification(int p_what);
 
 public:
+	void set_reflection_source(const NodePath &p_path);
+	NodePath get_reflection_source() const;
+	void set_auto_reflection_source(bool p_enabled);
+	bool is_auto_reflection_source_enabled() const;
 	void set_shadow_mode(ShadowMode p_mode);
 	ShadowMode get_shadow_mode() const;
 

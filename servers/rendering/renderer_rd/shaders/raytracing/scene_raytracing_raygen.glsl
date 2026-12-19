@@ -174,6 +174,7 @@ bool probe_path_begin(out PathState ps, out vec3 r_origin, out vec3 r_dir) {
 	ps.throughput = vec3(1.0);
 	// As the ray a traced surface sends after its diffuse bounce, so the probe gets the indirect light such a surface there
 	// would: no per pixel writes (they are the primary ray's), and a miss takes the Environment's ambient light.
+	ps.source_weight = 1.0;
 	ps.packed_bounces_flags = pack_bounces(1u, 1u) | NON_SINGULAR_PATH_FLAG;
 	ps.rng_state = init_rng(uvec2(ray, probe), uint(get_rt_param(RT_PARAM_FRAME_INDEX)), 0x5052u);
 #ifdef NRD_ENABLED
@@ -506,6 +507,7 @@ void main() {
 			rs.throughput = vec3(1.0);
 			// As deep as a camera path; not sample zero: no primary writes. Along the transparent surface's specular lobe:
 			// a miss takes the reflected light, as the raster transparent pass reflects.
+			rs.source_weight = reflected_source_weight(fr.roughness);
 			rs.packed_bounces_flags = set_specular_lobe(pack_bounces(0u, 0u), true);
 			if (fr.roughness > SINGULAR_ROUGHNESS_MAX) {
 				rs.packed_bounces_flags |= NON_SINGULAR_PATH_FLAG;
@@ -675,6 +677,7 @@ void main() {
 		} else {
 			ps.radiance = vec3(0.0);
 			ps.throughput = vec3(1.0);
+			ps.source_weight = 1.0;
 			ps.packed_bounces_flags = (sample_idx == 0u) ? set_sample_zero(0u) : 0u;
 			ps.rng_state = init_rng(pixel, frame_index, sample_idx);
 #ifdef NRD_ENABLED
@@ -1210,6 +1213,35 @@ void main() {
 		return; \
 	}
 #include "raytracing_custom_fragment_inc.glsl"
+
+#ifdef MODE_UNSHADED
+	if ((rt_geom.flags & FLAG_REFLECTED_EFFECT) != 0u) {
+		// Raster's unshaded color is ALBEDO, including values above one. Add uses SRC_ALPHA, ONE,
+		// premultiplied alpha uses ONE, ONE_MINUS_SRC_ALPHA. Return the layer in the existing payload.
+		const uint blend = (rt_geom.flags >> FLAG_PEEL_BLEND_SHIFT) & FLAG_PEEL_BLEND_MASK;
+		if (!rt_vec3_is_finite(albedo) || (floatBitsToUint(alpha) & 0x7F800000u) == 0x7F800000u) {
+			RT_CUSTOM_REMOVED_POINT
+		}
+		// Raster's alpha scissor, which an additive or premultiplied effect may have: no any-hit runs for it.
+		if (alpha_scissor_threshold > 0.0 && alpha < alpha_scissor_threshold) {
+			RT_CUSTOM_REMOVED_POINT
+		}
+		const float coverage = clamp(alpha, 0.0, 1.0);
+		const vec3 color = max(albedo, vec3(0.0)) * (blend == PEEL_BLEND_PREMUL_ALPHA ? 1.0 : coverage);
+		if (!rt_vec3_is_finite(color)) {
+			RT_CUSTOM_REMOVED_POINT
+		}
+		payload.hit_t = gl_HitTEXT;
+		payload_write_light(payload, color, HIT_FLAG_PASS_THROUGH | HIT_FLAG_UNSHADED);
+		// These hits have no albedo. Carry transmittance and the layer's two switches in the same word.
+		uint layer_flags = (rt_geom.flags & FLAG_REFLECTED_SOURCE) != 0u ? 1u : 0u;
+#ifdef FOG_DISABLED
+		layer_flags |= 2u;
+#endif
+		payload.albedo_rg = packHalf2x16(vec2(blend == PEEL_BLEND_ADD ? 1.0 : 1.0 - coverage, float(layer_flags)));
+		return;
+	}
+#endif
 
 	// Build MaterialResult from fragment outputs.
 	MaterialResult m;

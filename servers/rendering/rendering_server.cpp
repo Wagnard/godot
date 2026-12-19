@@ -2545,6 +2545,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("light_set_max_sdfgi_cascade", "light", "cascade"), &RenderingServer::light_set_max_sdfgi_cascade);
 	ClassDB::bind_method(D_METHOD("light_set_allow_contact_shadows", "light", "enable"), &RenderingServer::light_set_allow_contact_shadows);
 
+	ClassDB::bind_method(D_METHOD("light_omni_set_reflection_source", "light", "instance", "automatic"), &RenderingServer::light_omni_set_reflection_source, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("light_omni_set_shadow_mode", "light", "mode"), &RenderingServer::light_omni_set_shadow_mode);
 
 	ClassDB::bind_method(D_METHOD("light_directional_set_shadow_mode", "light", "mode"), &RenderingServer::light_directional_set_shadow_mode);
@@ -3134,6 +3135,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing", "env", "enable", "debug_mode", "samples_per_pixel", "max_bounces", "denoiser", "sky_shader_enabled"), &RenderingServer::environment_set_pathtracing);
 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing_culling", "env", "enable", "radius", "angle"), &RenderingServer::environment_set_pathtracing_culling);
 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing_sky_sampling", "env", "enable"), &RenderingServer::environment_set_pathtracing_sky_sampling);
+	ClassDB::bind_method(D_METHOD("environment_set_pathtracing_effect_reflections", "env", "enable"), &RenderingServer::environment_set_pathtracing_effect_reflections);
 	ClassDB::bind_method(D_METHOD("environment_set_volumetric_fog", "env", "enable", "density", "albedo", "emission", "emission_energy", "anisotropy", "length", "detail_spread", "gi_inject", "temporal_reprojection", "temporal_reprojection_amount", "ambient_inject", "sky_affect"), &RenderingServer::environment_set_volumetric_fog);
 
 	ClassDB::bind_method(D_METHOD("environment_glow_set_use_bicubic_upscale", "enable"), &RenderingServer::environment_glow_set_use_bicubic_upscale);
@@ -3923,6 +3925,8 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pathtracing/nrd_plane_distance_sensitivity", PROPERTY_HINT_RANGE, "0.005,0.5,0.005"), 0.1);
 	GLOBAL_DEF("rendering/pathtracing/specular_motion_vectors", false);
 	GLOBAL_DEF("rendering/pathtracing/transparent_shadows", true);
+	GLOBAL_DEF("rendering/pathtracing/auto_link_effects", false);
+	GLOBAL_DEF_RST("rendering/pathtracing/auto_reflect_effects", false);
 	GLOBAL_DEF("rendering/pathtracing/trace_gpu_particles", true);
 	GLOBAL_DEF("rendering/pathtracing/emission_history", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/decals", PROPERTY_HINT_ENUM, "All Hits,Skip After Diffuse,Singular Only"), 0);
