@@ -8033,8 +8033,10 @@ void RenderForwardClustered::_rt_precache_surface_material(const GeometryInstanc
 	const GeometryInstanceForwardClustered *ginstance = p_surface->owner;
 	const RSE::InstanceType base_type = ginstance->data->base_type;
 	if (base_type == RSE::INSTANCE_PARTICLES) {
-		// Traced particles: their opaque and cut-out draw passes, as build_tlas() takes them (a card's material).
-		if (pt_traces_particles(ginstance) && (p_surface->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED) && p_surface->material_rid.is_valid()) {
+		// Traced particles: their opaque and cut-out draw passes (a card's material), and the additive ones seen in
+		// reflections, as build_tlas() takes them.
+		const bool effect = p_surface->shader && p_surface->shader->rt_reflected() && p_surface->shader->rt_reflects_particles();
+		if (pt_traces_particles(ginstance) && (effect || (p_surface->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED)) && p_surface->material_rid.is_valid()) {
 			rt_precache_materials.push_back(p_surface->material_rid);
 		}
 		return;

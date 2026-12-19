@@ -595,6 +595,13 @@ public:
 			return rt_reflection() == RT_REFLECTION_ALWAYS;
 		}
 
+		// Whether a GPUParticles3D draw pass with this shader can be a reflected effect. Nothing evaluates vertex() for a
+		// particle: one that faces the camera by writing MODELVIEW_MATRIX, without a billboard render mode, would be turned
+		// wrong in the reflections. It is left out of them.
+		_FORCE_INLINE_ bool rt_reflects_particles() const {
+			return (rt ? rt->blend_mode : blend_mode) == BLEND_MODE_ADD && (!writes_modelview_or_projection || billboard.is_camera_dependent());
+		}
+
 		_FORCE_INLINE_ bool rt_emitter() const {
 			return (rt ? rt->uses_emission : uses_emission) && !rt_reflection_disabled(rt);
 		}

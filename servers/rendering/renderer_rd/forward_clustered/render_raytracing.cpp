@@ -6343,9 +6343,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			const RenderingBillboard::Camera prev_billboard_camera = _billboard_camera(p_render_data->scene_data->prev_cam_transform, p_render_data->scene_data->prev_cam_projection);
 
 			for (const RenderForwardClustered::GeometryInstanceSurfaceDataCache *part_surf = inst->surface_caches; part_surf; part_surf = part_surf->next) {
-				// The opaque and cut-out draw passes (the cards of RenderForwardClustered::pt_traces_particles_surface(), or
-				// pathtracing_rasterized ones, traced for the other rays); transparent ones stay the raster transparent pass's.
-				if (!(part_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED) || !_rt_has_triangles(part_surf->primitive)) {
+				// Additive effects keep their raster camera pass. surface_mask() exposes them only to reflection rays,
+				// using the same per-particle transform, color and custom data as opaque and cut-out draw passes.
+				const bool effect = _front_layer_surface(part_surf) && turns.is_reflected_effect(part_surf) && part_surf->shader->rt_reflects_particles();
+				if ((!effect && !(part_surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PT_RASTERIZED)) || !_rt_has_triangles(part_surf->primitive)) {
 					continue;
 				}
 				void *mesh_surface = part_surf->surface;
@@ -6356,28 +6357,30 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				const RID material_rid = part_surf->material_rid;
 				const uint16_t material_counter = material_storage->material_get_rt_invalidation_counter(material_rid);
 				RTMaterialData *mat_data = process_material(material_rid, material_counter);
-				if (_failed_shader_left_out(mat_data, part_surf->shader)) {
+				if ((effect && (mat_data->shader_failed || mat_data->rt_sbt_offset == 0)) || _failed_shader_left_out(mat_data, part_surf->shader)) {
 					continue;
 				}
 
 				bool material_ready = true;
 				if (mat_data->rt_sbt_offset > 0 && !p_shadows_only && !rt_shader_singleton->is_hg_ready_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
 					if (rt_shader_singleton->is_hg_failed_in_bundle(mat_data->rt_sbt_offset, p_rt_flags)) {
-						mat_data = _failed_hit_group_material(mat_data, part_surf->shader);
+						mat_data = effect ? nullptr : _failed_hit_group_material(mat_data, part_surf->shader);
 					} else {
 						material_ready = false;
 						render_info_counters.pending_surfaces++;
 						request_hit_group(mat_data->rt_sbt_offset, inst->transformed_aabb);
-						mat_data = _compiling_material_fallback(mat_data, _shader_cuts_out(part_surf->shader));
+						mat_data = effect ? nullptr : _compiling_material_fallback(mat_data, _shader_cuts_out(part_surf->shader));
 					}
 					if (!mat_data) {
 						continue;
 					}
 				}
 
-				// As a MultiMesh's: forced opaque unless the material cuts out.
+				// Reflected effects evaluate coverage in closest-hit, including alpha scissor, as for MultiMeshes.
 				uint32_t inst_flags = 0;
-				if (mat_data->rt_sbt_offset > 0) {
+				if (effect) {
+					inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
+				} else if (mat_data->rt_sbt_offset > 0) {
 					const SceneShaderRaytracing::CustomShaderEntry *cse = rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
 					if (!cse || (!cse->uses_alpha_clip && cse->alpha_texture_buffer_offset == UINT32_MAX)) {
 						inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
