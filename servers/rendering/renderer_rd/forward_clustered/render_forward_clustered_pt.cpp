@@ -338,6 +338,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// effects, drawn into a target of their own. With rendering/pathtracing/max_transparency_layers, the surfaces the camera
 	// rays peel end the second range: the transparent pass draws only those the TLAS left out.
 	uint32_t rasterized_count = 0;
+	bool transparent_motion_drawn = false;
 	uint32_t rr_layer_from = UINT32_MAX;
 	uint32_t peel_from = UINT32_MAX;
 	{
@@ -1137,7 +1138,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				motion_params.exclude_after_upscaler = after_temporal_resolve_surfaces;
 				// As its transparent pass: under FSR such surfaces write their reduced reactive value in this pass.
 				motion_params.no_reactive_alpha = using_upscaling && scale_type != SCALE_3D_DLSS;
-				_render_transparent_motion_vectors(motion_params, rasterized_count, alpha_count, rb_data, p_render_data->render_region);
+				transparent_motion_drawn = _render_transparent_motion_vectors(motion_params, rasterized_count, alpha_count, rb_data, p_render_data->render_region);
 			}
 		}
 
@@ -1177,7 +1178,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			dlss_rr_guides.transparency_layer = rr_transparency_layer;
 			dlss_rr_guides.depth = raytracing->dlss_rr_get_depth(rb.ptr());
 		}
-		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, dlss_rr_guides);
+		// The camera raygen writes every velocity, including the sky. Only raster draws or a compositor
+		// can replace it with a sentinel that needs camera reprojection before upscaling.
+		const bool motion_vectors_complete = rasterized_count == 0 && !transparent_motion_drawn && p_render_data->compositor.is_null() && p_render_data->scene_data->view_count == 1;
+		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, dlss_rr_guides, motion_vectors_complete);
 	}
 
 	if (scale_type != SCALE_3D_DLSS) {

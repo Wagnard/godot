@@ -863,7 +863,7 @@ protected:
 	// [p_from, p_to) of the transparent list whose material has the render mode, drawn with p_params (the transparent
 	// pass' own, its color pass flags with COLOR_PASS_FLAG_MOTION_VECTORS) into the view's color pass framebuffer of those
 	// flags (color, velocity and depth). Draws nothing, and begins no draw list, when no such element is there.
-	void _render_transparent_motion_vectors(const RenderListParameters &p_params, uint32_t p_from, uint32_t p_to, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Rect2 &p_region);
+	bool _render_transparent_motion_vectors(const RenderListParameters &p_params, uint32_t p_from, uint32_t p_to, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Rect2 &p_region);
 
 	// render_mode draw_after_upscaler (SceneShaderForwardClustered::ShaderData::draw_after_upscaler). A single view with a
 	// temporal resolve whose transparent list has such surfaces leaves them out of its transparent passes
@@ -1776,7 +1776,7 @@ protected:
 	};
 
 	Scale3DMode _resolve_scale_3d_mode(Ref<RenderSceneBuffersRD> p_render_buffers) const;
-	void _render_3d_upscaling(const RenderDataRD *p_render_data, Scale3DMode p_scale_type, bool p_using_taa, double p_time_step, const DLSSRRGuideBuffers &p_dlss_rr);
+	void _render_3d_upscaling(const RenderDataRD *p_render_data, Scale3DMode p_scale_type, bool p_using_taa, double p_time_step, const DLSSRRGuideBuffers &p_dlss_rr, bool p_motion_vectors_complete);
 	// Whether this render feeds FSR frame generation (which requires motion vectors), and its inputs once depth and
 	// motion vectors are final. With DLSS upscaling the DLSS pass hands them over instead.
 	bool _feeds_fsr_frame_generation(const RenderDataRD *p_render_data) const;

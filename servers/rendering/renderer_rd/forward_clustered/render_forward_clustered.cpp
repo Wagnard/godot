@@ -949,7 +949,7 @@ void RenderForwardClustered::_render_list_with_draw_list(RenderListParameters *p
 	RD::get_singleton()->draw_list_end();
 }
 
-void RenderForwardClustered::_render_transparent_motion_vectors(const RenderListParameters &p_params, uint32_t p_from, uint32_t p_to, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Rect2 &p_region) {
+bool RenderForwardClustered::_render_transparent_motion_vectors(const RenderListParameters &p_params, uint32_t p_from, uint32_t p_to, const Ref<RenderBufferDataForwardClustered> &p_rb_data, const Rect2 &p_region) {
 	GeometryInstanceSurfaceDataCache *const *elements = p_params.elements;
 	uint32_t from = p_from;
 	while (from < p_to && !elements[from]->shader->transparent_motion_vectors) {
@@ -957,7 +957,7 @@ void RenderForwardClustered::_render_transparent_motion_vectors(const RenderList
 	}
 	if (from == p_to) {
 		// No material of this list has the render mode: no draw list, nothing compiled.
-		return;
+		return false;
 	}
 
 	RENDER_TIMESTAMP("Render Transparent Motion Vectors");
@@ -1004,6 +1004,7 @@ void RenderForwardClustered::_render_transparent_motion_vectors(const RenderList
 	RD::get_singleton()->draw_list_end();
 
 	RD::get_singleton()->draw_command_end_label();
+	return true;
 }
 
 bool RenderForwardClustered::_prepare_after_temporal_resolve(const RenderDataRD *p_render_data, bool p_temporal_resolve, uint32_t p_from) {
@@ -3167,7 +3168,7 @@ RenderForwardClustered::Scale3DMode RenderForwardClustered::_resolve_scale_3d_mo
 	}
 }
 
-void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_data, Scale3DMode p_scale_type, bool p_using_taa, double p_time_step, const DLSSRRGuideBuffers &p_dlss_rr) {
+void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_data, Scale3DMode p_scale_type, bool p_using_taa, double p_time_step, const DLSSRRGuideBuffers &p_dlss_rr, bool p_motion_vectors_complete) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 	Ref<RenderBufferDataForwardClustered> rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -3218,7 +3219,9 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			// motion vector from this matrix (the velocity buffer holds the (-1,-1) sentinel there).
 			params.reprojection = (correction * prev_proj) * Projection(RendererRD::camera_view_delta(prev_transform, cur_transform)) * (correction * cur_proj).inverse();
 
-			_decode_motion_vectors(p_render_data, params.depth, v);
+			if (!p_motion_vectors_complete) {
+				_decode_motion_vectors(p_render_data, params.depth, v);
+			}
 			rb->set_upscaler_ready(true);
 			fsr2_effect->upscale(params);
 		}
@@ -3253,7 +3256,9 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			// RenderingServer.viewport_reset_temporal_history(): a camera cut (FSR 3.1's "reset").
 			params.reset = rb->get_temporal_history_reset();
 
-			_decode_motion_vectors(p_render_data, params.depth, 0);
+			if (!p_motion_vectors_complete) {
+				_decode_motion_vectors(p_render_data, params.depth, 0);
+			}
 			fsr3_upscaler_effect->upscale(params);
 			RD::get_singleton()->draw_command_end_label();
 		}
@@ -3319,7 +3324,9 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			params.prev_cam_projection = p_render_data->scene_data->prev_cam_projection;
 			params.prev_cam_transform = p_render_data->scene_data->prev_cam_transform;
 
-			_decode_motion_vectors(p_render_data, params.depth, v);
+			if (!p_motion_vectors_complete) {
+				_decode_motion_vectors(p_render_data, params.depth, v);
+			}
 			if (p_dlss_rr.active && rb_data->dlss_rr_picture_changed) {
 				// A sprite that changed its picture in place did not move: RR would keep blending the previous picture into the
 				// new one, worst in the shade, where the two have no other difference it could see.
@@ -4389,7 +4396,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	if (rb_data.is_valid() && (using_upscaling || using_taa)) {
-		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, DLSSRRGuideBuffers());
+		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, DLSSRRGuideBuffers(), false);
 	}
 
 	if (scale_type != SCALE_3D_DLSS) {
