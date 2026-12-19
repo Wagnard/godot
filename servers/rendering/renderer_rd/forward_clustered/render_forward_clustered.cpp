@@ -7590,7 +7590,9 @@ static RD::FramebufferFormatID _get_reflection_probe_depth_framebuffer_format_fo
 	return RD::get_singleton()->framebuffer_format_create(Vector<RD::AttachmentFormat>(attachments));
 }
 
-const RD::DataFormat RenderForwardClustered::pt_rr_material_formats[PT_RR_MATERIAL_ATTACHMENT_COUNT] = { RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R32_SFLOAT, RD::DATA_FORMAT_D32_SFLOAT };
+// The shared material shader also outputs emission at location 3. The guide pass never samples it,
+// so use the same four-channel format as its other color targets instead of an HDR attachment.
+const RD::DataFormat RenderForwardClustered::pt_rr_material_formats[PT_RR_MATERIAL_ATTACHMENT_COUNT] = { RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R32_SFLOAT, RD::DATA_FORMAT_D32_SFLOAT };
 
 uint32_t RenderForwardClustered::_pt_rr_material_usage_bits(int p_attachment) {
 	const uint32_t attachment_bit = p_attachment == PT_RR_MATERIAL_ATTACHMENT_COUNT - 1 ? RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
