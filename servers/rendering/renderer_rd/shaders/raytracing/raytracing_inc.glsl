@@ -97,7 +97,7 @@ vec3 rt_hit_point(vec3 p_origin, vec3 p_dir, float p_t) {
 
 #define HIT_FLAG_UNSHADED (1u << 28u)
 #define HIT_FLAG_SPECULAR_DISABLED (1u << 29u)
-#define HIT_FLAG_PASS_THROUGH (1u << 30u) // vertex() removed the point: the ray goes on from the hit, the path unchanged.
+#define HIT_FLAG_PASS_THROUGH (1u << 30u) // vertex() removed the point: the same ray goes on past the hit (path_drop_hit()).
 #define HIT_FLAG_DEBUG (1u << 31u) // A debug view: emissive is the pixel's color.
 
 // The shared exponent format of GL_EXT_texture_shared_exponent (N = 9, B = 15), as the extension's specification encodes it.
@@ -281,8 +281,8 @@ void payload_write_light(inout PathPayload p, vec3 p_light, uint p_flags) {
 #endif
 }
 
-/// A point vertex() removed (HIT_FLAG_PASS_THROUGH): the ray goes on from the hit, past its triangle, which needs the
-/// triangle's normal and spawn offset (rt_spawn_point()).
+/// A point vertex() removed (HIT_FLAG_PASS_THROUGH): a path's ray goes on past the hit's distance (path_drop_hit()). The
+/// triangle's normal and spawn offset are for debug_transparency_layers(), which starts a new ray there (rt_spawn_point()).
 void payload_write_pass_through(inout PathPayload p, vec3 p_geometry_normal, float p_spawn_offset) {
 	payload_write_light(p, vec3(0.0), HIT_FLAG_PASS_THROUGH);
 	p.oct_geometry_normal = packUnorm2x16(vec3_to_oct(p_geometry_normal));

@@ -50,9 +50,9 @@ vec3 fog_sample_radiance(vec3 vertex, float mip_level) {
 ///   length). The exponential fog over the segment's length. The depth fog is a distance from the camera
 ///   (fog_depth_begin, fog_depth_end), which no other segment has: none there, as Unreal's path tracer leaves out the
 ///   fog's camera distance controls. The height fog, which Godot defines by a point's height alone, whatever its distance,
-///   at the surface the segment ends on (p_surface: false for a point vertex() removed, which the segment goes through).
+///   at the surface the segment ends on. A hit the ray drops (path_drop_hit()) does not end it.
 ///   The fog's color (sun scatter, aerial perspective) is the one seen along the segment.
-void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float p_segment_t, bool p_camera_segment, bool p_surface, inout vec3 radiance, inout vec3 throughput) {
+void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float p_segment_t, bool p_camera_segment, inout vec3 radiance, inout vec3 throughput) {
 	if (!RT_FOG_ENABLED()) {
 		return;
 	}
@@ -72,7 +72,7 @@ void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float p_segment_t, boo
 		if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_DEPTH_FOG) == 0u) {
 			fog.a = 1.0 - exp(min(0.0, -p_segment_t * scene_data_block.data.fog_density));
 		}
-		if (p_surface && abs(scene_data_block.data.fog_height_density) >= 0.0001) {
+		if (abs(scene_data_block.data.fog_height_density) >= 0.0001) {
 			const float y_dist = world_hit.y - scene_data_block.data.fog_height;
 			fog.a = max(fog.a, 1.0 - exp(min(0.0, y_dist * scene_data_block.data.fog_height_density)));
 		}
@@ -329,11 +329,6 @@ void path_cone_init_camera(inout PathState ps, vec3 p_ray_dir) {
 	ps.cone_lobe_scale = RT_CONE_PRIMARY_LOBE_SCALE;
 }
 
-/// The cone reaches a surface p_hit_t along its ray and goes on from it unchanged (a point vertex() removed).
-void path_cone_advance(inout PathState ps, float p_hit_t) {
-	ps.cone_width += ps.cone_spread * p_hit_t; // Ray Tracing Gems, chapter 20, Eq. 35.
-}
-
 /// The cone reaches a surface p_hit_t along its ray and leaves it along a direction sampled in a lobe of that surface.
 /// Its spread changes by the lobe's width and by the surface's curvature, which the closest hit measured for this cone
 /// (p_curvature_spread, hit_cone_curvature_spread()): JCGT 2021, section 4, "the spread change from curvature and the
@@ -388,7 +383,7 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	// Environment fog for this ray segment (before surface contribution), unless the material asks for none (render_mode
 	// fog_disabled): raster leaves its surface unfogged, the path tracer the segments that reach it.
 	if ((materials[r.geometry_idx].flags & MAT_FLAG_FOG_DISABLED) == 0u) {
-		apply_segment_fog(p_ray_origin, p_ray_dir, r.hit_t, p_camera_segment, true, ps.radiance, ps.throughput);
+		apply_segment_fog(p_ray_origin, p_ray_dir, r.hit_t, p_camera_segment, ps.radiance, ps.throughput);
 	}
 
 	// Emissive contribution; raster's unshaded output is the albedo alone. An unshaded surface is seen, in reflections too,
@@ -725,10 +720,6 @@ bool debug_reflection_view(int p_mode, inout PathState ps, HitRecord r, bool p_m
 		return false;
 	}
 	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
-	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
-		return true;
-	}
 	if (p_mode == 1) {
 		if (first) {
 			ps.packed_bounces_flags = inc_total_bounce(ps.packed_bounces_flags);
@@ -855,10 +846,6 @@ bool debug_shadow_blocker_view(inout PathState ps, HitRecord r, bool p_missed, i
 		return false;
 	}
 	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
-	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
-		return true;
-	}
 	ps.radiance = debug_directional_shadow_blocker(hit_pos, r);
 	return false;
 }
@@ -876,13 +863,6 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 		return false;
 	}
 	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
-	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
-#ifdef RT_RAY_CONES
-		path_cone_advance(ps, r.hit_t);
-#endif
-		return true;
-	}
 	if (r.metalness >= 0.5 && get_total_bounces(ps.packed_bounces_flags) < RT_GET_MAX_BOUNCES()) {
 		ps.packed_bounces_flags = inc_total_bounce(ps.packed_bounces_flags);
 #ifdef RT_RAY_CONES
@@ -905,6 +885,37 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 }
 #endif // RT_DEBUG_ENABLED
 
+// ============================================================================
+// DROPPED HITS
+// ============================================================================
+// A hit on a point vertex() removed (HIT_FLAG_PASS_THROUGH), or on an instance a camera ray fades out, shows what is
+// behind it. trace_path_ray() records it and returns; its caller calls it again for the same bounce while path_drop_count is
+// not 0. The same ray, from one representable float past the hit (as peel_next_tmin()): its origin, direction, cone and
+// instance mask stay, so the next hit's distance, fog, depth and motion are those of a ray that never met the dropped one.
+
+// The hits one ray may drop. Past them a fading instance is kept, and a removed point ends the path as the background.
+const uint PATH_MAX_DROPS = 32u;
+
+// Where the path's ray starts, and the hits it dropped: 0 again once a hit or a miss is kept.
+float path_ray_tmin = 0.001;
+uint path_drop_count = 0u;
+
+// Where the path's ray ends.
+const float PATH_RAY_TMAX = 10000.0;
+
+/// Whether the ray may drop a hit at p_t and go on. Not from a hit at the ray's very end, which an intersection shader can
+/// report: the next ray would start past its end, which no API allows (Vulkan, VUID-RuntimeSpirv-OpTraceRayKHR-06357; DXR
+/// specification, "Ray extents").
+bool path_can_drop_hit(float p_t) {
+	return path_drop_count < PATH_MAX_DROPS && p_t < PATH_RAY_TMAX;
+}
+
+/// The ray drops its hit at p_t: only after path_can_drop_hit().
+void path_drop_hit(float p_t) {
+	path_ray_tmin = uintBitsToFloat(floatBitsToUint(p_t) + 1u);
+	path_drop_count++;
+}
+
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
 // ============================================================================
 // VISIBILITY RANGE FADES (rendering/visibility_range/dithered_fade)
@@ -919,7 +930,7 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 // The same number for the rasterizer and the rays is what Ray Tracing Gems II recommends for such transitions (ch. 26,
 // "Ray Traced Level of Detail Cross-Fades Made Easy", 26.3).
 //
-// trace_path_ray() drops the hit and returns; its caller traces the camera ray again (visibility_fade_dropped), from
+// trace_path_ray() drops the hit and returns; its caller traces the camera ray again (path_drop_count != 0u), from
 // past that hit, by the same trace call. Not a loop around that call: with hit objects, NVIDIA's Vulkan driver hung the
 // GPU on every form of one in the raygen (a second trace into the hit object, a loop of probe hit objects, of ray
 // queries), and on D3D12 a hit object read after a conditional second trace would be two values, which Mesa's
@@ -927,44 +938,16 @@ bool debug_texture_mip_view(inout PathState ps, HitRecord r, bool p_missed, inou
 #include "../visibility_range_fade_inc.glsl"
 
 #define VISIBILITY_FADE_DITHERED 0x100u // RT_VISIBILITY_FADE_DITHERED: GeometryData.visibility_fade holds a fade.
-// The hits a camera ray may drop: the triangles of the fading instances it crosses (the leaves of a bush). Past them
-// the next hit is kept, fading or not.
-#define VISIBILITY_FADE_MAX_DROPS 32u
-
-// The pixel's camera ray, between two calls of trace_path_ray(): where it starts (past the last hit it dropped), the
-// hits it dropped, and whether the last call dropped one (the caller traces the ray again, and clears it).
-float visibility_fade_tmin = 0.001;
-uint visibility_fade_count = 0u;
-bool visibility_fade_dropped = false;
-
-/// Whether this pixel's camera ray drops its hit on the instance of the geometry record p_geometry_idx.
-bool visibility_fade_drops(uint p_geometry_idx) {
+/// Whether this pixel's camera ray drops its hit at p_t on the instance of the geometry record p_geometry_idx.
+bool visibility_fade_drops(uint p_geometry_idx, float p_t) {
 	const uint fade = geometries[p_geometry_idx].visibility_fade;
-	if ((fade & VISIBILITY_FADE_DITHERED) == 0u || visibility_fade_count >= VISIBILITY_FADE_MAX_DROPS) {
+	if ((fade & VISIBILITY_FADE_DITHERED) == 0u || !path_can_drop_hit(p_t)) {
 		return false;
 	}
 	// As the rasterizer's fragment shader: the fade in the 8 bits of its instance flags, at the pixel's center.
 	return float(fade & 0xFFu) / 255.0 <= visibility_range_fade_threshold(vec2(gl_LaunchIDEXT.xy) + vec2(0.5), scene_data_block.data.taa_jitter, scene_data_block.data.frame_number);
 }
 
-/// The camera ray dropped its hit at p_t: it starts again one representable float further, the same ray otherwise, so
-/// that the next hit's distance, position and depth are those of a ray that never met the instance.
-void visibility_fade_drop(float p_t) {
-	visibility_fade_tmin = uintBitsToFloat(floatBitsToUint(p_t) + 1u);
-	visibility_fade_count++;
-	visibility_fade_dropped = true;
-}
-
-/// The camera ray kept its hit, or left the scene: the next sample's starts over.
-void visibility_fade_keep() {
-	visibility_fade_tmin = 0.001;
-	visibility_fade_count = 0u;
-}
-
-// Where trace_path_ray()'s ray starts: fade_ray is its camera ray.
-#define PATH_RAY_TMIN (fade_ray ? visibility_fade_tmin : 0.001)
-#else
-#define PATH_RAY_TMIN 0.001
 #endif // VISIBILITY_RANGE_DITHERED_FADE
 
 // ============================================================================
@@ -974,7 +957,7 @@ void visibility_fade_keep() {
 /// Traces the path's next ray and shades its hit. False when the path ends there (a miss, a debug view, or the shading
 /// ended it); else the ray to trace next, from the hit's spawn point (rt_spawn_point()). r_hit_t: the hit's distance.
 bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_dir, out float r_hit_t, bool p_camera_ray) {
-	if (!rt_ray_is_finite(ray_origin, ray_dir, 10000.0)) {
+	if (!rt_ray_is_finite(ray_origin, ray_dir, PATH_RAY_TMAX)) {
 		// An untraceable ray (rt_ray_is_finite(), a degenerate sample): the path ends here and brings nothing more.
 		r_hit_t = 0.0;
 		return false;
@@ -998,16 +981,15 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #endif
 #ifdef USE_SER
 	hitObjectEXT hitObject;
-	hitObjectTraceRayEXT(hitObject, tlas, ray_flags, mask, 0, 0, 0, ray_origin, PATH_RAY_TMIN, ray_dir, 10000.0, 0);
+	hitObjectTraceRayEXT(hitObject, tlas, ray_flags, mask, 0, 0, 0, ray_origin, path_ray_tmin, ray_dir, PATH_RAY_TMAX, 0);
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
 	if (fade_ray) {
 		// Read from the hit object, before any hit shader runs: a dropped hit costs its traversal only.
-		if (hitObjectIsHitEXT(hitObject) && visibility_fade_drops(uint(hitObjectGetInstanceCustomIndexEXT(hitObject)))) {
-			visibility_fade_drop(hitObjectGetRayTMaxEXT(hitObject));
+		if (hitObjectIsHitEXT(hitObject) && visibility_fade_drops(uint(hitObjectGetInstanceCustomIndexEXT(hitObject)), hitObjectGetRayTMaxEXT(hitObject))) {
+			path_drop_hit(hitObjectGetRayTMaxEXT(hitObject));
 			r_hit_t = 0.0;
 			return true;
 		}
-		visibility_fade_keep();
 	}
 #endif
 
@@ -1025,13 +1007,13 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	// call (packed_bounces_flags, hit_t): NVIDIA's Vulkan driver gave the raygen those fields back as it had written them,
 	// in most runs, instead of what the closest hit and miss shaders wrote; the rest of the payload, which only they
 	// write, came back right. The haze of PT-VK-SER-PAYLOAD-WA.md: hit_t 0, every bounce left from the camera.
-	const bool missed = !hitObjectIsHitEXT(hitObject);
+	bool missed = !hitObjectIsHitEXT(hitObject);
 	HitRecord r = hit_unpack(payload);
 	r.hit_t = missed ? 0.0 : hitObjectGetRayTMaxEXT(hitObject);
 #else
-	traceRayEXT(tlas, ray_flags, mask, 0, 0, 0, ray_origin, PATH_RAY_TMIN, ray_dir, 10000.0, 0);
+	traceRayEXT(tlas, ray_flags, mask, 0, 0, 0, ray_origin, path_ray_tmin, ray_dir, PATH_RAY_TMAX, 0);
 
-	const bool missed = is_path_terminated(payload.packed_bounces_flags);
+	bool missed = is_path_terminated(payload.packed_bounces_flags);
 	HitRecord r = hit_unpack(payload);
 #ifdef RT_RAY_CONES
 	// The miss shader leaves hit_t as the raygen wrote it: the cone, where it was 0.
@@ -1042,17 +1024,31 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
 	if (fade_ray) {
 		// Without hit objects the instance is known once its closest hit has run: a dropped hit costs its material too,
-		// and what it wrote for the pixel (depth, motion) is written again by the hit or the miss that is kept. A hit
-		// that returns no geometry index (a debug view's color, a point vertex() removed) is kept.
-		if (!missed && (r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u && visibility_fade_drops(r.geometry_idx)) {
-			visibility_fade_drop(r.hit_t);
+		// as nothing was written for the pixel yet. A debug view's color returns no geometry index: kept. Nor does a point
+		// vertex() removed: dropped below.
+		if (!missed && (r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u && visibility_fade_drops(r.geometry_idx, r.hit_t)) {
+			path_drop_hit(r.hit_t);
 			r_hit_t = 0.0;
 			return true;
 		}
-		visibility_fade_keep();
 	}
 #endif
 #endif
+	// A closest hit can still reject a point after traversal. Retry before writing any primary outputs.
+	if (!missed && (r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
+		if (path_can_drop_hit(r.hit_t)) {
+			path_drop_hit(r.hit_t);
+			r_hit_t = 0.0;
+			return true;
+		}
+		// Too many dropped hits, or the ray's very end: a miss that brings no light, with the background's guides.
+		missed = true;
+		r.hit_t = 0.0;
+		r.flags = 0u;
+		r.emissive = vec3(0.0);
+	}
+	path_drop_count = 0u;
+	path_ray_tmin = 0.001;
 	r_hit_t = r.hit_t;
 	if (get_total_bounces(ps.packed_bounces_flags) == 0u && is_sample_zero(ps.packed_bounces_flags)) {
 		// Sample 0's camera ray (rt_primary_depth): its depth and motion, as the closest hit and the miss shader computed them
@@ -1069,8 +1065,8 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 #else
 			const bool motion_ray = true;
 #endif
-			// A hit that returns no geometry index (a debug view's color, a point vertex() removed) is taken as still.
-			if (motion_ray && (r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u) {
+			// A debug color returns no geometry index and is taken as still.
+			if (motion_ray && (r.flags & HIT_FLAG_DEBUG) == 0u) {
 				rt_primary_point_motion = rt_motion_trace(ray_origin, ray_dir, r.hit_t, mask, r.geometry_idx);
 			}
 		}
@@ -1116,8 +1112,8 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	}
 #ifdef NRD_ENABLED
 	// The hit distance of the ray the primary hit's bounce traced, NRD's "hitT for 1st bounce (recommended baseline)", in
-	// its lobe. Where vertex() removed the point, the ray goes on from it and the next hit's distance counts from there.
-	if (nrd_path_stage(ps) == NRD_PATH_BOUNCE && (missed || (r.flags & HIT_FLAG_PASS_THROUGH) == 0u)) {
+	// its lobe.
+	if (nrd_path_stage(ps) == NRD_PATH_BOUNCE) {
 		ps.nrd_hit_t = missed ? NRD_MISS_HIT_T : r.hit_t;
 		ps.nrd_state = (ps.nrd_state & ~NRD_PATH_STAGE_MASK) | NRD_PATH_DONE;
 	}
@@ -1130,17 +1126,6 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	const vec3 hit_pos = rt_hit_point(ray_origin, ray_dir, r.hit_t);
 	// The camera's own ray, as far as the surface it sees: the fog to it is raster's (apply_segment_fog()).
 	const bool camera_segment = p_camera_ray && get_total_bounces(ps.packed_bounces_flags) == 0u;
-	if ((r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
-		if (!camera_segment) {
-			// The fog along the part of the segment before the point vertex() removed (the camera's is taken whole, at its end).
-			apply_segment_fog(ray_origin, ray_dir, r.hit_t, false, false, ps.radiance, ps.throughput);
-		}
-		ray_origin = rt_spawn_point(hit_pos, r, ray_dir);
-#ifdef RT_RAY_CONES
-		path_cone_advance(ps, r.hit_t);
-#endif
-		return true;
-	}
 	vec3 offset_normal;
 	vec3 next_dir;
 	if (!shade_and_bounce(ps, r, ray_origin, ray_dir, camera_segment, offset_normal, next_dir)) {

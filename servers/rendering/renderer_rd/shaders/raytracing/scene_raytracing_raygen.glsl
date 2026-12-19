@@ -525,7 +525,6 @@ void main() {
 			// for every pixel of a window close to the camera doubled the cost of the trace.
 			uint front_layer_bounces = min(max_bounces, 1u);
 			float front_reflection_t = -1.0; // -1 when the reflection reaches the sky.
-			float front_segments_t = 0.0;
 			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
 				if (bounce == front_layer_bounces) {
 					rs.packed_bounces_flags = set_unextended(rs.packed_bounces_flags);
@@ -534,11 +533,14 @@ void main() {
 				float hit_t;
 				const bool reflected_ray = get_total_bounces(rs.packed_bounces_flags) == 0u;
 				const bool goes_on = trace_path_ray(rs, ray_origin, ray_dir, hit_t, false);
+				if (path_drop_count != 0u) {
+					bounce--;
+					continue;
+				}
 				if (reflected_ray) {
 					// The distance of what is reflected, whether the path goes on from it or ends there (an unshaded surface, the
-					// last bounce); 0 for a miss. Past a point vertex() removed, the next ray's adds up.
-					front_segments_t += hit_t;
-					front_reflection_t = hit_t > 0.0 ? front_segments_t : -1.0;
+					// last bounce); 0 for a miss.
+					front_reflection_t = hit_t > 0.0 ? hit_t : -1.0;
 				}
 				if (!goes_on) {
 					break;
@@ -691,15 +693,11 @@ void main() {
 			float hit_t;
 			// The first ray leaves the rasterized instances out (a probe's own sprite among them).
 			const bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == RT_PATH_FIRST_BOUNCE);
-#ifdef VISIBILITY_RANGE_DITHERED_FADE
-			if (!probe_dispatch && visibility_fade_dropped) {
-				// The camera ray dropped its hit on an instance fading through its visibility range: the same ray again,
-				// from past that hit (trace_path_ray()). Still bounce 0: the unsigned counter wraps and comes back.
-				visibility_fade_dropped = false;
+			if (path_drop_count != 0u) {
+				// Retry the same bounce. At zero the unsigned decrement wraps and the loop increment restores zero.
 				bounce--;
 				continue;
 			}
-#endif
 			// Whether the path goes on from that surface or ends there (unshaded, a rejected bounce): it hides the front layers
 			// behind it all the same. 0: the ray missed.
 			if (sample_idx == 0u && bounce == 0u && hit_t > 0.0) {
