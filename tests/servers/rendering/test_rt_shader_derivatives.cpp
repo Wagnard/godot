@@ -88,6 +88,43 @@ TEST_CASE("[RTShaderDerivatives] Functions") {
 	CHECK(code.contains("rt_d_m_read(m_t, m_uv, rt_at(rt_push_neighbor(0), rt_value(rt_nx_m_uv), rt_pop_neighbor()), rt_at(rt_push_neighbor(1), rt_value(rt_ny_m_uv), rt_pop_neighbor()))"));
 }
 
+TEST_CASE("[RTShaderDerivatives] A coordinate offset in pixels preserves the underlying UV gradient") {
+	String functions = "vec2 m_shift(vec2 m_uv, vec2 m_offset)\n\t{\n\t\tvec2 m_px=m_offset * 2.0;\n\t\treturn m_uv + dFdx(m_uv) * m_px.x + dFdy(m_uv) * m_px.y;\t}\n";
+	String code = "{\n\tvec2 m_p=uv_interp;\n\tvec2 m_coord=m_shift(m_p, vec2(0.0));\n\tfloat m_r=length(m_coord);\n\talbedo=vec3(fwidth(m_r));\n}\n";
+	const String texture_code = fragment("{\n\tvec2 m_p=uv_interp;\n\talbedo=texture(" SAMPLER ", m_shift(m_p, vec2(1.0))).rgb;\n}\n", functions);
+	RTShaderDerivatives::apply(functions, code);
+	CHECK(functions.contains("return m_uv + rt_grad0 * m_px.x + rt_grad1 * m_px.y;"));
+	CHECK(code.contains("rt_dFdx(rt_nx_m_p, m_p)"));
+	CHECK(code.contains("rt_dFdy(rt_ny_m_p, m_p)"));
+	CHECK(code.contains("rt_nx_m_coord = rt_g_m_shift(rt_nx_m_p, vec2(0.0), rt_gradient"));
+	CHECK(code.contains("rt_ny_m_r = length(rt_ny_m_coord)"));
+	CHECK(code.contains("rt_dFdx(rt_nx_m_r, m_r)"));
+	CHECK(texture_code.contains("rt_g_m_shift(rt_ny_m_p, vec2(1.0), rt_gradient"));
+	CHECK(texture_code.count("textureGrad(") == 1);
+}
+
+TEST_CASE("[RTShaderDerivatives] Helpers with writes or texture reads are not replayed") {
+	const String code = "{\n\tvec2 m_coord=m_shift(uv_interp);\n\talbedo=vec3(fwidth(m_coord), 0.0);\n}\n";
+	for (const char *body : { "m_uv*=2.0;\n\t\treturn m_uv + dFdx(m_uv);", "return texture(" SAMPLER ", m_uv).xy + dFdx(m_uv);" }) {
+		const String functions = String("vec2 m_shift(vec2 m_uv)\n\t{\n\t\t") + body + "\t}\n";
+		const String result = fragment(code, functions);
+		CHECK_FALSE(result.contains("rt_g_m_shift"));
+		CHECK(result.count("rt_d_m_shift(") == 1);
+	}
+}
+
+TEST_CASE("[RTShaderDerivatives] Overloads never give two variants the same signature") {
+	// With its gradients added, each would be rt_g_m_shift(vec2, vec2, vec2).
+	String functions = "vec2 m_shift(vec2 m_uv)\n\t{\n\t\treturn m_uv + dFdx(m_uv) + dFdy(m_uv);\t}\nvec2 m_shift(vec2 m_uv, vec2 m_offset)\n\t{\n\t\treturn m_uv + fwidth(m_uv) * m_offset;\t}\n";
+	String code = "{\n\tvec2 m_coord=m_shift(uv_interp, vec2(1.0));\n\talbedo=vec3(fwidth(m_coord), 0.0);\n}\n";
+	RTShaderDerivatives::apply(functions, code);
+	CHECK(functions.count("vec2 m_shift(") == 2);
+	CHECK(functions.count("vec2 rt_g_m_shift(") == 1);
+	CHECK(functions.count("vec2 rt_d_m_shift(") == 1);
+	CHECK_FALSE(code.contains("rt_g_m_shift"));
+	CHECK_FALSE(code.contains("rt_d_m_shift"));
+}
+
 TEST_CASE("[RTShaderDerivatives] What has no neighbor value keeps the pixel's") {
 	// A loop's variable, an array, an output, an increment.
 	const String code = fragment("{\n\tvec2 m_uv=uv_interp;\n\tfor (float m_i=0.0;m_i < 2.0;m_i++)\n\t{\n\t\tm_uv+=vec2(m_i);\n\t}\n\tfloat m_f=0.0;\n\tm_uv+=vec2(modf(m_uv.x, m_f));\n\talbedo=texture(" SAMPLER ", m_uv * m_f).rgb;\n}\n");

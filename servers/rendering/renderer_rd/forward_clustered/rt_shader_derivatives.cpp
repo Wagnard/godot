@@ -57,6 +57,11 @@ struct Parameter {
 };
 
 struct Function {
+	struct Gradient {
+		int parameter;
+		String operation;
+	};
+	LocalVector<Gradient> gradients; // Inputs to the pure variant used when the result needs neighbor values.
 	String return_type;
 	LocalVector<Parameter> parameters;
 	LocalVector<int> differentiated; // The parameters its derivatives depend on: the calls add their neighbor values.
@@ -247,6 +252,24 @@ class Writer {
 			const String type = p_textures || functions.has(call.name) ? _read_type(call) : String();
 			if (type.is_empty()) {
 				result += code;
+				continue;
+			}
+			const Function *function = functions.getptr(call.name);
+			Call nested;
+			if (function && !function->gradients.is_empty() && !has_side_effect(code) && !find_call(code, 0, output_calls, nested) && !find_call(code, 0, derivative_calls, nested)) {
+				// Keep the first differences fixed across the footprint. Only ordinary arguments vary.
+				Vector<String> args;
+				for (const String &arg : call.args) {
+					args.push_back(_pull_reads(arg, p_names, p_indent, r_before));
+				}
+				for (const Function::Gradient &gradient : function->gradients) {
+					const String name = "rt_gradient" + itos(temporaries++);
+					const String expression = gradient.operation + "(" + args[gradient.parameter] + ")";
+					const String value = _rewrite(expression, p_names, p_indent, &r_before);
+					r_before += p_indent + function->parameters[gradient.parameter].type + " " + name + " = " + value + ";\n";
+					args.push_back(name);
+				}
+				result += "rt_g_" + call.name + "(" + String(", ").join(args) + ")";
 				continue;
 			}
 			const String read = _rewrite(code, p_names, p_indent, &r_before);
@@ -446,6 +469,12 @@ class Writer {
 		Call call;
 		while (find_call(p_expression, from, read_calls, call)) {
 			result += p_expression.substr(from, call.start - from);
+			const Function *function = functions.getptr(call.name);
+			if (function && !function->gradients.is_empty()) {
+				for (const String &arg : call.args) {
+					result += " " + _without_reads(arg) + " ";
+				}
+			}
 			from = call.end;
 		}
 		return result + p_expression.substr(from);
@@ -678,6 +707,7 @@ class Writer {
 	// Functions of the same name: the calls do not tell which one they mean. They keep the function as it was, and nothing a
 	// derivative depends on is evaluated through them.
 	void _merge_overload(Function &r_function, const String &p_name) {
+		r_function.gradients.clear();
 		const Function &other = functions[p_name];
 		r_function.return_type = String();
 		r_function.differentiated.clear();
@@ -691,6 +721,59 @@ class Writer {
 		}
 		read_calls.insert(p_name);
 		rewritten_calls.erase(p_name);
+	}
+
+	// A helper such as uv + dFdx(uv) * offset still varies with uv. Treating the entire call
+	// as a read would make a downstream fwidth() zero. Lift direct parameter derivatives out
+	// of straight-line arithmetic so reevaluating it never nests rt_push_neighbor() calls.
+	void _write_gradient_function(const String &p_header, const String &p_body, Function &r_function, String &r_code) const {
+		Call call;
+		if (r_function.has_output || !is_float_type(r_function.return_type) || find_call(p_body, 0, read_calls, call) || find_call(p_body, 0, output_calls, call)) {
+			return;
+		}
+		for (const String &line : p_body.replace(";\t", ";\n\t").split("\n")) {
+			const String code = line.strip_edges();
+			if (code.is_empty() || code == "{" || code == "}") {
+				continue;
+			}
+			if (code.begins_with("return ")) {
+				if (has_side_effect(code)) {
+					return;
+				}
+				continue;
+			}
+			const Statement statement = _parse_statement(line);
+			if (statement.kind != Statement::DECLARATION) {
+				return;
+			}
+			for (const Declarator &declarator : statement.declarators) {
+				if (has_side_effect(declarator.value)) {
+					return;
+				}
+			}
+		}
+		LocalVector<Function::Gradient> gradients;
+		String body;
+		String extra;
+		int from = 0;
+		while (find_call(p_body, from, derivative_calls, call)) {
+			int i = 0;
+			while (i < int(r_function.parameters.size()) && r_function.parameters[i].name != call.args[0]) {
+				i++;
+			}
+			if (i == int(r_function.parameters.size()) || r_function.parameters[i].type.is_empty()) {
+				return;
+			}
+			const String name = "rt_grad" + itos(gradients.size());
+			gradients.push_back({ i, call.name });
+			body += p_body.substr(from, call.start - from) + name;
+			extra += ", " + r_function.parameters[i].type + " " + name;
+			from = call.end;
+		}
+		if (!gradients.is_empty()) {
+			r_function.gradients = std::move(gradients);
+			r_code += "\n" + p_header.trim_suffix(")") + extra + ")\n" + body + p_body.substr(from);
+		}
 	}
 
 	void _write_function(const String &p_header, const String &p_body, String &r_code) {
@@ -738,7 +821,10 @@ class Writer {
 					}
 				}
 			}
-			if (!function.differentiated.is_empty()) {
+			// Nothing calls the variants of an overloaded name (_merge_overload()), and with their added parameters those of
+			// two overloads may have the same signature: only the first one gets them.
+			if (!function.differentiated.is_empty() && !functions.has(name)) {
+				_write_gradient_function(p_header.substr(0, name_begin) + "rt_g_" + p_header.substr(name_begin), p_body, function, r_code);
 				r_code += "\n" + p_header.substr(0, name_begin) + "rt_d_" + p_header.substr(name_begin, close - name_begin) + more + ")\n" + body;
 				rewritten_calls.insert(name);
 			}
