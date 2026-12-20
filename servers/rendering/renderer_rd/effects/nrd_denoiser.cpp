@@ -302,7 +302,6 @@ struct NRDDenoiser::State {
 	NRDBinaryCache cache;
 };
 
-#define RB_NRD_CONTEXT SNAME("nrd_context")
 #define RB_NRD_SHADOW_CONTEXT SNAME("nrd_shadow_context")
 
 static RD::DataFormat _rd_format(nrd::Format p_format) {

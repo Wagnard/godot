@@ -394,6 +394,7 @@ void RenderRaytracing::dlss_rr_ensure_buffers(RenderSceneBuffersRD *p_render_buf
 void RenderRaytracing::dlss_rr_free_buffers(RenderSceneBuffersRD *p_render_buffers) {
 	ERR_FAIL_NULL(p_render_buffers);
 	p_render_buffers->clear_context(RB_SCOPE_DLSS_RR);
+	p_render_buffers->clear_context(RB_SCOPE_RT_EMISSION_HISTORY);
 }
 
 bool RenderRaytracing::dlss_rr_has_buffers(RenderSceneBuffersRD *p_render_buffers) const {
@@ -492,6 +493,10 @@ bool RenderRaytracing::nrd_get_sigma_sun(const RenderDataRD *p_render_data, Vect
 void RenderRaytracing::nrd_free_buffers(RenderSceneBuffersRD *p_render_buffers) {
 	ERR_FAIL_NULL(p_render_buffers);
 	p_render_buffers->clear_context(RB_SCOPE_NRD);
+	// The path tracer's pools are separate from SIGMA's raster shadow context.
+	if (p_render_buffers->has_custom_data(RB_NRD_CONTEXT)) {
+		p_render_buffers->get_custom_data(RB_NRD_CONTEXT)->free_data();
+	}
 }
 
 bool RenderRaytracing::nrd_has_buffers(RenderSceneBuffersRD *p_render_buffers) const {
@@ -734,6 +739,21 @@ void RenderRaytracing::cleanup_caches() {
 	cache_misses = 0;
 }
 
+void RenderRaytracing::free_pathtracing_textures(RenderSceneBuffersRD *p_render_buffers) {
+	if (dlss_rr_has_buffers(p_render_buffers) || p_render_buffers->has_texture(RB_SCOPE_RT_EMISSION_HISTORY, SNAME("emission_a"))) {
+		dlss_rr_free_buffers(p_render_buffers);
+	}
+	if (nrd_has_buffers(p_render_buffers)) {
+		nrd_free_buffers(p_render_buffers);
+	}
+	if (rt_has_texture(p_render_buffers)) {
+		p_render_buffers->clear_context(RB_SCOPE_RAYTRACING);
+	}
+	if (p_render_buffers->has_texture(RB_SCOPE_RT_TIMING, RB_TEX_RT_TIMING)) {
+		p_render_buffers->clear_context(RB_SCOPE_RT_TIMING);
+	}
+}
+
 void RenderRaytracing::free_caches_if_unused() {
 	// A few frames of margin: a view can skip frames (an UPDATE_WHEN_VISIBLE SubViewport), and rebuilding the caches
 	// is a hitch.
@@ -750,6 +770,13 @@ void RenderRaytracing::free_caches_if_unused() {
 		const RID env = RSG::scene->camera_get_effective_environment(view->camera, view->scenario);
 		if (owner->_pathtracing_is_wanted(env, view->self) || owner->raster_rt_shadows_is_used(env, view->self, view->render_buffers)) {
 			return;
+		}
+	}
+	// Use the live render buffers, not the raw keys of the state map.
+	for (const RendererViewport::Viewport *view : RSG::viewport->active_viewports) {
+		const Ref<RenderSceneBuffersRD> rb = view->render_buffers;
+		if (rb.is_valid()) {
+			free_pathtracing_textures(rb.ptr());
 		}
 	}
 	for (KeyValue<RenderSceneBuffersRD *, RTViewportState *> &kv : viewport_states) {
@@ -8621,7 +8648,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 	const bool rr_variant = p_rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED;
 	// The first diffuse bounce's emission, per view. Never read and write the same
 	// history image: reprojection can read another invocation's pixel.
-	const StringName &scope_emission = SNAME("rt_emission_history");
+	const StringName &scope_emission = RB_SCOPE_RT_EMISSION_HISTORY;
 	const bool use_history = rr_variant && single_sample_color && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/emission_history");
 	RID previous_emission, current_emission;
 	if (use_history) {

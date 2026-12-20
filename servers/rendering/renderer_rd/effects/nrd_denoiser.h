@@ -41,6 +41,8 @@
 
 class RenderSceneBuffersRD;
 
+#define RB_NRD_CONTEXT SNAME("nrd_context")
+
 namespace RendererRD {
 
 // The path tracer's denoiser on GPUs without DLSS Ray Reconstruction (PT_DENOISER_NRD_REBLUR): ReBLUR from NVIDIA's

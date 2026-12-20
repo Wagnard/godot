@@ -55,6 +55,7 @@
 
 // The path tracer's own textures, in a scope of their own so a view that stops path tracing frees them.
 #define RB_SCOPE_RAYTRACING SNAME("raytracing")
+#define RB_SCOPE_RT_EMISSION_HISTORY SNAME("rt_emission_history")
 #define RB_TEX_RAYTRACING SNAME("raytracing")
 #define RB_TEX_RT_DEPTH SNAME("rt_depth")
 #define RB_TEX_RT_FRONT_LAYER SNAME("rt_front_layer")
@@ -1652,6 +1653,7 @@ public:
 	void cleanup_caches();
 	// Release shared caches when no camera still needs ray tracing, even if no 3D view is drawn.
 	void free_caches_if_unused();
+	void free_pathtracing_textures(RenderSceneBuffersRD *p_render_buffers);
 	// A view that path traces is rasterized this frame, its variant's base still building: free_caches_if_unused() keeps
 	// the caches it will trace with, as if it had traced.
 	void keep_caches_while_waiting();

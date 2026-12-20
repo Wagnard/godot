@@ -118,14 +118,16 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			rb_data->set_single_sample(false);
 			if (waits_for_rt) {
 				// Kept for the frames it traces again: its state (the variant it traced with) and its denoiser's textures.
-			} else if (raytracing && (_keep_rt_caches() || raster_rt_shadows)) {
-				// The ray traced shadows build the view's TLAS in its state.
+			} else if (raytracing && _keep_rt_caches()) {
 				if (raytracing->dlss_rr_has_buffers(rb.ptr())) {
 					raytracing->dlss_rr_free_buffers(rb.ptr());
 				}
 				if (raytracing->nrd_has_buffers(rb.ptr())) {
 					raytracing->nrd_free_buffers(rb.ptr());
 				}
+			} else if (raytracing && raster_rt_shadows) {
+				// Ray traced shadows reuse the TLAS, but not the path tracer's output or histories.
+				raytracing->free_pathtracing_textures(rb.ptr());
 			} else if (raytracing) {
 				_free_rt_viewport_state(rb.ptr());
 			}
@@ -1780,16 +1782,8 @@ void RenderForwardClusteredPT::_age_out_motion_vectors(const RenderDataRD *p_ren
 
 void RenderForwardClusteredPT::_free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) {
 	ERR_FAIL_NULL(p_render_buffers);
-	if (p_render_buffers->has_texture(RB_SCOPE_DLSS_RR, RB_TEX_DLSS_RR_DIFFUSE_ALBEDO)) {
-		p_render_buffers->clear_context(RB_SCOPE_DLSS_RR);
-	}
-	if (p_render_buffers->has_texture(RB_SCOPE_NRD, RB_TEX_NRD_DIFFUSE)) {
-		p_render_buffers->clear_context(RB_SCOPE_NRD);
-	}
-	if (p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RAYTRACING)) {
-		p_render_buffers->clear_context(RB_SCOPE_RAYTRACING);
-	}
 	if (raytracing) {
+		raytracing->free_pathtracing_textures(p_render_buffers);
 		raytracing->free_viewport_state(p_render_buffers);
 	}
 }
