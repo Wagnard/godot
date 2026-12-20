@@ -1650,8 +1650,7 @@ public:
 	void initialize(RenderForwardClustered *p_owner);
 
 	void cleanup_caches();
-	// Frees every cache cleanup_caches() frees once no view has traced for a few frames: a game that turns path tracing
-	// off gets the memory back for raster's effects.
+	// Release shared caches when no camera still needs ray tracing, even if no 3D view is drawn.
 	void free_caches_if_unused();
 	// A view that path traces is rasterized this frame, its variant's base still building: free_caches_if_unused() keeps
 	// the caches it will trace with, as if it had traced.

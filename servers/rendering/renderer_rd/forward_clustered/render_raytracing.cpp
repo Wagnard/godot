@@ -45,6 +45,8 @@
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/rendering_method.h"
 #include "servers/rendering/rendering_rt_material_state.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -738,6 +740,17 @@ void RenderRaytracing::free_caches_if_unused() {
 	const uint32_t RT_UNUSED_FRAMES = 10;
 	if (last_trace_frame == 0 || RSG::rasterizer->get_frame_number() - MAX(last_trace_frame, last_wait_frame) <= RT_UNUSED_FRAMES) {
 		return;
+	}
+	// A paused view can lose its render buffers on resize or change its environment without
+	// drawing again. Check what the cameras need now, independently of their update modes.
+	for (const RendererViewport::Viewport *view : RSG::viewport->active_viewports) {
+		if (!RSG::scene->is_camera(view->camera)) {
+			continue;
+		}
+		const RID env = RSG::scene->camera_get_effective_environment(view->camera, view->scenario);
+		if (owner->_pathtracing_is_wanted(env, view->self) || owner->raster_rt_shadows_is_used(env, view->self, view->render_buffers)) {
+			return;
+		}
 	}
 	for (KeyValue<RenderSceneBuffersRD *, RTViewportState *> &kv : viewport_states) {
 		_free_viewport_state_internal(kv.value);

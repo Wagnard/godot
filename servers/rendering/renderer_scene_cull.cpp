@@ -2963,7 +2963,7 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 		ERR_FAIL_MSG("Unsupported camera setup.");
 	}
 
-	RID environment = _render_get_environment(p_camera, p_scenario);
+	RID environment = camera_get_effective_environment(p_camera, p_scenario);
 	RID compositor = _render_get_compositor(p_camera, p_scenario);
 
 	RENDER_TIMESTAMP("Update Occlusion Buffer")
@@ -4145,7 +4145,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	}
 }
 
-RID RendererSceneCull::_render_get_environment(RID p_camera, RID p_scenario) {
+RID RendererSceneCull::camera_get_effective_environment(RID p_camera, RID p_scenario) {
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	if (camera && scene_render->is_environment(camera->env)) {
 		return camera->env;

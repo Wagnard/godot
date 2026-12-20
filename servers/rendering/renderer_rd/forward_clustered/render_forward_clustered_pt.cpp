@@ -48,6 +48,11 @@
 
 using namespace RendererSceneRenderImplementation;
 
+static bool _keep_rt_caches() {
+	static const bool keep_caches = OS::get_singleton()->get_environment("GODOT_RT_KEEP_CACHES") == "1";
+	return keep_caches;
+}
+
 void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	ERR_FAIL_NULL(p_render_data);
 
@@ -108,13 +113,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// once no view has traced for a while, every acceleration structure and cache, for the raster effects
 		// (SDFGI, SSIL...) that take their place.
 		// GODOT_RT_KEEP_CACHES=1 keeps everything but the DLSS Ray Reconstruction textures.
-		static const bool keep_caches = OS::get_singleton()->get_environment("GODOT_RT_KEEP_CACHES") == "1";
 		if (rb_data.is_valid()) {
 			// Raster honours the viewport's 3D MSAA again.
 			rb_data->set_single_sample(false);
 			if (waits_for_rt) {
 				// Kept for the frames it traces again: its state (the variant it traced with) and its denoiser's textures.
-			} else if (raytracing && (keep_caches || raster_rt_shadows)) {
+			} else if (raytracing && (_keep_rt_caches() || raster_rt_shadows)) {
 				// The ray traced shadows build the view's TLAS in its state.
 				if (raytracing->dlss_rr_has_buffers(rb.ptr())) {
 					raytracing->dlss_rr_free_buffers(rb.ptr());
@@ -126,9 +130,6 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				_free_rt_viewport_state(rb.ptr());
 			}
 			rb->set_depth_reconstruct_requested(false);
-		}
-		if (raytracing && !is_reflection_probe && !keep_caches && !waits_for_rt) {
-			raytracing->free_caches_if_unused();
 		}
 		if (waits_for_rt && _view_draws_background_only(p_render_data->environment, rb)) {
 			// A view never drawn yet (a scene loaded path traced, an editor viewport opened on one): its background only
@@ -1711,6 +1712,11 @@ void RenderForwardClusteredPT::_rt_publish_pending_hit_groups() {
 
 void RenderForwardClusteredPT::update() {
 	RenderForwardClustered::update();
+
+	// A 2D menu may never render another 3D view. Check once per frame before any view uses the shared caches.
+	if (raytracing && !_keep_rt_caches()) {
+		raytracing->free_caches_if_unused();
+	}
 
 	if (!raytracing || !raytracing->get_shader()) {
 		return;
