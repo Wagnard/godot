@@ -530,7 +530,11 @@ public:
 					singleton->_instance_queue_update(instance, true, false);
 
 				} break;
-				case Dependency::DEPENDENCY_CHANGED_MULTIMESH_VISIBLE_INSTANCES:
+				case Dependency::DEPENDENCY_CHANGED_MULTIMESH_VISIBLE_INSTANCES: {
+					// The geometry instance updates its draw count directly. Still update shadows,
+					// but keep the surface materials and their pipelines. Bounds have their own notification.
+					singleton->_instance_queue_update(instance, false, false);
+				} break;
 				case Dependency::DEPENDENCY_CHANGED_MATERIAL: {
 					singleton->_instance_queue_update(instance, false, true);
 				} break;

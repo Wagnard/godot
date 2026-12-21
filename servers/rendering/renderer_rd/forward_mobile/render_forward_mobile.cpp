@@ -3007,7 +3007,9 @@ void RenderForwardMobile::_geometry_instance_add_surface_with_material(GeometryI
 	sdcache->surface_index = p_surface;
 
 	if (ginstance->data->dirty_dependencies) {
-		RSG::utilities->base_update_dependency(p_mesh, &ginstance->data->dependency_tracker);
+		// Tracking the MultiMesh also tracks its mesh and delivers visible count changes.
+		const RID dependency = ginstance->data->base_type == RSE::INSTANCE_MULTIMESH ? ginstance->data->base : p_mesh;
+		RSG::utilities->base_update_dependency(dependency, &ginstance->data->dependency_tracker);
 	}
 
 	//shadow
