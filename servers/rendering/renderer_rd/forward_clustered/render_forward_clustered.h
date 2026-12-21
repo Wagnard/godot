@@ -1250,12 +1250,12 @@ protected:
 		uint8_t *mapped = nullptr;
 		uint64_t mapped_frame = UINT64_MAX;
 		LocalVector<LocalVector<uint32_t>> written; // Slots written in each of the last maps (one per copy).
+		LocalVector<uint32_t> last_written_map; // Only read for slots in the written lists.
 		uint32_t map_index = 0;
 		uint32_t full_writes = 0; // Maps left that must write every slot (after the buffer was created or grown).
 
 		void ensure(uint32_t p_slot_count);
-		void begin_frame(uint32_t p_slot_count, const uint8_t *p_slots, uint64_t p_frame);
-		void write(uint32_t p_slot, const uint8_t *p_slots);
+		void upload(uint32_t p_slot_count, const uint8_t *p_slots, Span<uint32_t> p_dirty, uint64_t p_frame);
 		void free();
 	};
 	SlotUploadBuffer instance_slot_buffer;

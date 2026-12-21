@@ -1701,41 +1701,49 @@ void RenderForwardClustered::SlotUploadBuffer::ensure(uint32_t p_slot_count) {
 	for (LocalVector<uint32_t> &slots : written) {
 		slots.clear();
 	}
+	last_written_map.resize(capacity);
 	full_writes = written.size();
 	mapped_frame = UINT64_MAX;
 	mapped = nullptr;
 }
 
-void RenderForwardClustered::SlotUploadBuffer::begin_frame(uint32_t p_slot_count, const uint8_t *p_slots, uint64_t p_frame) {
+void RenderForwardClustered::SlotUploadBuffer::upload(uint32_t p_slot_count, const uint8_t *p_slots, Span<uint32_t> p_dirty, uint64_t p_frame) {
 	ensure(p_slot_count);
-	if (mapped_frame == p_frame) {
-		return;
+	const bool advance = mapped_frame != p_frame;
+	const bool full = advance && full_writes > 0;
+	if (advance) {
+		mapped = RD::get_singleton()->buffer_persistent_map_advance(buffer);
+		mapped_frame = p_frame;
+		map_index = (map_index + 1) % written.size();
+		written[map_index].clear();
+		if (full) {
+			memcpy(mapped, p_slots, size_t(p_slot_count) * slot_size);
+			full_writes--;
+		}
 	}
-	mapped = RD::get_singleton()->buffer_persistent_map_advance(buffer);
-	mapped_frame = p_frame;
-	map_index = (map_index + 1) % written.size();
-	if (full_writes > 0) {
-		memcpy(mapped, p_slots, size_t(p_slot_count) * slot_size);
-		full_writes--;
-	} else {
-		// This copy was last written written.size() maps ago: the slots written by the maps since then are stale here.
+
+	// Record real changes even on a full upload. Later list fills can change the same slot again this frame.
+	for (uint32_t slot : p_dirty) {
+		last_written_map[slot] = map_index;
+		written[map_index].push_back(slot);
+		if (!full) {
+			memcpy(mapped + size_t(slot) * slot_size, p_slots + size_t(slot) * slot_size, slot_size);
+		}
+	}
+
+	if (advance && !full) {
+		// Catch up this copy from the most recent writer only. Slots updated above are already current.
 		for (uint32_t i = 0; i < written.size(); i++) {
 			if (i == map_index) {
 				continue;
 			}
 			for (uint32_t slot : written[i]) {
-				if (slot < p_slot_count) {
+				if (slot < p_slot_count && last_written_map[slot] == i) {
 					memcpy(mapped + size_t(slot) * slot_size, p_slots + size_t(slot) * slot_size, slot_size);
 				}
 			}
 		}
 	}
-	written[map_index].clear();
-}
-
-void RenderForwardClustered::SlotUploadBuffer::write(uint32_t p_slot, const uint8_t *p_slots) {
-	memcpy(mapped + size_t(p_slot) * slot_size, p_slots + size_t(p_slot) * slot_size, slot_size);
-	written[map_index].push_back(p_slot);
 }
 
 void RenderForwardClustered::SlotUploadBuffer::free() {
@@ -1750,16 +1758,10 @@ void RenderForwardClustered::_slot_buffers_upload() {
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
 	const uint8_t *instance_data = reinterpret_cast<const uint8_t *>(instance_slots.data.ptr());
-	instance_slot_buffer.begin_frame(instance_slots.data.size(), instance_data, frame);
-	for (uint32_t slot : instance_slots_written) {
-		instance_slot_buffer.write(slot, instance_data);
-	}
+	instance_slot_buffer.upload(instance_slots.data.size(), instance_data, instance_slots_written, frame);
 
 	const uint8_t *surface_data = reinterpret_cast<const uint8_t *>(surface_slots.data.ptr());
-	surface_slot_buffer.begin_frame(surface_slots.data.size(), surface_data, frame);
-	for (uint32_t slot : surface_slots.dirty) {
-		surface_slot_buffer.write(slot, surface_data);
-	}
+	surface_slot_buffer.upload(surface_slots.data.size(), surface_data, surface_slots.dirty, frame);
 	surface_slots.dirty.clear();
 }
 
