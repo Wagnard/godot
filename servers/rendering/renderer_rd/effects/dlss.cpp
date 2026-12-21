@@ -374,12 +374,12 @@ DLSSContextInner::~DLSSContextInner() {
 	if (sl_ctx.slFreeResources != nullptr) {
 		// DLSS-RR allocates under its own feature id. DLSS-G is not freed here: DLSSGMode::eOff
 		// releases its resources, and slFreeResources(kFeatureDLSS_G) is only for eRetainResourcesWhenOff.
-		if (last_parameters.dlss_rr) {
+		if (rr_used) {
 			sl_ctx.slFreeResources(sl::kFeatureDLSS_RR, viewport);
 		}
 
 		// NIS requires slFreeResources once its tagged resources are destroyed.
-		if (sl_ctx.dlss_sharpening && last_parameters.sharpness > 0.0f) {
+		if (sharpening_used) {
 			sl_ctx.slFreeResources(sl::kFeatureNIS, viewport);
 		}
 
@@ -451,7 +451,8 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		StreamlineContext::get().get_new_frame_token();
 	}
 
-	context->last_parameters = p_params;
+	context->rr_used = context->rr_used || p_params.dlss_rr;
+	context->sharpening_used = context->sharpening_used || (StreamlineContext::get().dlss_sharpening && p_params.sharpness > 0.0f);
 	context->last_effect = this;
 
 	// The compositor's HUD-less capture, later in this frame, follows this pass's request.

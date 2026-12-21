@@ -82,7 +82,11 @@ public:
 		// Ray Reconstruction's responsivity mask, R16F (optional; DLSSEffect::rr_reads_responsivity_mask()).
 		RID dlss_rr_responsivity;
 		RID dlss_rr_transparency_layer; // Unshaded transparent effects, premultiplied RGBA, upscaled but not denoised (optional)
-	} last_parameters;
+	};
+	// Set for good by the first frame that asks for each: Streamline keeps a feature's resources until slFreeResources(),
+	// whichever feature the last frame used (path tracing switched off goes from Ray Reconstruction to Super Resolution).
+	bool rr_used = false;
+	bool sharpening_used = false;
 	DLSSEffect *last_effect = nullptr;
 	bool is_d3d12 = false;
 	int delay = 4; // Warmup frames before DLSS evaluates (Vulkan stability workaround).
