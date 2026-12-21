@@ -36,6 +36,7 @@
 #include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/self_list.h"
 #include "drivers/d3d12/rendering_shader_container_d3d12.h"
 #include "servers/rendering/rendering_device_driver.h"
@@ -143,6 +144,7 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	bool main_device = false; // Only the main device is handed to Streamline.
 	DeviceLimits device_limits;
+	SafeNumeric<uint64_t> texture_format_usages[RDD::DATA_FORMAT_MAX]; // Zero until the first successful query.
 	RDD::Capabilities device_capabilities;
 	uint32_t feature_level = 0; // Major * 10 + minor.
 	SubgroupCapabilities subgroup_capabilities;

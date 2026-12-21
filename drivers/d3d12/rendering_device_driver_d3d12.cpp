@@ -2202,6 +2202,13 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverD3D12::texture_get_usages_s
 		return 0;
 	}
 
+	// Format support is fixed for this device. Concurrent mesh loads may query the same
+	// format on a cold cache. Publish only the complete mask after both queries succeed.
+	const uint64_t cached = texture_format_usages[p_format].get();
+	if (cached != 0) {
+		return cached;
+	}
+
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT srv_rtv_support = {};
 	srv_rtv_support.Format = RD_TO_D3D12_FORMAT[p_format].general_format;
 	if (srv_rtv_support.Format != DXGI_FORMAT_UNKNOWN) { // Some implementations (i.e., vkd3d-proton) error out instead of returning empty.
@@ -2248,6 +2255,7 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverD3D12::texture_get_usages_s
 		supported.clear_flag(TEXTURE_USAGE_VRS_ATTACHMENT_BIT);
 	}
 
+	texture_format_usages[p_format].set(uint64_t(supported));
 	return supported;
 }
 
