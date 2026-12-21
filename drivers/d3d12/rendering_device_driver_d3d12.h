@@ -396,6 +396,7 @@ private:
 		} view_descs = {};
 
 		TextureInfo *main_texture = nullptr;
+		CPUDescriptorHeapPool::Allocation clear_uav;
 
 		// The castable formats the resource was created with (relaxed format casting), empty otherwise. A view may
 		// only use a format of the resource's family or of this list.

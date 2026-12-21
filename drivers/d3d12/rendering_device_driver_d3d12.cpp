@@ -1899,6 +1899,21 @@ RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p
 	tex_info->mipmaps = resource_desc.MipLevels;
 	tex_info->view_descs.srv = srv_desc;
 	tex_info->view_descs.uav = uav_desc;
+
+	// Workaround (INTEL-D3D12-PARALLEL-UAV-CLEAR-WA): on an Intel Arc Pro B50 (driver 32.0.101.9261),
+	// recreating UAVs of the same volume on several threads while their command lists record clears of
+	// it stalls the queue for seconds, then the device is removed (reproduced without Godot). SDFGI
+	// clears the same volumes from several recording slices. Keeping one immutable CPU view per volume,
+	// copied to the per-clear shader-visible slot, avoids it; MiniEngine and NVRHI clear this way too.
+	// Removal condition: an Intel driver that passes the standalone repro kept with the record.
+	if (uav_desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D && tex_info->mipmaps == 1 &&
+			(p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) &&
+			!(resource_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && _unordered_access_supported_by_format(p_view.format)) {
+		if (resource_descriptor_heap_pool.allocate(1, device.Get(), tex_info->clear_uav) == OK) {
+			device->CreateUnorderedAccessView(tex_info->resource, nullptr, &uav_desc, tex_info->clear_uav.cpu_handle);
+		}
+	}
+
 	if (relaxed_casting_available) {
 		tex_info->castable_formats.resize(relaxed_casting_format_count);
 		for (uint32_t i = 0; i < relaxed_casting_format_count; i++) {
@@ -2161,6 +2176,7 @@ RDD::TextureID RenderingDeviceDriverD3D12::_texture_create_shared_from_slice(Tex
 
 void RenderingDeviceDriverD3D12::texture_free(TextureID p_texture) {
 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
+	resource_descriptor_heap_pool.free(tex_info->clear_uav);
 	VersatileResource::free(resources_allocator, tex_info);
 }
 
@@ -5144,11 +5160,11 @@ void RenderingDeviceDriverD3D12::command_clear_color_texture(CommandBufferID p_c
 
 		for (uint32_t i = 0; i < p_subresources.mipmap_count; i++) {
 			D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = _make_ranged_uav_for_texture(tex_info, p_subresources.base_mipmap + i, p_subresources.base_layer, p_subresources.layer_count, false);
-			device->CreateUnorderedAccessView(
-					tex_info->resource,
-					nullptr,
-					&uav_desc,
-					cmd_buf_info->uav_alloc.cpu_handle);
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle = tex_info->clear_uav.cpu_handle;
+			if (!cpu_handle.ptr) {
+				cpu_handle = cmd_buf_info->uav_alloc.cpu_handle;
+				device->CreateUnorderedAccessView(tex_info->resource, nullptr, &uav_desc, cpu_handle);
+			}
 
 			DescriptorHeap::Allocation shader_visible_descriptor_allocation = _command_allocate_clear_descriptor(cmd_buf_info);
 			ERR_FAIL_COND(shader_visible_descriptor_allocation.virtual_alloc_handle == 0);
@@ -5156,7 +5172,7 @@ void RenderingDeviceDriverD3D12::command_clear_color_texture(CommandBufferID p_c
 			device->CopyDescriptorsSimple(
 					1,
 					shader_visible_descriptor_allocation.cpu_handle,
-					cmd_buf_info->uav_alloc.cpu_handle,
+					cpu_handle,
 					D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
 			if (_dxgi_format_is_integer(uav_desc.Format)) {
@@ -5167,7 +5183,7 @@ void RenderingDeviceDriverD3D12::command_clear_color_texture(CommandBufferID p_c
 				memcpy(values, p_color.as_float4_buffer(), sizeof(values));
 				cmd_buf_info->cmd_list->ClearUnorderedAccessViewUint(
 						shader_visible_descriptor_allocation.gpu_handle,
-						cmd_buf_info->uav_alloc.cpu_handle,
+						cpu_handle,
 						tex_info->resource,
 						values,
 						0,
@@ -5175,7 +5191,7 @@ void RenderingDeviceDriverD3D12::command_clear_color_texture(CommandBufferID p_c
 			} else {
 				cmd_buf_info->cmd_list->ClearUnorderedAccessViewFloat(
 						shader_visible_descriptor_allocation.gpu_handle,
-						cmd_buf_info->uav_alloc.cpu_handle,
+						cpu_handle,
 						tex_info->resource,
 						p_color.as_float4_buffer(),
 						0,
