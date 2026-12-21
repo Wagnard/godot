@@ -729,6 +729,7 @@ public:
 
 		bool uses_projector = false;
 		bool uses_softshadow = false;
+		bool pairs_with_geometry = true;
 
 		HashSet<Instance *> geometries;
 
@@ -867,6 +868,12 @@ public:
 			Instance *p_instance = (Instance *)p_data;
 
 			if (instance != p_instance && instance->pairing_aabb.intersects(p_instance->pairing_aabb) && (pair_mask & (1 << p_instance->base_type))) {
+				// Apply the same light filter when geometry moves into the light. VoxelGI still pairs with it.
+				if (p_instance->base_type == RSE::INSTANCE_LIGHT && ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) &&
+						!static_cast<InstanceLightData *>(p_instance->base_data)->pairs_with_geometry) {
+					return false;
+				}
+
 				//test is more coarse in indexer
 				p_instance->pair_check = pair_pass;
 				InstancePair *pair = pair_allocator->alloc();

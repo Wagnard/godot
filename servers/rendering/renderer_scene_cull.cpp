@@ -2037,8 +2037,15 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 
 		pair.bvh2 = &p_instance->scenario->indexers[Scenario::INDEXER_VOLUMES];
 	} else if (p_instance->base_type == RSE::INSTANCE_LIGHT) {
-		pair.pair_mask |= RSE::INSTANCE_GEOMETRY_MASK;
-		pair.bvh = &p_instance->scenario->indexers[Scenario::INDEXER_GEOMETRY];
+		// Forward+ selects lights per cluster. It only needs geometry pairs for shadow invalidation
+		// and the projector/soft shadow flags. A light dependency change also refreshes existing pairs.
+		InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
+		light->pairs_with_geometry = (geometry_instance_pair_mask & (1 << RSE::INSTANCE_LIGHT)) ||
+				light->uses_projector || light->uses_softshadow || RSG::light_storage->light_has_shadow(p_instance->base);
+		if (light->pairs_with_geometry) {
+			pair.pair_mask |= RSE::INSTANCE_GEOMETRY_MASK;
+			pair.bvh = &p_instance->scenario->indexers[Scenario::INDEXER_GEOMETRY];
+		}
 
 		RSE::LightBakeMode bake_mode = RSG::light_storage->light_get_bake_mode(p_instance->base);
 		if (bake_mode == RSE::LIGHT_BAKE_STATIC || bake_mode == RSE::LIGHT_BAKE_DYNAMIC) {
