@@ -108,6 +108,8 @@ public:
 		Vector2 jitter;
 		Vector2 prev_jitter;
 		bool reset = false;
+		// Counts the view's frames, those without traced shadows included: a light's history is only good for the next one.
+		uint64_t view_frame = 0;
 
 		uint32_t light_count = 0; // At most MAX_SHADOW_LIGHTS.
 		// Per light, in layer order: what identifies it from frame to frame (its light instance), whether it is

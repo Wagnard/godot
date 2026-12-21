@@ -134,6 +134,9 @@ public:
 		// for its path tracing variant's base draws its background only (no raster geometry, whose variants a path traced
 		// scene never compiled); once drawn, it is rasterized while it waits.
 		bool pt_view_drawn = false;
+		// RenderForwardClusteredPT: counts the view's frames, whatever each one draws. An effect that did not run on the one
+		// before has a history this frame's motion vectors do not start from (NRDDenoiser::ShadowParameters::view_frame).
+		uint64_t view_frame = 0;
 		// Its last frame drew the background only: the next traced frame drops the temporal histories, as a camera cut.
 		bool pt_background_only = false;
 		// The color buffers hold a complete image, rasterized or path traced, since they were made: what a frame that cannot

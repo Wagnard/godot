@@ -225,7 +225,9 @@ public:
 	nrd::Instance *instance = nullptr;
 	Size2i size;
 	uint32_t light_count = 0;
+	// Per layer: the light last denoised in it, and the view's frame it was (ShadowParameters::view_frame).
 	uint64_t light_ids[NRDDenoiser::MAX_SHADOW_LIGHTS] = {};
+	uint64_t light_frames[NRDDenoiser::MAX_SHADOW_LIGHTS] = {};
 	uint32_t frame_index = 0;
 	float smoothed_frame_time_ms = 1000.0f / 60.0f;
 	double last_denoise_time = 0.0;
@@ -1160,7 +1162,8 @@ bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const 
 	// A SIGMA per light, made for the most lights seen (only the first light_count are run): the count changes as lights
 	// come into view and leave it while the camera turns, and making the instance and its textures again each time cost
 	// the render thread milliseconds per change (godot3d's Mir, a fast mouse turn). Another light in a layer restarts
-	// the accumulation (its history is another light's).
+	// the accumulation (its history is another light's), and so does a light back in its layer after frames of the view that did
+	// not denoise it: its history ends before the frame this one's motion vectors start from.
 	bool lights_changed = false;
 	if (!context->instance || context->size != p_params.size || context->light_count < p_params.light_count) {
 		context->free_data();
@@ -1189,8 +1192,9 @@ bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const 
 		}
 	}
 	for (uint32_t i = 0; i < p_params.light_count; i++) {
-		lights_changed = lights_changed || context->light_ids[i] != p_params.light_ids[i];
+		lights_changed = lights_changed || context->light_ids[i] != p_params.light_ids[i] || context->light_frames[i] + 1 != p_params.view_frame;
 		context->light_ids[i] = p_params.light_ids[i];
+		context->light_frames[i] = p_params.view_frame;
 	}
 
 	// The common settings, as denoise() gives them: the world moved to the camera's position, the raster velocity buffer

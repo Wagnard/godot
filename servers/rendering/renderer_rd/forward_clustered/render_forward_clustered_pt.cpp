@@ -63,6 +63,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// Our forward clustered custom data buffer will only be available when we're rendering our normal view.
 		// This will not be available when rendering reflection probes.
 		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+		rb_data->view_frame++;
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 
@@ -114,7 +115,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		// (SDFGI, SSIL...) that take their place.
 		// GODOT_RT_KEEP_CACHES=1 keeps everything but the DLSS Ray Reconstruction textures.
 		if (rb_data.is_valid()) {
-			// Raster honours the viewport's 3D MSAA again.
+			// Raster honors the viewport's 3D MSAA again.
 			rb_data->set_single_sample(false);
 			if (waits_for_rt) {
 				// Kept for the frames it traces again: its state (the variant it traced with) and its denoiser's textures.

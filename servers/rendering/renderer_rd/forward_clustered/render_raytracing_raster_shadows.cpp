@@ -34,6 +34,7 @@
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/bindless_block.h"
 #include "servers/rendering/renderer_rd/effects/camera_reprojection.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -313,6 +314,8 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 		denoise_params.jitter = p_render_data->scene_data->taa_jitter * Vector2(size) * 0.5f;
 		denoise_params.prev_jitter = p_render_data->scene_data->prev_taa_jitter * Vector2(size) * 0.5f;
 		denoise_params.reset = rb->get_temporal_history_reset();
+		// Always there: only a view that has it traces its shadows (RenderForwardClusteredPT::_render_scene()).
+		denoise_params.view_frame = Ref<RenderForwardClustered::RenderBufferDataForwardClustered>(rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED))->view_frame;
 		denoise_params.light_count = light_count;
 		const bool denoised = p_denoiser->denoise_shadows(rb.ptr(), denoise_params);
 		RD::get_singleton()->draw_command_end_label();
