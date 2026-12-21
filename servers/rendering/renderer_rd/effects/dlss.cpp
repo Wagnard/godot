@@ -1044,6 +1044,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		fg.camera_far = p_params.z_far;
 		fg.fov_vertical_radians = Math::deg_to_rad(p_params.fovy);
 		fg.depth_inverted = p_params.reverse_depth;
+		fg.reset = p_params.reset_accumulation; // A camera cut, as FSRFrameGenerationEffect::Parameters::reset.
 		if (p_payload.hudless.valid) {
 			fg.hudless_resource = p_payload.hudless.image;
 		}
