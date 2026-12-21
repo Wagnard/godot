@@ -355,6 +355,7 @@
 		<member name="frame_generation" type="bool" setter="set_frame_generation" getter="get_frame_generation" default="false">
 			Enables Frame Generation technology on this viewport, if available. (currently DLSS 3.0 is supported - NVIDIA only)
 			[b]Note:[/b] DLSS Frame Generation requires NVIDIA Reflex to be running. If [member ProjectSettings.rendering/streamline/reflex_mode] is [code]0[/code], Reflex is automatically enabled in low latency mode for as long as frame generation is active. Frame generation is not enabled at all if Reflex is unavailable.
+			[b]Note:[/b] Only one viewport generates frames at a time: the main window's if this property is enabled on it, otherwise the first drawn viewport that enables it.
 		</member>
 		<member name="frame_generation_multiplier" type="int" setter="set_frame_generation_multiplier" getter="get_frame_generation_multiplier" default="2">
 			How many frames DLSS Frame Generation presents per rendered frame: [code]2[/code] is the classic 2x, [code]3[/code] and [code]4[/code] are Multi Frame Generation. Clamped by the renderer to what the device supports. Only effective while [member frame_generation] is enabled.

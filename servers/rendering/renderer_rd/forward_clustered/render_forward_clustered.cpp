@@ -3291,6 +3291,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			params.reactive = rb->get_internal_texture_reactive(v);
 			params.exposure = exposure;
 			params.output = rb->get_upscaled_texture(v);
+			params.on_main_window = RendererRD::FSRFrameGenerationEffect::is_on_main_window(rb->get_render_target());
 			params.dlss_g = rb->get_frame_generation();
 			params.dlss_g_frames = rb->get_frame_generation_multiplier() - 1;
 			params.preset = '?'; // FIXME: Unique preset per viewport? Does anyone need this?

@@ -43,9 +43,13 @@ void FSRFrameGenerationEffect::set_source(RID p_render_target) {
 	fsr_frame_generation_source = p_render_target;
 }
 
+bool FSRFrameGenerationEffect::is_on_main_window(RID p_render_target) {
+	return p_render_target.is_valid() && p_render_target == fsr_frame_generation_source;
+}
+
 bool FSRFrameGenerationEffect::is_source(RID p_render_target) {
 #ifdef D3D12_ENABLED
-	return p_render_target.is_valid() && p_render_target == fsr_frame_generation_source && FSRFrameGenerationD3D12::is_active();
+	return is_on_main_window(p_render_target) && FSRFrameGenerationD3D12::is_active();
 #else
 	return false;
 #endif
@@ -53,12 +57,18 @@ bool FSRFrameGenerationEffect::is_source(RID p_render_target) {
 
 void FSRFrameGenerationEffect::stop() {
 #ifdef D3D12_ENABLED
-	FSRFrameGenerationD3D12::stop_generating();
+	if (DLSSEffect::drive_frame_generation(nullptr, false, true)) {
+		FSRFrameGenerationD3D12::stop_generating();
+	}
 #endif
 }
 
 void FSRFrameGenerationEffect::prepare(const Parameters &p_params) {
 #ifdef D3D12_ENABLED
+	if (!DLSSEffect::drive_frame_generation(nullptr, true, true)) {
+		return; // From the next frame.
+	}
+
 	// FSR's prepare reads depth and motion vectors in its own dispatch, on the graph's command list.
 	RD::CallbackResource resources[2];
 	resources[0].rid = p_params.depth;

@@ -30,6 +30,9 @@
 
 #include "dlss.h"
 
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/rendering_server_globals.h"
+
 #ifdef STREAMLINE_ENABLED
 #define ENABLE_DLSS 1
 #endif
@@ -83,6 +86,28 @@ static sl::FrameToken *sl_frame_token() {
 	return sl.render_token != nullptr ? sl.render_token : sl.last_token;
 }
 #endif
+
+// The view that drives frame generation (DLSSEffect::drive_frame_generation()), and the last frame it was drawn in.
+static const void *frame_generation_view = nullptr;
+static uint64_t frame_generation_view_frame = 0;
+// The main window's view, whatever upscales it and whichever DLSS context it has.
+static const char frame_generation_main_window_view = 0;
+
+bool RendererRD::DLSSEffect::drive_frame_generation(const void *p_view, bool p_wanted, bool p_on_main_window) {
+	const void *view = p_on_main_window ? &frame_generation_main_window_view : p_view;
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	// A view no longer drawn gives its place up. 2 frames: for a viewport drawn every other frame.
+	const bool other_drives = frame_generation_view != nullptr && frame_generation_view != view && frame - frame_generation_view_frame <= 2;
+	if (other_drives && !(p_wanted && p_on_main_window)) {
+		return false;
+	}
+	// The main window's view takes over from the next frame when another one fed the generator in this one: FSR's context,
+	// made again for the new view's size, would be destroyed under the commands just recorded with it (device hung).
+	const bool other_drove_this_frame = other_drives && frame_generation_view_frame == frame;
+	frame_generation_view = p_wanted ? view : nullptr; // Null: nobody drives it, this view turns it off.
+	frame_generation_view_frame = frame;
+	return !other_drove_this_frame;
+}
 
 // The compositor's back-buffer-sized HUD-less copy and UI alpha.
 static RID frame_generation_hudless;
@@ -161,6 +186,7 @@ struct DLSSCallbackPayload {
 	DLSSContextInner *context = nullptr;
 	DLSSEffect *effect = nullptr;
 	DLSSContext::Parameters params;
+	bool drives_frame_generation = false; // DLSSEffect::drive_frame_generation()'s answer. params.dlss_g is false without it.
 	sl::FrameToken *frame_token = nullptr;
 	bool output_storage = false;
 	DLSSResolvedTexture color;
@@ -335,6 +361,9 @@ DLSSContextInner::~DLSSContextInner() {
 	if (sl_ctx.dlssg_viewport == viewport) {
 		sl_ctx.dlssg_disable();
 	}
+	if (frame_generation_view == this) {
+		frame_generation_view = nullptr;
+	}
 
 	if (sl_ctx.slFreeResources != nullptr || sl_ctx.slSetTag != nullptr) {
 		// slFreeResources requires command lists with a pending evaluation to be flushed first.
@@ -435,6 +464,9 @@ static sl::float3 sl_convert_vector(const Vector3 &vec) {
 void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	DLSSContextInner *context = (DLSSContextInner *)p_params.context;
 
+	// Asked before the warmup: the main window's view keeps its place while a change of quality makes its context again.
+	const bool drives_frame_generation = drive_frame_generation(context, p_params.dlss_g, p_params.on_main_window);
+
 	// Delay enablement
 	if (context->delay > 0) {
 		--context->delay;
@@ -455,13 +487,17 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	context->sharpening_used = context->sharpening_used || (StreamlineContext::get().dlss_sharpening && p_params.sharpness > 0.0f);
 	context->last_effect = this;
 
-	// The compositor's HUD-less capture, later in this frame, follows this pass's request.
-	frame_generation_dlssg_requested = p_params.dlss_g && dlssg_is_provider();
+	// The compositor's HUD-less capture, later in this frame, follows the request of the view that drives frame generation.
+	if (drives_frame_generation) {
+		frame_generation_dlssg_requested = p_params.dlss_g && dlssg_is_provider();
+	}
 
 	DLSSCallbackPayload *payload = memnew(DLSSCallbackPayload);
 	payload->context = context;
 	payload->effect = this;
 	payload->params = p_params;
+	payload->params.dlss_g = p_params.dlss_g && drives_frame_generation;
+	payload->drives_frame_generation = drives_frame_generation;
 	payload->frame_token = sl_frame_token();
 	payload->output_storage = dlss_output_is_storage(p_params.output);
 	payload->color = dlss_resolve_texture(p_params.color);
@@ -819,8 +855,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 	dlss_callback_lap(DLSS_SECTION_TAGS);
 
 	// Toggle DLSS Frame Generation (only enabled in game mode). On D3D12, this waits until the swap
-	// chain has been recreated with sl.dlss_g loaded.
-	if (StreamlineContext::get().slDLSSGSetOptions != nullptr && dlssg_is_provider() && StreamlineContext::get().dlssg_loaded) {
+	// chain has been recreated with sl.dlss_g loaded. Only the view that drives it: Reflex's requirement, DLSS-G's
+	// options and its unload below are the window's, not each view's.
+	if (p_payload.drives_frame_generation && StreamlineContext::get().slDLSSGSetOptions != nullptr && dlssg_is_provider() && StreamlineContext::get().dlssg_loaded) {
 		sl::DLSSGOptions dlssGOptions{};
 		// Off while a switch to FSR frame generation waits for sl.dlss_g's unload.
 		bool wantActivateDLSSG = StreamlineContext::get().dlssg_requested(p_params.dlss_g);
@@ -931,7 +968,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 	// unloaded with another swap chain recreation (section 18), but only a while after eOff: unloading
 	// it right away left the frame rate capped at the display limit divided by the generation factor
 	// until quit. Switched on again before that, sl.dlss_g simply stays.
-	if (dlssg_is_provider()) {
+	if (p_payload.drives_frame_generation && dlssg_is_provider()) {
 		StreamlineContext &sl = StreamlineContext::get();
 		if (sl.dlssg_requested(p_params.dlss_g)) {
 			sl.dlssg_unload_cancel();
@@ -1027,7 +1064,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 
 #ifdef D3D12_ENABLED
 	// AMD FSR frame generation on top of DLSS upscaling: depth and the decoded motion vectors are final here.
-	if (context->is_d3d12 && FSRFrameGenerationD3D12::is_requested() && !p_params.dlss_g) {
+	if (!p_payload.drives_frame_generation) {
+		// Another view feeds the window's only FSR context.
+	} else if (context->is_d3d12 && FSRFrameGenerationD3D12::is_requested() && !p_params.dlss_g) {
 		// Viewport.frame_generation off: no generation, context released.
 		FSRFrameGenerationD3D12::stop_generating();
 	} else if (context->is_d3d12 && FSRFrameGenerationD3D12::is_requested()) {

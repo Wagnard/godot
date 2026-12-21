@@ -62,6 +62,7 @@ public:
 		// (MotionVectorsStore::decode()) has z in [-1,1] and y flipped: do not merge the two.
 		Projection prev_cam_projection;
 		Transform3D prev_cam_transform;
+		bool on_main_window = false; // This view is the one shown on the main window (FSRFrameGenerationEffect::is_on_main_window()).
 		bool dlss_g = false;
 		int dlss_g_frames = 1; // Generated frames between two rendered ones: 1 = 2x, 2 = 3x, 3 = 4x.
 		// Upscale the color's alpha too (transparent viewports). DLSS and DLSS-RR otherwise output RGB only,
@@ -108,6 +109,12 @@ public:
 	// A frame of this context's view that shows its last image again: DLSS-G generates none from it, and goes on with the next
 	// upscale(). Render thread.
 	void pause_frame_generation(DLSSContext *p_context);
+
+	// The window has one frame generator (DLSS-G or FSR), and one view drives it: the one shown on the main window when it
+	// wants frame generation, else the first that does. Asked once per drawn view: false when another view drives it, or did earlier in this frame,
+	// and this one must then neither feed the generator nor turn it off. p_view only identifies a view that is not on the main
+	// window. Render thread only.
+	static bool drive_frame_generation(const void *p_view, bool p_wanted, bool p_on_main_window);
 
 	// Frame generation's HUD-less color, captured by the compositor after the 3D pass. Render thread only;
 	// frame_generation_wants_hudless() consumes the DLSS pass's request, so it is asked once per frame.

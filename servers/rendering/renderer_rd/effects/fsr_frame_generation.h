@@ -56,6 +56,8 @@ public:
 	// Render thread, set by the compositor around each viewport's 3D render: the render target
 	// shown on the main window, or null. Only that one feeds frame generation.
 	static void set_source(RID p_render_target);
+	// Whether p_render_target is that one, whatever generates the frames.
+	static bool is_on_main_window(RID p_render_target);
 	// Whether FSR frame generation runs and p_render_target is its source: the 3D pass must then
 	// produce motion vectors and call prepare(). Always false without D3D12.
 	static bool is_source(RID p_render_target);
