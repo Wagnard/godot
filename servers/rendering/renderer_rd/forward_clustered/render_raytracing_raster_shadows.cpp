@@ -269,7 +269,7 @@ RID RTRasterShadows::render(RenderRaytracing *p_raytracing, RTViewportState *p_s
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED)));
 	const RID tlas_set = uniform_set_cache->get_cache_vec(shader_rd, 1, uniforms);
 	if (view_set.is_null() || tlas_set.is_null()) {
-		return RID();
+		return fill_lit();
 	}
 
 	// The alpha test reads the vertices through their addresses, as the path tracer's rays do.
