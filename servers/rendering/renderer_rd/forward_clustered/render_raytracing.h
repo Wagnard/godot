@@ -486,6 +486,7 @@ enum {
 	RT_GEOM_FLAG_REACTIVE_MASK_DISABLED = 1u << 13,
 	RT_GEOM_FLAG_REFLECTED_EFFECT = 1u << 14,
 	RT_GEOM_FLAG_REFLECTED_SOURCE = 1u << 15, // The analytic specular lobe complements this emitter on rough receivers.
+	RT_GEOM_FLAG_PICTURE_CUTOUT = 1u << 16, // A sprite whose silhouette needs its any-hit even on Performance bounce rays.
 };
 
 // The facing of the traced triangles of one TLAS instance.

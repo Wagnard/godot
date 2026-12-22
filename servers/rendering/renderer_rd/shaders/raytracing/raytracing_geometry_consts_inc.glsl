@@ -32,6 +32,7 @@ const uint PEEL_BLEND_PREMUL_ALPHA = 4u;
 const uint FLAG_REACTIVE_MASK_DISABLED = 8192u;
 const uint FLAG_REFLECTED_EFFECT = 16384u;
 const uint FLAG_REFLECTED_SOURCE = 32768u;
+const uint FLAG_PICTURE_CUTOUT = 65536u; // RT_GEOM_FLAG_PICTURE_CUTOUT, including still pictures.
 #ifdef RT_SHADOW_GROUPS
 // rendering/pathtracing/shadow_groups: SHADOW_CASTING_SETTING_SELF_SHADOWING, its shadows fall on such instances only (a
 // receiver with it adds the SELF_SHADOWING casters' group bit to its shadow rays' mask, rt_light_shadow_mask()).

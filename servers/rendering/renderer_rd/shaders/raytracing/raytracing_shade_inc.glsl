@@ -292,10 +292,10 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 // rendering/pathtracing/quality_preset Performance (RT_PARAM_FLAG_PERFORMANCE): without hardware opacity micromaps, every
 // cut-out a ray crosses (foliage) runs an any-hit shader. Performance traces the rays of a path that has left a diffuse
 // or rough bounce, and the shadow rays of the hits they reach, with gl_RayFlagsOpaqueEXT (DXR RAY_FLAG_FORCE_OPAQUE): no
-// any-hit shader runs, cut-outs block them whole. The camera's rays, near-mirror reflections (singular paths) and the
-// shadows of the surfaces they reach keep their cut-outs. AMD, "Radeon Raytracing Analyzer 1.3", "Reduce number of
-// any-hit shader invocations": RAY_FLAG_FORCE_OPAQUE on all but the primary ray; NVIDIA, "Best Practices for Using NVIDIA
-// RTX Ray Tracing (Updated)": opaque wherever possible. pt-perf-preset study: forest, emulated RTX 30, -30 % Pathtracer.
+// any-hit shader runs, cut-outs block them whole. A path ray that hits a sprite retries with cut-outs (trace_path_ray()).
+// Camera rays, near-mirror reflections (singular paths) and shadows on surfaces they reach keep their cut-outs.
+// AMD, "Radeon Raytracing Analyzer 1.3", "Reduce number of any-hit shader invocations": RAY_FLAG_FORCE_OPAQUE on all but
+// the primary ray. NVIDIA, "Best Practices for Using NVIDIA RTX Ray Tracing (Updated)": opaque wherever possible.
 
 bool rt_performance_preset() {
 	return (uint(get_rt_param(RT_PARAM_FLAGS)) & RT_PARAM_FLAG_PERFORMANCE) != 0u;
@@ -572,8 +572,8 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	// multiple importance sampling (raytracing_environment_inc.glsl)
 	// =================================================================
 	RTEnvSampling env_sampling = rt_env_sampling_setup(specular_probability, roughness, !is_unextended(ps.packed_bounces_flags), dot(N, V));
-	// The lobes it samples are diffuse or rough (RT_ENV_SAMPLING_MIN_ROUGHNESS): the BRDF rays it shares them with leave
-	// non-singular, so with the Performance preset they are opaque, and so are its visibility rays.
+	// These lobes are diffuse or rough (RT_ENV_SAMPLING_MIN_ROUGHNESS). Like direct shadows on non-singular paths,
+	// Performance sky visibility rays keep the opaque approximation even for sprites.
 	env_sampling.ray_flags = rt_performance_preset() ? gl_RayFlagsOpaqueEXT : 0u;
 	if (env_sampling.diffuse || env_sampling.specular) {
 #ifdef NRD_ENABLED
@@ -910,6 +910,8 @@ const uint PATH_MAX_EFFECT_LAYERS = 16u;
 // Where the path's ray starts, and the hits it dropped: 0 again once a hit or a miss is kept.
 float path_ray_tmin = 0.001;
 uint path_drop_count = 0u;
+// Retry the current segment once with any-hit enabled, without dropping a hit or consuming an effect layer.
+bool path_retry_cutouts = false;
 
 // Where the path's ray ends.
 const float PATH_RAY_TMAX = 10000.0;
@@ -987,7 +989,8 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	const bool reflected = is_specular_lobe(ps.packed_bounces_flags) && get_diffuse_bounces(ps.packed_bounces_flags) == 0u && path_drop_count < PATH_MAX_EFFECT_LAYERS;
 	const uint mask = p_camera_ray ? RT_MASK_CAMERA : (RT_MASK_BOUNCE | (reflected ? RT_MASK_REFLECTED_EFFECT : 0));
 	// After a diffuse or rough bounce, opaque with the Performance preset (rt_performance_ray_flags()).
-	const uint ray_flags = RT_RAY_FLAGS | rt_performance_ray_flags(ps.packed_bounces_flags);
+	const uint ray_flags = RT_RAY_FLAGS | (path_retry_cutouts ? 0u : rt_performance_ray_flags(ps.packed_bounces_flags));
+	path_retry_cutouts = false;
 #ifdef VISIBILITY_RANGE_DITHERED_FADE
 	// The camera's own ray: not the first ray of a probe (trace_probe_ray()), which has no pixel.
 	const bool fade_ray = p_camera_ray && get_total_bounces(ps.packed_bounces_flags) == 0u;
@@ -1048,6 +1051,15 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	}
 #endif
 #endif
+	// FORCE_OPAQUE overrides instance opacity (DXR Ray flags, Vulkan Ray Opacity Culling). A sprite's empty
+	// texels may even emit light. Retry only rays that reached one, with the original interval and the regular
+	// any-hit shader (including its mip level, alpha hash and discard). No bounce or random number is spent.
+	if ((ray_flags & gl_RayFlagsOpaqueEXT) != 0u && !missed && (r.flags & (HIT_FLAG_PASS_THROUGH | HIT_FLAG_DEBUG)) == 0u &&
+			(geometries[r.geometry_idx].flags & FLAG_PICTURE_CUTOUT) != 0u) {
+		path_retry_cutouts = true;
+		r_hit_t = 0.0;
+		return true;
+	}
 	// A closest hit can still reject a point after traversal. Retry before writing any primary outputs.
 	if (!missed && (r.flags & HIT_FLAG_PASS_THROUGH) != 0u) {
 		// Composite nearest first, without consuming a bounce, moving the origin or altering the

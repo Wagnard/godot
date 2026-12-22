@@ -6660,6 +6660,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			geometry_data[geometry_data.size() - 1].visibility_fade = visibility_fade(inst);
 			geometry_data[geometry_data.size() - 1].material_feedback = material_feedback(surf);
 			geometry_data[geometry_data.size() - 1].flags |= shadow_group_flags(inst);
+			// SpriteBase3D reports its first picture as well as later changes. The shape matters even for a still
+			// picture, independently of the view's one-frame RR history mask and of the active denoiser.
+			if (inst->picture_changed_frame != 0 && !force_opaque && !front_layer) {
+				geometry_data[geometry_data.size() - 1].flags |= RT_GEOM_FLAG_PICTURE_CUTOUT;
+			}
 			if (inst->picture_changed_frame > picture_changed_since) {
 				geometry_data[geometry_data.size() - 1].flags |= RT_GEOM_FLAG_PICTURE_CHANGED;
 				rb_data->dlss_rr_picture_changed = true;

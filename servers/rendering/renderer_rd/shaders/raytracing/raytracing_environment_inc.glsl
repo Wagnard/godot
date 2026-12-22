@@ -82,8 +82,8 @@ struct RTEnvSampling {
 	float alpha; // GGX alpha: roughness squared.
 	float total; // The distribution's integral (RT_SKY_SAMPLING_MARGINAL_CDF's last value).
 	mat3 world_to_sky;
-	// Added to the sky visibility rays' flags: the BRDF rays' own (rendering/pathtracing/quality_preset Performance:
-	// gl_RayFlagsOpaqueEXT), so that both estimators of the sky see the same scene. shade_and_bounce() sets it.
+	// Added to the sky visibility rays' flags by shade_and_bounce(). Performance starts both estimators with
+	// gl_RayFlagsOpaqueEXT. Only the BRDF ray can retry a sprite hit, as visibility rays skip the closest hit.
 	uint ray_flags;
 };
 

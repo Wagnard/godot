@@ -535,7 +535,7 @@ void main() {
 				float hit_t;
 				const bool reflected_ray = get_total_bounces(rs.packed_bounces_flags) == 0u;
 				const bool goes_on = trace_path_ray(rs, ray_origin, ray_dir, hit_t, false);
-				if (path_drop_count != 0u) {
+				if (path_retry_cutouts || path_drop_count != 0u) {
 					bounce--;
 					continue;
 				}
@@ -696,7 +696,7 @@ void main() {
 			float hit_t;
 			// The first ray leaves the rasterized instances out (a probe's own sprite among them).
 			const bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == RT_PATH_FIRST_BOUNCE);
-			if (path_drop_count != 0u) {
+			if (path_retry_cutouts || path_drop_count != 0u) {
 				// Retry the same bounce. At zero the unsigned decrement wraps and the loop increment restores zero.
 				bounce--;
 				continue;
