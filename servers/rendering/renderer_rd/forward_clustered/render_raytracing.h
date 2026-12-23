@@ -1285,17 +1285,21 @@ public:
 private:
 	void _displace_merged_multimeshes();
 
-	// DLSS Ray Reconstruction's guides taken from the color before the transparent pass: that color, and the diffuse albedo
-	// where the camera rays missed, from the drawn background.
+	// RR's background albedo and color before transparency, then the traced reflections in that color.
 	struct SkyGuideShader {
+		enum Mode {
+			MODE_SKY,
+			MODE_FRONT_LAYER,
+			MODE_MAX,
+		};
 		struct PushConstant {
 			int32_t size[2];
-			uint32_t pad[2];
+			int32_t offset[2];
 		};
 		RaytracingSkyGuideShaderRD shader;
 		RID version;
-		RID version_shader;
-		RID pipeline;
+		RID version_shader[MODE_MAX];
+		RID pipeline[MODE_MAX];
 	} sky_guide_shader;
 
 	// The sky's sampling distribution (RTViewportState::sky_sampling_buffer): the luminance of the radiance octmap, either
@@ -1696,7 +1700,7 @@ public:
 	// upscaler's reactive mask (RenderForwardClustered::_render_scene(), apply_alpha_multiplier): the raygen writes 1 minus
 	// the reactive alpha of the layers it peeled (1 without), and the hit is opaque (alpha 1) otherwise.
 	void copy_output_texture(const RenderDataRD *p_render_data, bool p_keep_background, bool p_apply_alpha_multiplier, bool p_legacy_fog_blending);
-	void dlss_rr_write_guides_before_transparency(const RenderDataRD *p_render_data);
+	void dlss_rr_write_transparency_guide(const RenderDataRD *p_render_data, RID p_front_layer = RID());
 	void free_viewport_state(RenderSceneBuffersRD *p_render_buffers);
 
 	// Raytracing output textures (stored on the render buffers via named scopes).

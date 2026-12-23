@@ -985,11 +985,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// DLSS RR's color before transparency guide: what the transparent pass is about to draw over. And its diffuse albedo
 	// where the camera rays missed: the background as drawn.
 	if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
-		raytracing->dlss_rr_write_guides_before_transparency(p_render_data);
+		raytracing->dlss_rr_write_transparency_guide(p_render_data);
 	}
 
 	// Where raster makes the transparent pass' set (see setup_transparent_pass_sets()).
 	setup_transparent_pass_sets();
+	const RID traced_front_layer = front_layer_reflection;
 	front_layer_reflection = RID();
 
 	RID rr_transparency_layer;
@@ -1022,7 +1023,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				// for that background's lighting. Their material pass (as SDFGI's: albedo, view normal, roughness, metallic,
 				// view depth) keeps the nearest card, cut out, in a depth buffer of its own: it must not write the scene's.
 				// PTRasterizedGuides then writes what the raygen would, where that card's depth is the scene's (their depth pass,
-				// before the sky). After dlss_rr_write_guides_before_transparency(), which writes the
+				// before the sky). After dlss_rr_write_transparency_guide(), which writes the
 				// background's albedo from the color where the camera rays missed: a card in front of the sky is drawn there.
 				if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr()) && _rr_rasterized_guides_enabled()) {
 					RENDER_TIMESTAMP("Rasterized Cards RR Guides");
@@ -1065,6 +1066,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			}
 			if (raster_lit_count > rasterized_count) {
 				_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+				// DLSS-RR Programming Guide 4.1.11: include problematic transparencies in Color Before Transparency.
+				// A window otherwise preserves bright indirect samples as if they were particles. Update only traced
+				// pixels, before the separate transparency layer. Peeled surfaces already went into the first snapshot.
+				if (traced_front_layer.is_valid() && (rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED)) {
+					raytracing->dlss_rr_write_transparency_guide(p_render_data, traced_front_layer);
+				}
 			}
 			// rendering/pathtracing/max_transparency_layers: the camera rays peeled these surfaces into the traced image, but
 			// for those the TLAS left out (a hit group still compiling, a shader no hit group can run), drawn here in their
