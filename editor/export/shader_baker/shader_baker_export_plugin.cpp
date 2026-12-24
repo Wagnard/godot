@@ -256,31 +256,51 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 		return;
 	}
 
-	// Run a progress bar that waits for all shader baking tasks to finish.
-	bool progress_active = true;
-	// Cancel skips the compilations not started and packs no shader; the export itself stops at the next file it stores
-	// (the cancel holds for the export's whole progress), so a cancel here cancels the export as in "Packing".
-	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total, true);
-	editor_progress.step("Baking...", 0);
-	while (progress_active) {
-		uint32_t tasks_for_progress = 0;
+	// A single long compile must not prevent the editor from handling events or Cancel.
+	// Snapshot the oldest running job, never hold the workers' lock during an editor iteration.
+	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total + 1, true);
+	uint64_t next_update = 0;
+	while (true) {
+		uint32_t done;
+		ActiveShader oldest;
 		{
 			MutexLock lock(tasks_mutex);
-			if (tasks_processed >= tasks_total) {
-				progress_active = false;
-			} else {
-				tasks_condition.wait(lock);
-				tasks_for_progress = tasks_processed;
+			done = tasks_processed;
+			if (done >= tasks_total) {
+				break;
+			}
+			if (!active_shaders.is_empty()) {
+				oldest = active_shaders.front()->get();
 			}
 		}
-
-		if (progress_active && editor_progress.step("Baking...", tasks_for_progress)) {
-			// The user canceled: the shaders are not packed, and the export stops at its next stored file.
-			tasks_cancelled = true;
-			progress_active = false;
+		const uint64_t now = OS::get_singleton()->get_ticks_msec();
+		if (now >= next_update) {
+			String status = tasks_cancelled ? TTR("Canceling shader compilation…") : TTR("Waiting for shader workers…");
+			if (!oldest.name.is_empty()) {
+				status = vformat(tasks_cancelled ? TTR("Canceling %s (%d s)") : TTR("Compiling %s (%d s)"), oldest.name, (now - oldest.started_ms) / 1000);
+			}
+			if (editor_progress.step(vformat("%d/%d  %s", done, tasks_total, status), done)) {
+				tasks_cancelled = true;
+			}
+			next_update = now + 200;
 		}
+		OS::get_singleton()->delay_usec(20000);
 	}
 
+	// Cancel skips pending tasks and packs no shader. Still join every worker before clearing its data.
+	if (!tasks_cancelled && editor_progress.step(TTR("Writing shader cache…"), tasks_total)) {
+		tasks_cancelled = true;
+	}
+	const auto update_cache_progress = [&](const String &p_path) {
+		const uint64_t now = OS::get_singleton()->get_ticks_msec();
+		if (!tasks_cancelled && now >= next_update) {
+			next_update = now + 200;
+			// The file itself is a hash. The first directory identifies the shader family.
+			if (editor_progress.step(vformat(TTR("Caching %s"), p_path.get_slice("/", 0)), tasks_total)) {
+				tasks_cancelled = true;
+			}
+		}
+	};
 	String shader_cache_user_dir = ShaderRD::get_shader_cache_user_dir();
 	for (const ShaderGroupItem &group_item : shader_group_items) {
 		// Wait for all shader compilation tasks of the group to be finished.
@@ -288,6 +308,7 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
 		}
 
+		update_cache_progress(group_item.cache_path);
 		if (!tasks_cancelled) {
 			WorkResult work_result;
 			{
@@ -312,6 +333,7 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 
 	for (const RaytracingItem &item : raytracing_items) {
 		WorkerThreadPool::get_singleton()->wait_for_task_completion(item.task);
+		update_cache_progress(item.cache_path);
 		if (tasks_cancelled) {
 			continue;
 		}
@@ -352,6 +374,10 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			String cache_list_line;
 			while (cache_list_line = cache_list_access->get_line(), !cache_list_line.is_empty()) {
 				// Only add if it wasn't already added.
+				update_cache_progress(cache_list_line);
+				if (tasks_cancelled) {
+					break;
+				}
 				if (!shader_paths_processed.has(cache_list_line)) {
 					PackedByteArray cache_file_bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(cache_list_line));
 					if (!cache_file_bytes.is_empty()) {
@@ -363,6 +389,9 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			}
 
 			for (const String &shader_path : shader_paths_processed) {
+				if (tasks_cancelled) {
+					break;
+				}
 				cache_list_access->store_line(shader_path);
 			}
 
@@ -397,18 +426,23 @@ Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &
 		RID material_rid = material->get_rid();
 		// The export also visits a built-in material's shader: baked here already.
 		const Ref<ShaderMaterial> shader_material = material;
+		String resource_name = material->get_path().get_file();
 		if (shader_material.is_valid() && shader_material->get_shader().is_valid()) {
 			shaders_customized.insert(shader_material->get_shader()->get_rid());
+			const String shader_file = shader_material->get_shader()->get_path().get_file();
+			if (!shader_file.is_empty()) {
+				resource_name = shader_file;
+			}
 		}
 		if (material_rid.is_valid()) {
 			RendererRD::MaterialStorage::ShaderData *shader_data = singleton->material_get_shader_data(material_rid);
 			if (shader_data != nullptr) {
 				Pair<ShaderRD *, RID> shader_version_pair = shader_data->get_native_shader_and_version();
 				if (shader_version_pair.first != nullptr) {
-					_customize_shader_version(shader_version_pair.first, shader_version_pair.second);
+					_customize_shader_version(shader_version_pair.first, shader_version_pair.second, resource_name);
 				}
 			}
-			_customize_raytracing_programs(material_rid);
+			_customize_raytracing_programs(material_rid, resource_name);
 		}
 	}
 
@@ -515,7 +549,7 @@ uint64_t ShaderBakerExportPlugin::_get_customization_configuration_hash() const 
 	return customization_configuration_hash;
 }
 
-void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID p_version) {
+void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID p_version, const String &p_resource_name) {
 	const int64_t variant_count = p_shader->get_variant_count();
 	const int64_t group_count = p_shader->get_group_count();
 	LocalVector<ShaderGroupItem> group_items;
@@ -553,6 +587,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		WorkItem work_item;
 		work_item.cache_path = group_items[group].cache_path;
 		work_item.shader_name = p_shader->get_name();
+		work_item.resource_name = p_resource_name;
 		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i);
 		work_item.dynamic_buffers = p_shader->get_dynamic_buffers();
 		work_item.variant = i;
@@ -567,8 +602,23 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 	}
 }
 
+List<ShaderBakerExportPlugin::ActiveShader>::Element *ShaderBakerExportPlugin::_start_shader(const String &p_name) {
+	MutexLock lock(tasks_mutex);
+	return active_shaders.push_back({ p_name, OS::get_singleton()->get_ticks_msec() });
+}
+
+void ShaderBakerExportPlugin::_finish_shader(List<ActiveShader>::Element *p_shader) {
+	MutexLock lock(tasks_mutex);
+	if (p_shader) {
+		active_shaders.erase(p_shader);
+	}
+	tasks_processed++;
+}
+
 void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
+	List<ActiveShader>::Element *job = nullptr;
 	if (!tasks_cancelled) {
+		job = _start_shader(vformat("%s #%d", p_work_item.resource_name.is_empty() ? p_work_item.shader_name : p_work_item.resource_name, p_work_item.variant));
 		// Only process the item if the tasks haven't been cancelled by the user yet.
 		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers);
 		if (unlikely(spirv_data.is_empty())) {
@@ -590,15 +640,10 @@ void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
 		}
 	}
 
-	{
-		MutexLock lock(tasks_mutex);
-		tasks_processed++;
-	}
-
-	tasks_condition.notify_one();
+	_finish_shader(job);
 }
 
-void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material) {
+void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material, const String &p_resource_name) {
 	using RendererSceneRenderImplementation::SceneShaderRaytracing;
 	if (!raytracing_baked) {
 		return;
@@ -626,6 +671,7 @@ void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material) {
 		RaytracingWorkItem work_item;
 		work_item.cache_path = cache_path;
 		work_item.shader_name = program.name;
+		work_item.resource_name = p_resource_name;
 		for (const RD::ShaderStage stage : program.stages) {
 			work_item.stages.push_back(stage);
 		}
@@ -669,7 +715,9 @@ void ShaderBakerExportPlugin::_customize_nrd_programs() {
 }
 
 void ShaderBakerExportPlugin::_process_raytracing_work_item(RaytracingWorkItem p_work_item) {
+	List<ActiveShader>::Element *job = nullptr;
 	if (!tasks_cancelled) {
+		job = _start_shader(p_work_item.resource_name.is_empty() ? p_work_item.shader_name : "RT " + p_work_item.resource_name);
 		// As SceneShaderRaytracing compiles them at run time: each stage on its own, the binary from all of them.
 		Vector<RD::ShaderStageSPIRVData> spirv_data;
 		if (!p_work_item.spirv.is_empty()) {
@@ -703,12 +751,7 @@ void ShaderBakerExportPlugin::_process_raytracing_work_item(RaytracingWorkItem p
 		}
 	}
 
-	{
-		MutexLock lock(tasks_mutex);
-		tasks_processed++;
-	}
-
-	tasks_condition.notify_one();
+	_finish_shader(job);
 }
 
 ShaderBakerExportPlugin::ShaderBakerExportPlugin() {

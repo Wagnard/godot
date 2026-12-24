@@ -437,6 +437,11 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	PackData *pd = (PackData *)p_userdata;
 
 	const String simplified_path = simplify_path(p_info.path);
+	const int progress = 2 + p_info.file_index * 100 / p_info.file_count;
+	const bool large_file = p_data.size() >= 32 * 1024 * 1024;
+	if (large_file && pd->ep->step(vformat(TTR("Writing %s"), simplified_path.get_file()), progress)) {
+		return ERR_SKIP;
+	}
 
 	Ref<FileAccess> ftmp;
 	if (pd->use_sparse_pck) {
@@ -450,7 +455,29 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	sd.ofs = (pd->use_sparse_pck) ? 0 : pd->f->get_position();
 	sd.size = p_data.size();
 	sd.delta = p_info.delta;
-	RETURN_IF_ERROR(_encrypt_and_store_data(ftmp, p_preset, simplified_path, p_data, sd.encrypted));
+	sd.md5.resize(16);
+	if (large_file && !p_preset->get_enc_pck()) {
+		// Feed the same bytes to the pack and its checksum incrementally, so a large movie
+		// can yield to the editor. Encrypted files still go through their original writer.
+		ERR_FAIL_COND_V(ftmp.is_null(), ERR_FILE_CANT_OPEN);
+		sd.encrypted = false;
+		CryptoCore::MD5Context digest;
+		RETURN_IF_ERROR(digest.start());
+		constexpr int64_t chunk_size = 4 * 1024 * 1024;
+		for (int64_t offset = 0; offset < p_data.size(); offset += chunk_size) {
+			const int64_t size = MIN(chunk_size, p_data.size() - offset);
+			const uint8_t *bytes = p_data.ptr() + offset;
+			ERR_FAIL_COND_V(!ftmp->store_buffer(bytes, size), ERR_FILE_CANT_WRITE);
+			RETURN_IF_ERROR(digest.update(bytes, size));
+			if (pd->ep->step(vformat(TTR("Writing %d%%  %s"), (offset + size) * 100 / p_data.size(), simplified_path.get_file()), progress, false)) {
+				return ERR_SKIP;
+			}
+		}
+		RETURN_IF_ERROR(digest.finish(sd.md5.ptrw()));
+	} else {
+		RETURN_IF_ERROR(_encrypt_and_store_data(ftmp, p_preset, simplified_path, p_data, sd.encrypted));
+		RETURN_IF_ERROR(CryptoCore::md5(p_data.ptr(), p_data.size(), sd.md5.ptrw()));
+	}
 	if (!pd->use_sparse_pck) {
 		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)p_data.size(), ERR_FILE_CANT_WRITE);
 	}
@@ -462,20 +489,9 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		}
 	}
 
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			sd.md5.write[i] = hash[i];
-		}
-	}
-
 	pd->file_ofs.push_back(sd);
 
-	// TRANSLATORS: This is an editor progress label describing the storing of a file.
-	if (pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
+	if (pd->ep->step(vformat(TTR("File added: %s"), p_info.path), progress, large_file)) {
 		return ERR_SKIP;
 	}
 
@@ -550,8 +566,13 @@ Error EditorExportPlatform::_save_zip_file(const Ref<EditorExportPreset> &p_pres
 	ZipData *zd = (ZipData *)p_userdata;
 
 	zipFile zip = (zipFile)zd->zip;
+	const int progress = 2 + p_info.file_index * 100 / p_info.file_count;
+	const bool large_file = p_data.size() >= 8 * 1024 * 1024;
+	if (large_file && zd->ep->step(vformat(TTR("Compressing %s"), path.get_file()), progress)) {
+		return ERR_SKIP;
+	}
 
-	zipOpenNewFileInZip(zip,
+	const int opened = zipOpenNewFileInZip(zip,
 			path.utf8().get_data(),
 			nullptr,
 			nullptr,
@@ -562,12 +583,24 @@ Error EditorExportPlatform::_save_zip_file(const Ref<EditorExportPreset> &p_pres
 			Z_DEFLATED,
 			Z_DEFAULT_COMPRESSION);
 
-	zipWriteInFileInZip(zip, p_data.ptr(), p_data.size());
-	zipCloseFileInZip(zip);
+	ERR_FAIL_COND_V(opened != ZIP_OK, ERR_FILE_CANT_WRITE);
+	constexpr int64_t chunk_size = 1024 * 1024;
+	for (int64_t offset = 0; offset < p_data.size(); offset += chunk_size) {
+		const int64_t size = MIN(chunk_size, p_data.size() - offset);
+		if (zipWriteInFileInZip(zip, p_data.ptr() + offset, size) != ZIP_OK) {
+			zipCloseFileInZip(zip);
+			return ERR_FILE_CANT_WRITE;
+		}
+		if (large_file && zd->ep->step(vformat(TTR("Compressing %d%%  %s"), (offset + size) * 100 / p_data.size(), path.get_file()), progress, false)) {
+			zipCloseFileInZip(zip);
+			return ERR_SKIP;
+		}
+	}
+	ERR_FAIL_COND_V(zipCloseFileInZip(zip) != ZIP_OK, ERR_FILE_CANT_WRITE);
 
 	zd->file_count += 1;
 
-	if (zd->ep->step(TTR("Storing File:") + " " + p_info.path, 2 + p_info.file_index * 100 / p_info.file_count, false)) {
+	if (zd->ep->step(vformat(TTR("File added: %s"), p_info.path), progress, large_file)) {
 		return ERR_SKIP;
 	}
 
@@ -1376,7 +1409,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		}
 	};
 
-	auto add_shared_objects_and_extra_files_from_export_plugins = [&]() {
+	auto add_shared_objects_and_extra_files_from_export_plugins = [&](int p_file_index) {
 		for (int i = 0; i < export_plugins.size(); i++) {
 			if (p_so_func) {
 				for (int j = 0; j < export_plugins[i]->shared_objects.size(); j++) {
@@ -1390,7 +1423,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				EditorExportPlatform::SaveFileInfo save_info;
 				save_info.path = export_plugins[i]->extra_files[j].path;
 				save_info.source_path = save_info.path;
-				save_info.file_index = 0;
+				save_info.file_index = p_file_index;
 				save_info.file_count = paths.size();
 				err = save_proxy.save_file(p_preset, p_udata, save_info, export_plugins[i]->extra_files[j].data);
 				if (err != OK) {
@@ -1463,7 +1496,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	} customization_abort_notifier(customize_resources_plugins, customize_scenes_plugins);
 
 	// Add any files that might've been defined during the initial steps of the export plugins.
-	err = add_shared_objects_and_extra_files_from_export_plugins();
+	err = add_shared_objects_and_extra_files_from_export_plugins(0);
 	if (err != OK) {
 		return err;
 	}
@@ -1751,7 +1784,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	// Add any files that might've been defined during the final steps of the export plugins.
-	err = add_shared_objects_and_extra_files_from_export_plugins();
+	err = add_shared_objects_and_extra_files_from_export_plugins(save_info.file_index);
 	if (err != OK) {
 		return err;
 	}

@@ -32,8 +32,8 @@
 
 #include "core/object/object.h"
 #include "core/object/worker_thread_pool.h"
-#include "core/os/condition_variable.h"
 #include "core/templates/hash_set.h"
+#include "core/templates/list.h"
 #include "core/templates/rb_set.h"
 #include "editor/export/editor_export_plugin.h"
 
@@ -56,6 +56,7 @@ protected:
 	struct WorkItem {
 		String cache_path;
 		String shader_name;
+		String resource_name;
 		Vector<String> stage_sources;
 		Vector<uint64_t> dynamic_buffers;
 		int64_t variant = 0;
@@ -77,6 +78,7 @@ protected:
 	struct RaytracingWorkItem {
 		String cache_path; // Relative to the shader cache.
 		String shader_name;
+		String resource_name;
 		Vector<int> stages; // RD::ShaderStage, in the order the run time compiles them.
 		Vector<String> stage_sources;
 		PackedByteArray spirv; // NRD's: a compute stage already in SPIR-V, instead of stages and stage_sources.
@@ -119,7 +121,13 @@ protected:
 	uint32_t tasks_total = 0;
 	std::atomic<bool> tasks_cancelled;
 	BinaryMutex tasks_mutex;
-	ConditionVariable tasks_condition;
+	struct ActiveShader {
+		String name;
+		uint64_t started_ms = 0;
+	};
+	List<ActiveShader> active_shaders;
+	List<ActiveShader>::Element *_start_shader(const String &p_name);
+	void _finish_shader(List<ActiveShader>::Element *p_shader);
 
 	virtual String get_name() const override;
 	virtual bool _is_active(const Vector<String> &p_features) const;
@@ -135,10 +143,10 @@ protected:
 	virtual Node *_customize_scene(Node *p_root, const String &p_path) override;
 	virtual void _get_export_options(const Ref<EditorExportPlatform> &p_export_platform, List<EditorExportPlatform::ExportOption> *r_options) const override;
 	virtual uint64_t _get_customization_configuration_hash() const override;
-	virtual void _customize_shader_version(ShaderRD *p_shader, RID p_version);
+	virtual void _customize_shader_version(ShaderRD *p_shader, RID p_version, const String &p_resource_name = String());
 	void _process_work_item(WorkItem p_work_item);
 	// The path tracer's programs for p_material (invalid: those of no material, each variant's base).
-	void _customize_raytracing_programs(RID p_material);
+	void _customize_raytracing_programs(RID p_material, const String &p_resource_name = String());
 	void _customize_nrd_programs();
 	void _process_raytracing_work_item(RaytracingWorkItem p_work_item);
 
