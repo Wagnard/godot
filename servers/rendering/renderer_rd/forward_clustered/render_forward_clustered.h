@@ -828,7 +828,7 @@ protected:
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 	static uint32_t _count_directional_lights(const RenderDataRD *p_render_data);
 
-	struct ShadowRange {
+	struct MultiMeshRange {
 		uint8_t first;
 		uint8_t count;
 	};
@@ -836,7 +836,7 @@ protected:
 	struct RenderElementInfo {
 		enum { MAX_REPEATS = (1 << 20) - 1 };
 		// Keep the eight-byte draw record. Larger MultiMeshes use the original draw.
-		enum { MAX_SHADOW_INSTANCES = (1 << 6) - 1 };
+		enum { MAX_CULL_INSTANCES = (1 << 6) - 1 };
 		union {
 			struct {
 				uint32_t lod_index : 8;
@@ -847,8 +847,8 @@ protected:
 				uint32_t cube_face_mask : 6; // PASS_MODE_SHADOW_CUBE: the faces that see the element.
 				uint32_t uses_dither_fade : 1; // INSTANCE_DATA_FLAG_FADE_DITHER of the element's instance.
 				uint32_t uses_lightmap_specular : 1;
-				uint32_t shadow_first : 6;
-				uint32_t shadow_count : 6; // Zero draws the whole MultiMesh.
+				uint32_t multimesh_first : 6;
+				uint32_t multimesh_count : 6; // Zero draws the whole MultiMesh.
 			};
 			uint32_t value;
 		};
@@ -929,6 +929,8 @@ protected:
 
 	struct FillRenderListParameters {
 		const RenderShadowData *cascade = nullptr;
+		const AABB *sdf_region = nullptr;
+		uint32_t cull_flag = 0;
 		RenderListType render_list = RENDER_LIST_OPAQUE;
 		const RenderDataRD *render_data = nullptr;
 		PassMode pass_mode = PASS_MODE_COLOR;
@@ -1019,6 +1021,7 @@ protected:
 			FLAG_ALPHA_ANTIALIASING_ONLY = 1048576,
 			// ShaderData::traces_opaque_shadows().
 			FLAG_TRACES_OPAQUE_SHADOWS = 2097152,
+			FLAG_CULL_SDFGI = 4194304,
 		};
 
 		union {
@@ -1074,7 +1077,7 @@ protected:
 		void *surface_shadow = nullptr;
 		RID material_uniform_set_shadow;
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
-		ShadowRange shadow_range = {};
+		MultiMeshRange multimesh_range = {};
 
 		mutable Transform3D cached_final_transform;
 		mutable bool cached_final_transform_valid = false;
@@ -1427,7 +1430,7 @@ protected:
 	static bool pt_traces_particles(const GeometryInstanceForwardClustered *p_instance);
 	// The same for one of its surfaces: those drawn as cards only because the particles were not traced.
 	static bool pt_traces_particles_surface(const GeometryInstanceSurfaceDataCache *p_surface);
-	static bool _cull_cascade_surface(GeometryInstanceSurfaceDataCache *p_surface, const RenderShadowData &p_cascade);
+	static bool _cull_surface(GeometryInstanceSurfaceDataCache *p_surface, const FillRenderListParameters &p_params);
 
 	// Global data about the scene that can be used to pre-allocate resources without relying on culling.
 	struct GlobalSurfaceData {
@@ -1541,7 +1544,7 @@ protected:
 		uint32_t flags;
 		uint32_t gi_offset;
 		uint8_t cube_face_mask; // PASS_MODE_SHADOW_CUBE.
-		ShadowRange shadow_range;
+		MultiMeshRange multimesh_range;
 	};
 
 	struct ShadowElementByKey {

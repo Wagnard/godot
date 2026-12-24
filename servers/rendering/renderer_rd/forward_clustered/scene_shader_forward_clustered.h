@@ -369,6 +369,8 @@ public:
 		bool uses_msdf = false;
 		bool uses_vertex_color = false;
 		bool uses_instance_custom = false;
+		bool uses_instance_id = false;
+		bool skips_vertex_transform = false;
 		bool wireframe = false;
 
 		bool unshaded = false;

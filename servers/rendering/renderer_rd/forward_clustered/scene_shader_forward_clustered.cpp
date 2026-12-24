@@ -130,6 +130,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_msdf = false;
 	uses_vertex_color = false;
 	uses_instance_custom = false;
+	uses_instance_id = false;
+	skips_vertex_transform = false;
 	wireframe = false;
 
 	unshaded = false;
@@ -219,6 +221,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
 	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
+	actions.render_mode_flags["skip_vertex_transform"] = &skips_vertex_transform;
 
 	actions.render_mode_values["billboard"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_ENABLED);
 	actions.render_mode_values["billboard_y"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_FIXED_Y);
@@ -257,6 +260,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["msdf_pixel_range"] = &uses_msdf;
 	actions.usage_flag_pointers["COLOR"] = &uses_vertex_color;
 	actions.usage_flag_pointers["INSTANCE_CUSTOM"] = &uses_instance_custom;
+	actions.usage_flag_pointers["INSTANCE_ID"] = &uses_instance_id;
 
 	actions.usage_flag_pointers["POINT_SIZE"] = &uses_point_size;
 	actions.usage_flag_pointers["POINT_COORD"] = &uses_point_size;
