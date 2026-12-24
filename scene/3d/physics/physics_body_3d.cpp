@@ -109,12 +109,7 @@ Ref<KinematicCollision3D> PhysicsBody3D::_move(const Vector3 &p_motion, bool p_t
 	return Ref<KinematicCollision3D>();
 }
 
-bool PhysicsBody3D::move_and_collide(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_test_only, bool p_cancel_sliding) {
-	const bool colliding = PhysicsServer3D::get_singleton()->body_test_motion(get_rid(), p_parameters, &r_result);
-	return _apply_motion_result(p_parameters, r_result, colliding, p_test_only, p_cancel_sliding);
-}
-
-bool PhysicsBody3D::_apply_motion_result(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_colliding, bool p_test_only, bool p_cancel_sliding) {
+void PhysicsBody3D::_adjust_motion_result(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_colliding, bool p_cancel_sliding, uint16_t p_locked_axis) {
 	// Restore direction of motion to be along original motion,
 	// in order to avoid sliding due to recovery,
 	// but only if collision depth is low enough to avoid tunneling.
@@ -154,18 +149,22 @@ bool PhysicsBody3D::_apply_motion_result(const PS3DT::MotionParameters &p_parame
 	}
 
 	for (int i = 0; i < 3; i++) {
-		if (locked_axis & (1 << i)) {
+		if (p_locked_axis & (1 << i)) {
 			r_result.travel[i] = 0;
 		}
 	}
+}
 
+bool PhysicsBody3D::move_and_collide(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_test_only, bool p_cancel_sliding) {
+	const bool colliding = PhysicsServer3D::get_singleton()->body_test_motion(get_rid(), p_parameters, &r_result);
+	_adjust_motion_result(p_parameters, r_result, colliding, p_cancel_sliding, locked_axis);
 	if (!p_test_only) {
 		Transform3D gt = p_parameters.from;
 		gt.origin += r_result.travel;
 		set_global_transform(gt);
 	}
 
-	return p_colliding;
+	return colliding;
 }
 
 bool PhysicsBody3D::test_move(const Transform3D &p_from, const Vector3 &p_motion, const Ref<KinematicCollision3D> &r_collision, real_t p_margin, bool p_recovery_as_collision, int p_max_collisions) {

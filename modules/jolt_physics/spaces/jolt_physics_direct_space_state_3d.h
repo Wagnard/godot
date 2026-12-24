@@ -83,7 +83,7 @@ public:
 	bool body_test_motion(const JoltBody3D &p_body, const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult *r_result) const;
 
 	virtual bool supports_motion_batches() const override { return true; }
-	virtual bool test_body_motions(PhysicsBodyMotionTest3D *p_tests, int p_count) override;
+	virtual bool solve_body_motions(PhysicsBodyMotionSolver3D *const *p_solvers, int p_count) override;
 
 	JoltSpace3D &get_space() const { return *space; }
 };

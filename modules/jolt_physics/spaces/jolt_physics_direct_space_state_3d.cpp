@@ -883,7 +883,7 @@ bool JoltPhysicsDirectSpaceState3D::body_test_motion(const JoltBody3D &p_body, c
 	return _body_test_motion(p_body, p_parameters, r_result);
 }
 
-bool JoltPhysicsDirectSpaceState3D::test_body_motions(PhysicsBodyMotionTest3D *p_tests, int p_count) {
+bool JoltPhysicsDirectSpaceState3D::solve_body_motions(PhysicsBodyMotionSolver3D *const *p_solvers, int p_count) {
 	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 	if (p_count < 2 || !pool->get_thread_count() || !Thread::is_main_thread() || space->is_stepping()) {
 		return false;
@@ -897,11 +897,11 @@ bool JoltPhysicsDirectSpaceState3D::test_body_motions(PhysicsBodyMotionTest3D *p
 	for (int i = 0; i < p_count; i++) {
 #ifdef DEBUG_ENABLED
 		// The singular-basis warning formats the scene object. Keep it on the caller.
-		if (unlikely(p_tests[i].parameters.from.basis.determinant() == 0.0f)) {
+		if (unlikely(p_solvers[i]->transform.basis.determinant() == 0.0f)) {
 			return false;
 		}
 #endif
-		const JoltBody3D *body = JoltPhysicsServer3D::get_singleton()->get_body(p_tests[i].body);
+		const JoltBody3D *body = JoltPhysicsServer3D::get_singleton()->get_body(p_solvers[i]->body);
 		if (!body || body->get_space() != space || !body->in_space()) {
 			return false;
 		}
@@ -911,13 +911,24 @@ bool JoltPhysicsDirectSpaceState3D::test_body_motions(PhysicsBodyMotionTest3D *p
 	struct Batch {
 		const JoltPhysicsDirectSpaceState3D *state;
 		const JoltBody3D **bodies;
-		PhysicsBodyMotionTest3D *tests;
-	} batch{ this, bodies.ptr(), p_tests };
+		PhysicsBodyMotionSolver3D *const *solvers;
+	} batch{ this, bodies.ptr(), p_solvers };
+
+	struct Query final : PhysicsBodyMotionQuery3D {
+		const JoltPhysicsDirectSpaceState3D *state;
+		const JoltBody3D *body;
+
+		bool test(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result) const override {
+			return state->_body_test_motion(*body, p_parameters, &r_result);
+		}
+	};
 
 	auto run = [](void *p_data, uint32_t p_index) {
 		const Batch &work = *static_cast<const Batch *>(p_data);
-		PhysicsBodyMotionTest3D &test = work.tests[p_index];
-		test.collided = work.state->_body_test_motion(*work.bodies[p_index], test.parameters, &test.result);
+		Query query;
+		query.state = work.state;
+		query.body = work.bodies[p_index];
+		work.solvers[p_index]->solve(query);
 	};
 	// Keep the caller productive during short batches.
 	const int jobs = p_count - 1;

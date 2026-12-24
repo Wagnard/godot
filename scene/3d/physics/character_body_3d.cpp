@@ -55,7 +55,136 @@ struct CharacterBody3D::GroundedMotion {
 	bool can_apply_constant_speed = false;
 	bool apply_ceiling_velocity = false;
 	bool vel_dir_facing_up = false;
-	int iteration = 0;
+
+	struct Detached;
+	template <typename T>
+	static void slide(T &p_body, GroundedMotion &r_step);
+	template <typename T>
+	static void apply_floor_snap(T &p_body);
+	template <typename T>
+	static void _snap_on_floor(T &p_body, bool p_was_on_floor, bool p_vel_dir_facing_up);
+	template <typename T>
+	static bool _on_floor_if_snapped(T &p_body, bool p_was_on_floor, bool p_vel_dir_facing_up);
+	template <typename T>
+	static void _set_collision_direction(T &p_body, const PS3DT::MotionResult &p_result, CollisionState &r_state, CollisionState p_apply_state = CollisionState(true, true, true));
+};
+
+// Private state for a complete chain of motion queries against one stable space.
+// Only capture() and apply() access scene objects. Each job owns its contact data.
+struct CharacterBody3D::GroundedMotion::Detached final : PhysicsBodyMotionSolver3D {
+	real_t margin = 0.001;
+	MotionMode motion_mode = MOTION_MODE_GROUNDED;
+	bool floor_constant_speed = false;
+	bool floor_stop_on_slope = true;
+	bool floor_block_on_wall = true;
+	bool slide_on_ceiling = true;
+	int max_slides = 6;
+	real_t floor_snap_length = 0.1;
+	real_t floor_max_angle = Math::deg_to_rad((real_t)45.0);
+	real_t wall_min_slide_angle = Math::deg_to_rad((real_t)15.0);
+	Vector3 up_direction = Vector3(0.0, 1.0, 0.0);
+	uint16_t locked_axis;
+	Vector3 velocity;
+	Vector3 floor_normal;
+	Vector3 wall_normal;
+	Vector3 ceiling_normal;
+	Vector3 last_motion;
+	Vector3 platform_ceiling_velocity;
+	CollisionState collision_state;
+	Vector<PS3DT::MotionResult> motion_results;
+
+	struct PlatformHit {
+		PS3DT::MotionCollision collision;
+		bool wall;
+	};
+	LocalVector<PlatformHit> platforms;
+	Transform3D last_target;
+	Transform3D parent;
+	Transform3D inverse;
+	bool has_parent = false;
+	bool changed = false;
+	GroundedMotion step;
+	const PhysicsBodyMotionQuery3D *query = nullptr;
+
+	void capture(CharacterBody3D *p_body) {
+		body = p_body->get_rid();
+		transform = p_body->get_global_transform();
+		if (!p_body->is_set_as_top_level() && p_body->get_parent_node_3d()) {
+			parent = p_body->get_parent_node_3d()->get_global_transform();
+			has_parent = parent != Transform3D();
+			if (has_parent) {
+				inverse = parent.affine_inverse();
+			}
+		}
+		margin = p_body->margin;
+		motion_mode = p_body->motion_mode;
+		floor_constant_speed = p_body->floor_constant_speed;
+		floor_stop_on_slope = p_body->floor_stop_on_slope;
+		floor_block_on_wall = p_body->floor_block_on_wall;
+		slide_on_ceiling = p_body->slide_on_ceiling;
+		max_slides = p_body->max_slides;
+		floor_snap_length = p_body->floor_snap_length;
+		floor_max_angle = p_body->floor_max_angle;
+		wall_min_slide_angle = p_body->wall_min_slide_angle;
+		up_direction = p_body->up_direction;
+		locked_axis = p_body->locked_axis;
+		velocity = p_body->velocity;
+		floor_normal = p_body->floor_normal;
+		wall_normal = p_body->wall_normal;
+		ceiling_normal = p_body->ceiling_normal;
+		last_motion = p_body->last_motion;
+		platform_ceiling_velocity = p_body->platform_ceiling_velocity;
+		collision_state = p_body->collision_state;
+		motion_results = p_body->motion_results;
+	}
+
+	Transform3D get_global_transform() const { return transform; }
+
+	void set_global_transform(const Transform3D &p_transform) {
+		// Match Node3D's local-space round trip at each intermediate slide.
+		changed = true;
+		last_target = p_transform;
+		transform = has_parent ? parent * (inverse * p_transform) : p_transform;
+	}
+
+	void _set_platform_data(const PS3DT::MotionCollision &p_contact, bool p_wall = false) {
+		platforms.push_back(PlatformHit{ p_contact, p_wall });
+	}
+
+	bool move_and_collide(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_test_only, bool p_cancel_sliding) {
+		const bool hit = query->test(p_parameters, r_result);
+		PhysicsBody3D::_adjust_motion_result(p_parameters, r_result, hit, p_cancel_sliding, locked_axis);
+		if (!p_test_only) {
+			Transform3D target = p_parameters.from;
+			target.origin += r_result.travel;
+			set_global_transform(target);
+		}
+		return hit;
+	}
+
+	void solve(const PhysicsBodyMotionQuery3D &p_query) override {
+		query = &p_query;
+		GroundedMotion::slide(*this, step);
+		query = nullptr;
+	}
+
+	void apply(CharacterBody3D *p_body) {
+		if (changed) {
+			p_body->set_global_transform(last_target);
+		}
+		p_body->velocity = velocity;
+		p_body->floor_normal = floor_normal;
+		p_body->wall_normal = wall_normal;
+		p_body->ceiling_normal = ceiling_normal;
+		p_body->last_motion = last_motion;
+		p_body->platform_ceiling_velocity = platform_ceiling_velocity;
+		p_body->collision_state = collision_state;
+		p_body->motion_results = motion_results;
+		for (const PlatformHit &hit : platforms) {
+			p_body->_set_platform_data(hit.collision, hit.wall);
+		}
+		p_body->_finish_motion(step.delta, step.platform);
+	}
 };
 
 static PS3DT::MotionParameters grounded_motion_parameters(const Transform3D &p_from, const Vector3 &p_motion, real_t p_margin) {
@@ -82,7 +211,9 @@ void CharacterBody3D::move_and_slide_batch(const TypedArray<CharacterBody3D> &p_
 			world = body->get_world_3d();
 		}
 		ids.push_back(id);
-		parallel = parallel && body->motion_mode == MOTION_MODE_GROUNDED && body->get_world_3d() == world;
+		// Local notifications require publishing each intermediate transform.
+		parallel = parallel && body->motion_mode == MOTION_MODE_GROUNDED && body->get_world_3d() == world &&
+				!body->is_scale_disabled() && !body->is_local_transform_notification_enabled();
 	}
 
 	const int count = ids.size();
@@ -96,49 +227,38 @@ void CharacterBody3D::move_and_slide_batch(const TypedArray<CharacterBody3D> &p_
 		return;
 	}
 
-	LocalVector<GroundedMotion> steps;
-	LocalVector<int> active;
-	LocalVector<PhysicsBodyMotionTest3D> tests;
-	steps.resize(count);
-	tests.resize(count);
+	// Publish platform adjustments before querying the space. A solver owns a
+	// copy of the character state and never calls scene methods from a worker.
+	LocalVector<GroundedMotion::Detached> motions;
+	LocalVector<PhysicsBodyMotionSolver3D *> jobs;
+	motions.resize(count);
+	jobs.reserve(count);
 	for (int i = 0; i < count; i++) {
 		CharacterBody3D *body = ObjectDB::get_instance<CharacterBody3D>(ids[i]);
-		ERR_CONTINUE(!body || !body->is_inside_tree());
-		GroundedMotion &step = steps[i];
+		ERR_CONTINUE(!body || !body->is_inside_tree() || body->get_world_3d() != world);
+		GroundedMotion &step = motions[i].step;
 		step.delta = body->get_physics_process_delta_time();
 		body->_begin_motion(step.delta, step.was_on_floor, step.platform);
 		body->_prepare_grounded(step);
-		active.push_back(i);
+		motions[i].capture(body);
+		jobs.push_back(&motions[i]);
 	}
 
-	// Each round reads a stable space. Apply on the main thread in input order,
-	// retaining only characters which actually need another slide.
-	while (!active.is_empty()) {
-		uint32_t n = 0;
-		for (int i : active) {
-			CharacterBody3D *body = ObjectDB::get_instance<CharacterBody3D>(ids[i]);
-			ERR_CONTINUE(!body || !body->is_inside_tree() || body->get_world_3d() != world);
-			PhysicsBodyMotionTest3D &test = tests[n];
-			test.body = body->get_rid();
-			test.parameters = grounded_motion_parameters(body->get_global_transform(), steps[i].motion, body->margin);
-			active[n++] = i;
+	const bool solved = jobs.size() > 1 && state->solve_body_motions(jobs.ptr(), jobs.size());
+	for (int i = 0; i < count; i++) {
+		if (!motions[i].body.is_valid()) {
+			continue;
 		}
-
-		const bool ready = n > 1 && state->test_body_motions(tests.ptr(), n);
-		uint32_t remaining = 0;
-		for (uint32_t j = 0; j < n; j++) {
-			// A transform notification can run user code. Resolve IDs again after every move.
-			const int i = active[j];
-			CharacterBody3D *body = ObjectDB::get_instance<CharacterBody3D>(ids[i]);
-			ERR_CONTINUE(!body || !body->is_inside_tree() || body->get_world_3d() != world);
-			GroundedMotion &step = steps[i];
-			if (body->_move_and_slide_grounded(step, ready ? &tests[j] : nullptr)) {
-				active[remaining++] = i;
-			} else {
-				body->_finish_motion(step.delta, step.platform);
-			}
+		CharacterBody3D *body = ObjectDB::get_instance<CharacterBody3D>(ids[i]);
+		ERR_CONTINUE(!body || !body->is_inside_tree() || body->get_world_3d() != world);
+		if (solved) {
+			motions[i].apply(body);
+		} else {
+			// Already prepared, so platform motion must not be applied twice.
+			GroundedMotion &step = motions[i].step;
+			GroundedMotion::slide(*body, step);
+			body->_finish_motion(step.delta, step.platform);
 		}
-		active.resize(remaining);
 	}
 }
 
@@ -149,7 +269,7 @@ bool CharacterBody3D::move_and_slide() {
 	_begin_motion(step.delta, step.was_on_floor, step.platform);
 	if (motion_mode == MOTION_MODE_GROUNDED) {
 		_prepare_grounded(step);
-		_move_and_slide_grounded(step, nullptr);
+		GroundedMotion::slide(*this, step);
 	} else {
 		_move_and_slide_floating(step.delta);
 	}
@@ -266,7 +386,8 @@ void CharacterBody3D::_prepare_grounded(GroundedMotion &r_step) {
 	r_step.vel_dir_facing_up = velocity.dot(up_direction) > 0;
 }
 
-bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const PhysicsBodyMotionTest3D *p_test) {
+template <typename T>
+void CharacterBody3D::GroundedMotion::slide(T &p_body, GroundedMotion &r_step) {
 	Vector3 &motion = r_step.motion;
 	const Vector3 &motion_slide_up = r_step.motion_slide_up;
 	const Vector3 &prev_floor_normal = r_step.prev_floor_normal;
@@ -276,50 +397,44 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 	bool &apply_ceiling_velocity = r_step.apply_ceiling_velocity;
 	Vector3 &total_travel = r_step.total_travel;
 
-	while (r_step.iteration < max_slides) {
-		const PS3DT::MotionParameters parameters = grounded_motion_parameters(get_global_transform(), motion, margin);
+	for (int iteration = 0; iteration < p_body.max_slides; iteration++) {
+		const PS3DT::MotionParameters parameters = grounded_motion_parameters(p_body.get_global_transform(), motion, p_body.margin);
 
 		PS3DT::MotionResult result;
-		bool collided;
-		if (p_test && p_test->parameters.from == parameters.from && p_test->parameters.motion == motion && p_test->parameters.margin == margin) {
-			result = p_test->result;
-			collided = _apply_motion_result(parameters, result, p_test->collided, false, !sliding_enabled);
-		} else {
-			collided = move_and_collide(parameters, result, false, !sliding_enabled);
-		}
+		bool collided = p_body.move_and_collide(parameters, result, false, !sliding_enabled);
 
-		last_motion = result.travel;
+		p_body.last_motion = result.travel;
 
 		if (collided) {
-			motion_results.push_back(result);
+			p_body.motion_results.push_back(result);
 
-			CollisionState previous_state = collision_state;
+			CollisionState previous_state = p_body.collision_state;
 
 			CollisionState result_state;
-			_set_collision_direction(result, result_state);
+			_set_collision_direction(p_body, result, result_state);
 
 			// If we hit a ceiling platform, we set the vertical velocity to at least the platform one.
-			if (collision_state.ceiling && platform_ceiling_velocity != Vector3() && platform_ceiling_velocity.dot(up_direction) < 0) {
+			if (p_body.collision_state.ceiling && p_body.platform_ceiling_velocity != Vector3() && p_body.platform_ceiling_velocity.dot(p_body.up_direction) < 0) {
 				// If ceiling sliding is on, only apply when the ceiling is flat or when the motion is upward.
-				if (!slide_on_ceiling || motion.dot(up_direction) < 0 || (ceiling_normal + up_direction).length() < 0.01f) {
+				if (!p_body.slide_on_ceiling || motion.dot(p_body.up_direction) < 0 || (p_body.ceiling_normal + p_body.up_direction).length() < 0.01f) {
 					apply_ceiling_velocity = true;
-					Vector3 ceiling_vertical_velocity = up_direction * up_direction.dot(platform_ceiling_velocity);
-					Vector3 motion_vertical_velocity = up_direction * up_direction.dot(velocity);
-					if (motion_vertical_velocity.dot(up_direction) > 0 || ceiling_vertical_velocity.length_squared() > motion_vertical_velocity.length_squared()) {
-						velocity = ceiling_vertical_velocity + velocity.slide(up_direction);
+					Vector3 ceiling_vertical_velocity = p_body.up_direction * p_body.up_direction.dot(p_body.platform_ceiling_velocity);
+					Vector3 motion_vertical_velocity = p_body.up_direction * p_body.up_direction.dot(p_body.velocity);
+					if (motion_vertical_velocity.dot(p_body.up_direction) > 0 || ceiling_vertical_velocity.length_squared() > motion_vertical_velocity.length_squared()) {
+						p_body.velocity = ceiling_vertical_velocity + p_body.velocity.slide(p_body.up_direction);
 					}
 				}
 			}
 
-			if (collision_state.floor && floor_stop_on_slope && (velocity.normalized() + up_direction).length() < 0.01f) {
-				Transform3D gt = get_global_transform();
-				if (result.travel.length() <= margin + CMP_EPSILON) {
+			if (p_body.collision_state.floor && p_body.floor_stop_on_slope && (p_body.velocity.normalized() + p_body.up_direction).length() < 0.01f) {
+				Transform3D gt = p_body.get_global_transform();
+				if (result.travel.length() <= p_body.margin + CMP_EPSILON) {
 					gt.origin -= result.travel;
 				}
-				set_global_transform(gt);
-				velocity = Vector3();
+				p_body.set_global_transform(gt);
+				p_body.velocity = Vector3();
 				motion = Vector3();
-				last_motion = Vector3();
+				p_body.last_motion = Vector3();
 				break;
 			}
 
@@ -332,13 +447,13 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 			bool apply_default_sliding = true;
 
 			// Wall collision checks.
-			if (result_state.wall && (motion_slide_up.dot(wall_normal) <= 0)) {
+			if (result_state.wall && (motion_slide_up.dot(p_body.wall_normal) <= 0)) {
 				// Move on floor only checks.
-				if (floor_block_on_wall) {
+				if (p_body.floor_block_on_wall) {
 					// Needs horizontal motion from current motion instead of motion_slide_up
 					// to properly test the angle and avoid standing on slopes
-					Vector3 horizontal_motion = motion.slide(up_direction);
-					Vector3 horizontal_normal = wall_normal.slide(up_direction).normalized();
+					Vector3 horizontal_motion = motion.slide(p_body.up_direction);
+					Vector3 horizontal_normal = p_body.wall_normal.slide(p_body.up_direction).normalized();
 					real_t motion_angle = Math::abs(Math::acos(-horizontal_normal.dot(horizontal_motion.normalized())));
 
 					// Avoid to move forward on a wall if floor_block_on_wall is true.
@@ -348,48 +463,48 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 						apply_default_sliding = false;
 						if (r_step.was_on_floor && !vel_dir_facing_up) {
 							// Cancel the motion.
-							Transform3D gt = get_global_transform();
+							Transform3D gt = p_body.get_global_transform();
 							real_t travel_total = result.travel.length();
-							real_t cancel_dist_max = MIN(0.1f, margin * 20.0f);
-							if (travel_total <= margin + CMP_EPSILON) {
+							real_t cancel_dist_max = MIN(0.1f, p_body.margin * 20.0f);
+							if (travel_total <= p_body.margin + CMP_EPSILON) {
 								gt.origin -= result.travel;
 								result.travel = Vector3(); // Cancel for constant speed computation.
 							} else if (travel_total < cancel_dist_max) { // If the movement is large the body can be prevented from reaching the walls.
-								gt.origin -= result.travel.slide(up_direction);
+								gt.origin -= result.travel.slide(p_body.up_direction);
 								// Keep remaining motion in sync with amount canceled.
-								motion = motion.slide(up_direction);
+								motion = motion.slide(p_body.up_direction);
 								result.travel = Vector3();
 							} else {
 								// Travel is too high to be safely canceled, we take it into account.
-								result.travel = result.travel.slide(up_direction);
+								result.travel = result.travel.slide(p_body.up_direction);
 								motion = result.remainder;
 							}
-							set_global_transform(gt);
+							p_body.set_global_transform(gt);
 							// Determines if you are on the ground, and limits the possibility of climbing on the walls because of the approximations.
-							_snap_on_floor(true, false);
+							_snap_on_floor(p_body, true, false);
 						} else {
 							// If the movement is not canceled we only keep the remaining.
 							motion = result.remainder;
 						}
 
 						// Apply slide on forward in order to allow only lateral motion on next step.
-						Vector3 forward = wall_normal.slide(up_direction).normalized();
+						Vector3 forward = p_body.wall_normal.slide(p_body.up_direction).normalized();
 						motion = motion.slide(forward);
 
 						// Scales the horizontal velocity according to the wall slope.
 						if (vel_dir_facing_up) {
-							Vector3 slide_motion = velocity.slide(result.collisions[0].normal);
+							Vector3 slide_motion = p_body.velocity.slide(result.collisions[0].normal);
 							// Keeps the vertical motion from velocity and add the horizontal motion of the projection.
-							velocity = up_direction * up_direction.dot(velocity) + slide_motion.slide(up_direction);
+							p_body.velocity = p_body.up_direction * p_body.up_direction.dot(p_body.velocity) + slide_motion.slide(p_body.up_direction);
 						} else {
-							velocity = velocity.slide(forward);
+							p_body.velocity = p_body.velocity.slide(forward);
 						}
 
 						// Allow only lateral motion along previous floor when already on floor.
 						// Fixes slowing down when moving in diagonal against an inclined wall.
-						if (r_step.was_on_floor && !vel_dir_facing_up && (motion.dot(up_direction) > 0.0)) {
+						if (r_step.was_on_floor && !vel_dir_facing_up && (motion.dot(p_body.up_direction) > 0.0)) {
 							// Slide along the corner between the wall and previous floor.
-							Vector3 floor_side = prev_floor_normal.cross(wall_normal);
+							Vector3 floor_side = prev_floor_normal.cross(p_body.wall_normal);
 							if (floor_side != Vector3()) {
 								motion = floor_side * motion.dot(floor_side);
 							}
@@ -400,11 +515,11 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 						bool stop_all_motion = previous_state.wall && !vel_dir_facing_up;
 
 						// Allow sliding when the body falls.
-						if (!collision_state.floor && motion.dot(up_direction) < 0) {
-							Vector3 slide_motion = motion.slide(wall_normal);
+						if (!p_body.collision_state.floor && motion.dot(p_body.up_direction) < 0) {
+							Vector3 slide_motion = motion.slide(p_body.wall_normal);
 							// Test again to allow sliding only if the result goes downwards.
 							// Fixes jittering issues at the bottom of inclined walls.
-							if (slide_motion.dot(up_direction) < 0) {
+							if (slide_motion.dot(p_body.up_direction) < 0) {
 								stop_all_motion = false;
 								motion = slide_motion;
 							}
@@ -412,18 +527,18 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 
 						if (stop_all_motion) {
 							motion = Vector3();
-							velocity = Vector3();
+							p_body.velocity = Vector3();
 						}
 					}
 				}
 
 				// Stop horizontal motion when under wall slide threshold.
-				if (r_step.was_on_floor && (wall_min_slide_angle > 0.0) && result_state.wall) {
-					Vector3 horizontal_normal = wall_normal.slide(up_direction).normalized();
+				if (r_step.was_on_floor && (p_body.wall_min_slide_angle > 0.0) && result_state.wall) {
+					Vector3 horizontal_normal = p_body.wall_normal.slide(p_body.up_direction).normalized();
 					real_t motion_angle = Math::abs(Math::acos(-horizontal_normal.dot(motion_slide_up.normalized())));
-					if (motion_angle < wall_min_slide_angle) {
-						motion = up_direction * motion.dot(up_direction);
-						velocity = up_direction * velocity.dot(up_direction);
+					if (motion_angle < p_body.wall_min_slide_angle) {
+						motion = p_body.up_direction * motion.dot(p_body.up_direction);
+						p_body.velocity = p_body.up_direction * p_body.velocity.dot(p_body.up_direction);
 
 						apply_default_sliding = false;
 					}
@@ -432,15 +547,15 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 
 			if (apply_default_sliding) {
 				// Regular sliding, the last part of the test handle the case when you don't want to slide on the ceiling.
-				if ((sliding_enabled || !collision_state.floor) && (!collision_state.ceiling || slide_on_ceiling || !vel_dir_facing_up) && !apply_ceiling_velocity) {
+				if ((sliding_enabled || !p_body.collision_state.floor) && (!p_body.collision_state.ceiling || p_body.slide_on_ceiling || !vel_dir_facing_up) && !apply_ceiling_velocity) {
 					const PS3DT::MotionCollision &collision = result.collisions[0];
 
 					Vector3 slide_motion = result.remainder.slide(collision.normal);
-					if (collision_state.floor && !collision_state.wall && !motion_slide_up.is_zero_approx()) {
+					if (p_body.collision_state.floor && !p_body.collision_state.wall && !motion_slide_up.is_zero_approx()) {
 						// Slide using the intersection between the motion plane and the floor plane,
 						// in order to keep the direction intact.
 						real_t motion_length = slide_motion.length();
-						slide_motion = up_direction.cross(result.remainder).cross(floor_normal);
+						slide_motion = p_body.up_direction.cross(result.remainder).cross(p_body.floor_normal);
 
 						// Keep the length from default slide to change speed in slopes by default,
 						// when constant speed is not enabled.
@@ -448,28 +563,28 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 						slide_motion *= motion_length;
 					}
 
-					if (slide_motion.dot(velocity) > 0.0) {
+					if (slide_motion.dot(p_body.velocity) > 0.0) {
 						motion = slide_motion;
 					} else {
 						motion = Vector3();
 					}
 
-					if (slide_on_ceiling && result_state.ceiling) {
+					if (p_body.slide_on_ceiling && result_state.ceiling) {
 						// Apply slide only in the direction of the input motion, otherwise just stop to avoid jittering when moving against a wall.
 						if (vel_dir_facing_up) {
-							velocity = velocity.slide(collision.normal);
+							p_body.velocity = p_body.velocity.slide(collision.normal);
 						} else {
 							// Avoid acceleration in slope when falling.
-							velocity = up_direction * up_direction.dot(velocity);
+							p_body.velocity = p_body.up_direction * p_body.up_direction.dot(p_body.velocity);
 						}
 					}
 				}
 				// No sliding on first attempt to keep floor motion stable when possible.
 				else {
 					motion = result.remainder;
-					if (result_state.ceiling && !slide_on_ceiling && vel_dir_facing_up) {
-						velocity = velocity.slide(up_direction);
-						motion = motion.slide(up_direction);
+					if (result_state.ceiling && !p_body.slide_on_ceiling && vel_dir_facing_up) {
+						p_body.velocity = p_body.velocity.slide(p_body.up_direction);
+						motion = motion.slide(p_body.up_direction);
 					}
 				}
 			}
@@ -477,23 +592,23 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 			total_travel += result.travel;
 
 			// Apply Constant Speed.
-			if (r_step.was_on_floor && floor_constant_speed && can_apply_constant_speed && collision_state.floor && !motion.is_zero_approx()) {
-				Vector3 travel_slide_up = total_travel.slide(up_direction);
+			if (r_step.was_on_floor && p_body.floor_constant_speed && can_apply_constant_speed && p_body.collision_state.floor && !motion.is_zero_approx()) {
+				Vector3 travel_slide_up = total_travel.slide(p_body.up_direction);
 				motion = motion.normalized() * MAX(0, (motion_slide_up.length() - travel_slide_up.length()));
 			}
 		}
 		// When you move forward in a downward slope you don’t collide because you will be in the air.
 		// This test ensures that constant speed is applied, only if the player is still on the ground after the snap is applied.
-		else if (floor_constant_speed && r_step.iteration == 0 && _on_floor_if_snapped(r_step.was_on_floor, vel_dir_facing_up)) {
+		else if (p_body.floor_constant_speed && iteration == 0 && _on_floor_if_snapped(p_body, r_step.was_on_floor, vel_dir_facing_up)) {
 			can_apply_constant_speed = false;
 			sliding_enabled = true;
-			Transform3D gt = get_global_transform();
+			Transform3D gt = p_body.get_global_transform();
 			gt.origin = gt.origin - result.travel;
-			set_global_transform(gt);
+			p_body.set_global_transform(gt);
 
 			// Slide using the intersection between the motion plane and the floor plane,
 			// in order to keep the direction intact.
-			Vector3 motion_slide_norm = up_direction.cross(motion).cross(prev_floor_normal);
+			Vector3 motion_slide_norm = p_body.up_direction.cross(motion).cross(prev_floor_normal);
 			motion_slide_norm.normalize();
 
 			motion = motion_slide_norm * (motion_slide_up.length());
@@ -506,19 +621,14 @@ bool CharacterBody3D::_move_and_slide_grounded(GroundedMotion &r_step, const Phy
 
 		can_apply_constant_speed = !can_apply_constant_speed && !sliding_enabled;
 		sliding_enabled = true;
-		r_step.iteration++;
-		if (p_test && r_step.iteration < max_slides) {
-			return true;
-		}
 	}
 
-	_snap_on_floor(r_step.was_on_floor, vel_dir_facing_up);
+	_snap_on_floor(p_body, r_step.was_on_floor, vel_dir_facing_up);
 
 	// Reset the gravity accumulation when touching the ground.
-	if (collision_state.floor && !vel_dir_facing_up) {
-		velocity = velocity.slide(up_direction);
+	if (p_body.collision_state.floor && !vel_dir_facing_up) {
+		p_body.velocity = p_body.velocity.slide(p_body.up_direction);
 	}
-	return false;
 }
 
 void CharacterBody3D::_move_and_slide_floating(double p_delta) {
@@ -578,68 +688,75 @@ void CharacterBody3D::_move_and_slide_floating(double p_delta) {
 	}
 }
 
-void CharacterBody3D::apply_floor_snap() {
-	if (collision_state.floor) {
+template <typename T>
+void CharacterBody3D::GroundedMotion::apply_floor_snap(T &p_body) {
+	if (p_body.collision_state.floor) {
 		return;
 	}
 
 	// Snap by at least collision margin to keep floor state consistent.
-	real_t length = MAX(floor_snap_length, margin);
+	real_t length = MAX(p_body.floor_snap_length, p_body.margin);
 
-	PS3DT::MotionParameters parameters(get_global_transform(), -up_direction * length, margin);
+	PS3DT::MotionParameters parameters(p_body.get_global_transform(), -p_body.up_direction * length, p_body.margin);
 	parameters.max_collisions = 4;
 	parameters.recovery_as_collision = true; // Also report collisions generated only from recovery.
 	parameters.collide_separation_ray = true;
 
 	PS3DT::MotionResult result;
-	if (move_and_collide(parameters, result, true, false)) {
+	if (p_body.move_and_collide(parameters, result, true, false)) {
 		CollisionState result_state;
 		// Apply direction for floor only.
-		_set_collision_direction(result, result_state, CollisionState(true, false, false));
+		_set_collision_direction(p_body, result, result_state, CollisionState(true, false, false));
 
 		if (result_state.floor) {
 			// Ensure that we only move the body along the up axis, because
 			// move_and_collide may stray the object a bit when getting it unstuck.
 			// Canceling this motion should not affect move_and_slide, as previous
 			// calls to move_and_collide already took care of freeing the body.
-			if (result.travel.length() > margin) {
-				result.travel = up_direction * up_direction.dot(result.travel);
+			if (result.travel.length() > p_body.margin) {
+				result.travel = p_body.up_direction * p_body.up_direction.dot(result.travel);
 			} else {
 				result.travel = Vector3();
 			}
 
 			parameters.from.origin += result.travel;
-			set_global_transform(parameters.from);
+			p_body.set_global_transform(parameters.from);
 		}
 	}
 }
 
-void CharacterBody3D::_snap_on_floor(bool p_was_on_floor, bool p_vel_dir_facing_up) {
-	if (collision_state.floor || !p_was_on_floor || p_vel_dir_facing_up) {
+void CharacterBody3D::apply_floor_snap() {
+	GroundedMotion::apply_floor_snap(*this);
+}
+
+template <typename T>
+void CharacterBody3D::GroundedMotion::_snap_on_floor(T &p_body, bool p_was_on_floor, bool p_vel_dir_facing_up) {
+	if (p_body.collision_state.floor || !p_was_on_floor || p_vel_dir_facing_up) {
 		return;
 	}
 
-	apply_floor_snap();
+	apply_floor_snap(p_body);
 }
 
-bool CharacterBody3D::_on_floor_if_snapped(bool p_was_on_floor, bool p_vel_dir_facing_up) {
-	if (up_direction == Vector3() || collision_state.floor || !p_was_on_floor || p_vel_dir_facing_up) {
+template <typename T>
+bool CharacterBody3D::GroundedMotion::_on_floor_if_snapped(T &p_body, bool p_was_on_floor, bool p_vel_dir_facing_up) {
+	if (p_body.up_direction == Vector3() || p_body.collision_state.floor || !p_was_on_floor || p_vel_dir_facing_up) {
 		return false;
 	}
 
 	// Snap by at least collision margin to keep floor state consistent.
-	real_t length = MAX(floor_snap_length, margin);
+	real_t length = MAX(p_body.floor_snap_length, p_body.margin);
 
-	PS3DT::MotionParameters parameters(get_global_transform(), -up_direction * length, margin);
+	PS3DT::MotionParameters parameters(p_body.get_global_transform(), -p_body.up_direction * length, p_body.margin);
 	parameters.max_collisions = 4;
 	parameters.recovery_as_collision = true; // Also report collisions generated only from recovery.
 	parameters.collide_separation_ray = true;
 
 	PS3DT::MotionResult result;
-	if (move_and_collide(parameters, result, true, false)) {
+	if (p_body.move_and_collide(parameters, result, true, false)) {
 		CollisionState result_state;
 		// Don't apply direction for any type.
-		_set_collision_direction(result, result_state, CollisionState());
+		_set_collision_direction(p_body, result, result_state, CollisionState());
 
 		return result_state.floor;
 	}
@@ -647,14 +764,15 @@ bool CharacterBody3D::_on_floor_if_snapped(bool p_was_on_floor, bool p_vel_dir_f
 	return false;
 }
 
-void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_result, CollisionState &r_state, CollisionState p_apply_state) {
+template <typename T>
+void CharacterBody3D::GroundedMotion::_set_collision_direction(T &p_body, const PS3DT::MotionResult &p_result, CollisionState &r_state, CollisionState p_apply_state) {
 	r_state.state = 0;
 
 	real_t wall_depth = -1.0;
 	real_t floor_depth = -1.0;
 
-	bool was_on_wall = collision_state.wall;
-	Vector3 prev_wall_normal = wall_normal;
+	bool was_on_wall = p_body.collision_state.wall;
+	Vector3 prev_wall_normal = p_body.wall_normal;
 	int wall_collision_count = 0;
 	Vector3 combined_wall_normal;
 	Vector3 tmp_wall_col; // Avoid duplicate on average calculation.
@@ -662,28 +780,28 @@ void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_resu
 	for (int i = p_result.collision_count - 1; i >= 0; i--) {
 		const PS3DT::MotionCollision &collision = p_result.collisions[i];
 
-		if (motion_mode == MOTION_MODE_GROUNDED) {
+		if (p_body.motion_mode == MOTION_MODE_GROUNDED) {
 			// Check if any collision is floor.
-			real_t floor_angle = collision.get_angle(up_direction);
-			if (floor_angle <= floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
+			real_t floor_angle = collision.get_angle(p_body.up_direction);
+			if (floor_angle <= p_body.floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
 				r_state.floor = true;
 				if (p_apply_state.floor && collision.depth > floor_depth) {
-					collision_state.floor = true;
-					floor_normal = collision.normal;
+					p_body.collision_state.floor = true;
+					p_body.floor_normal = collision.normal;
 					floor_depth = collision.depth;
-					_set_platform_data(collision);
+					p_body._set_platform_data(collision);
 				}
 				continue;
 			}
 
 			// Check if any collision is ceiling.
-			real_t ceiling_angle = collision.get_angle(-up_direction);
-			if (ceiling_angle <= floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
+			real_t ceiling_angle = collision.get_angle(-p_body.up_direction);
+			if (ceiling_angle <= p_body.floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
 				r_state.ceiling = true;
 				if (p_apply_state.ceiling) {
-					platform_ceiling_velocity = collision.collider_velocity;
-					ceiling_normal = collision.normal;
-					collision_state.ceiling = true;
+					p_body.platform_ceiling_velocity = collision.collider_velocity;
+					p_body.ceiling_normal = collision.normal;
+					p_body.collision_state.ceiling = true;
 				}
 				continue;
 			}
@@ -693,14 +811,11 @@ void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_resu
 		r_state.wall = true;
 
 		if (p_apply_state.wall && collision.depth > wall_depth) {
-			collision_state.wall = true;
+			p_body.collision_state.wall = true;
 			wall_depth = collision.depth;
-			wall_normal = collision.normal;
+			p_body.wall_normal = collision.normal;
 
-			// Don't apply wall velocity when the collider is a CharacterBody3D.
-			if (ObjectDB::get_instance<CharacterBody3D>(collision.collider_id) == nullptr) {
-				_set_platform_data(collision);
-			}
+			p_body._set_platform_data(collision, true);
 		}
 
 		// Collect normal for calculating average.
@@ -714,19 +829,19 @@ void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_resu
 	if (r_state.wall) {
 		if (wall_collision_count > 1 && !r_state.floor) {
 			// Check if wall normals cancel out to floor support.
-			if (!r_state.floor && motion_mode == MOTION_MODE_GROUNDED) {
+			if (!r_state.floor && p_body.motion_mode == MOTION_MODE_GROUNDED) {
 				combined_wall_normal.normalize();
-				real_t floor_angle = Math::acos(combined_wall_normal.dot(up_direction));
-				if (floor_angle <= floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
+				real_t floor_angle = Math::acos(combined_wall_normal.dot(p_body.up_direction));
+				if (floor_angle <= p_body.floor_max_angle + FLOOR_ANGLE_THRESHOLD) {
 					r_state.floor = true;
 					r_state.wall = false;
 					if (p_apply_state.floor) {
-						collision_state.floor = true;
-						floor_normal = combined_wall_normal;
+						p_body.collision_state.floor = true;
+						p_body.floor_normal = combined_wall_normal;
 					}
 					if (p_apply_state.wall) {
-						collision_state.wall = was_on_wall;
-						wall_normal = prev_wall_normal;
+						p_body.collision_state.wall = was_on_wall;
+						p_body.wall_normal = prev_wall_normal;
 					}
 					return;
 				}
@@ -735,7 +850,15 @@ void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_resu
 	}
 }
 
-void CharacterBody3D::_set_platform_data(const PS3DT::MotionCollision &p_collision) {
+void CharacterBody3D::_set_collision_direction(const PS3DT::MotionResult &p_result, CollisionState &r_state, CollisionState p_apply_state) {
+	GroundedMotion::_set_collision_direction(*this, p_result, r_state, p_apply_state);
+}
+
+void CharacterBody3D::_set_platform_data(const PS3DT::MotionCollision &p_collision, bool p_wall) {
+	// Only inspect the collider type when applying the results on the main thread.
+	if (p_wall && ObjectDB::get_instance<CharacterBody3D>(p_collision.collider_id)) {
+		return;
+	}
 	PhysicsDirectBodyState3D *bs = PhysicsServer3D::get_singleton()->body_get_direct_state(p_collision.collider);
 	if (bs == nullptr) {
 		return;

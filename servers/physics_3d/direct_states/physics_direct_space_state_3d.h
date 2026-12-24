@@ -42,11 +42,19 @@
 #include "servers/physics_3d/queries/physics_ray_query_parameters_3d.h"
 #include "servers/physics_3d/queries/physics_shape_query_parameters_3d.h"
 
-struct PhysicsBodyMotionTest3D {
+// A read-only query bound to one body for the lifetime of a motion job.
+struct PhysicsBodyMotionQuery3D {
+	virtual bool test(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result) const = 0;
+	virtual ~PhysicsBodyMotionQuery3D() = default;
+};
+
+// Native, per-body state. Never access the scene or modify the space in solve().
+struct PhysicsBodyMotionSolver3D {
 	RID body;
-	PS3DT::MotionParameters parameters;
-	PS3DT::MotionResult result;
-	bool collided = false;
+	Transform3D transform;
+
+	virtual void solve(const PhysicsBodyMotionQuery3D &p_query) = 0;
+	virtual ~PhysicsBodyMotionSolver3D() = default;
 };
 
 class PhysicsDirectSpaceState3D : public Object {
@@ -73,7 +81,7 @@ protected:
 public:
 	// Optional read phase. Workers must finish before the caller applies any transforms.
 	virtual bool supports_motion_batches() const { return false; }
-	virtual bool test_body_motions(PhysicsBodyMotionTest3D *p_tests, int p_count) { return false; }
+	virtual bool solve_body_motions(PhysicsBodyMotionSolver3D *const *p_solvers, int p_count) { return false; }
 
 	virtual bool intersect_ray(const PS3DT::RayParameters &p_parameters, PS3DT::RayResult &r_result) = 0;
 	virtual int intersect_point(const PS3DT::PointParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) = 0;
