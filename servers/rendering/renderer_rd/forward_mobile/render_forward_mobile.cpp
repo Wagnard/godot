@@ -2330,27 +2330,29 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 			// write too (RenderingServer.multimesh_get_command_buffer_rd_rid), and a LOD's smaller index buffer would be
 			// read past its end.
 
+			uint32_t indices = 0;
 			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface) && !(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
-				uint32_t indices = 0;
 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
-				if (p_render_data->render_info) {
-					indices = _indices_to_primitives(surf->primitive, indices);
-					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
-					}
-				}
 			} else {
 				surf->sort.lod_index = 0;
-				if (p_render_data->render_info) {
-					uint32_t to_draw = mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
-					to_draw = _indices_to_primitives(surf->primitive, to_draw);
-					to_draw *= inst->instance_count;
-					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += to_draw;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += to_draw;
+			}
+
+			if (p_render_data->render_info) {
+				const bool shadow_pass = p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP;
+				if (p_render_list == RENDER_LIST_OPAQUE || (shadow_pass && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW))) {
+					if (surf->sort.lod_index == 0) {
+						indices = mesh_storage->mesh_surface_get_vertices_drawn_count(shadow_pass ? surf->surface_shadow : surf->surface);
+					}
+					// GPU-written indirect commands can only be estimated from the CPU instance count.
+					uint32_t instances = inst->instance_count;
+					if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
+						instances /= inst->trail_steps;
+					}
+					const uint32_t primitives = _indices_to_primitives(surf->primitive, indices) * instances;
+					if (shadow_pass) {
+						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += primitives;
+					} else {
+						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += primitives;
 					}
 				}
 			}

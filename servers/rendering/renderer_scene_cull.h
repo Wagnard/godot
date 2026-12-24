@@ -386,6 +386,7 @@ public:
 
 	static void _instance_pair(Instance *p_A, Instance *p_B);
 	static void _instance_unpair(Instance *p_A, Instance *p_B);
+	static void _invalidate_caster_shadows(const Instance *p_caster);
 
 	void _instance_update_mesh_instance(Instance *p_instance) const;
 
@@ -738,6 +739,16 @@ public:
 		RSE::LightBakeMode bake_mode;
 		uint32_t max_sdfgi_cascade = 2;
 		uint32_t cull_mask = 0xFFFFFFFF;
+		uint32_t shadow_caster_mask = 0;
+		real_t omni_range_squared = -1.0; // No spherical range test for other light types.
+
+		bool shadow_intersects(const Vector3 &p_origin, const AABB &p_bounds) const {
+			if (omni_range_squared < 0.0) {
+				return true;
+			}
+			const Vector3 relative = p_origin - p_bounds.position;
+			return relative.distance_squared_to(relative.clamp(Vector3(), p_bounds.size)) <= omni_range_squared;
+		}
 
 	private:
 		// Instead of a single dirty flag, we maintain a count
@@ -752,6 +763,15 @@ public:
 	public:
 		bool is_shadow_dirty() const { return shadow_dirty_count != 0; }
 		void make_shadow_dirty() { shadow_dirty_count = light_intersects_multiple_cameras ? 1 : 2; }
+		void invalidate_caster(const Vector3 &p_origin, const Instance *p_caster, bool p_check_previous = false) {
+			// A caster leaving the range must still erase its old shadow.
+			if ((shadow_caster_mask & p_caster->layer_mask) &&
+					(shadow_intersects(p_origin, p_caster->transformed_aabb) ||
+							(p_check_previous && shadow_intersects(p_origin, p_caster->prev_transformed_aabb)))) {
+				make_shadow_dirty();
+			}
+		}
+
 		void detect_light_intersects_multiple_cameras(uint32_t p_frame_id) {
 			// We need to detect the case where shadow updates are occurring
 			// more than once per frame. In this case, we need to turn off

@@ -2402,28 +2402,37 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 			// LOD. An indirect MultiMesh stays at LOD 0: its command buffer holds LOD 0's index count, which the game may
 			// write too (RenderingServer.multimesh_get_command_buffer_rd_rid), and a LOD's smaller index buffer would be
 			// read past its end.
+			uint32_t indices = 0;
 			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface) && !(inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
-				uint32_t indices = 0;
 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
-				if (p_render_data->render_info && !p_alpha_only) {
-					indices = _indices_to_primitives(surf->primitive, indices);
-					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
-						p_chunk.visible_primitives += indices;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
-						p_chunk.shadow_primitives += indices;
-					}
-				}
 			} else {
 				surf->sort.lod_index = 0;
-				if (p_render_data->render_info && !p_alpha_only) {
-					// This does not include primitives rendered via indirect draw calls.
-					uint32_t to_draw = mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
-					to_draw = _indices_to_primitives(surf->primitive, to_draw);
-					to_draw *= inst->instance_count;
-					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
-						p_chunk.visible_primitives += to_draw;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
-						p_chunk.shadow_primitives += to_draw;
+			}
+
+			if (p_render_data->render_info && !p_alpha_only) {
+				const bool shadow_pass = p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP || p_pass_mode == PASS_MODE_SHADOW_CUBE;
+				if (p_render_list == RENDER_LIST_OPAQUE || (shadow_pass && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW))) {
+					if (surf->sort.lod_index == 0) {
+						indices = mesh_storage->mesh_surface_get_vertices_drawn_count(shadow_pass ? surf->surface_shadow : surf->surface);
+					}
+					// GPU-written indirect commands can only be estimated from the CPU instance count.
+					uint32_t instances = inst->instance_count;
+					if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
+						instances /= inst->trail_steps;
+					}
+					if (p_pass_mode == PASS_MODE_SHADOW_CUBE) {
+						// A layered draw submits each instance once per visible cube face.
+						uint32_t face_count = 0;
+						for (uint32_t faces = inst->cube_face_mask; faces; faces &= faces - 1) {
+							face_count++;
+						}
+						instances *= face_count;
+					}
+					const uint32_t primitives = _indices_to_primitives(surf->primitive, indices) * instances;
+					if (shadow_pass) {
+						p_chunk.shadow_primitives += primitives;
+					} else {
+						p_chunk.visible_primitives += primitives;
 					}
 				}
 			}
