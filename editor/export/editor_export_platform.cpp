@@ -1757,23 +1757,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	customization_abort_notifier.ended = true;
-	if (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty()) {
-		// End scene customization
-
-		String fcache = export_base_path.path_join("file_cache");
-		Ref<FileAccess> f = FileAccess::open(fcache, FileAccess::WRITE);
-
-		if (f.is_valid()) {
-			for (const KeyValue<String, FileExportCache> &E : export_cache) {
-				if (E.value.used) { // May be old, unused
-					String l = E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path;
-					f->store_line(l);
-				}
-			}
-		} else {
-			ERR_PRINT("Error opening export file cache: " + fcache);
-		}
-
+	const bool store_export_cache = convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty();
+	if (store_export_cache) {
 		for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
 			plugin->_end_customize_resources();
 		}
@@ -1894,6 +1879,22 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					return err;
 				}
 			}
+		}
+	}
+
+	// A cache hit skips the customization plugins, including shader baking. Only publish the
+	// new entries after the plugins have finished and the final saves have checked for Cancel.
+	if (store_export_cache) {
+		const String fcache = export_base_path.path_join("file_cache");
+		Ref<FileAccess> f = FileAccess::open(fcache, FileAccess::WRITE);
+		if (f.is_valid()) {
+			for (const KeyValue<String, FileExportCache> &E : export_cache) {
+				if (E.value.used) {
+					f->store_line(E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path);
+				}
+			}
+		} else {
+			ERR_PRINT("Error opening export file cache: " + fcache);
 		}
 	}
 
