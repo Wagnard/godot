@@ -139,6 +139,15 @@
 				Returns [code]true[/code] if the body collided, otherwise, returns [code]false[/code].
 			</description>
 		</method>
+		<method name="move_and_slide_batch" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="bodies" type="CharacterBody3D[]" />
+			<description>
+				Moves a group of independent characters during the current physics tick. Set each body's [member velocity] first, then read its movement and collision results after this method returns. Call on the main thread during [method Node._physics_process]. Null entries, freed bodies, bodies outside the scene tree and repeated occurrences of a body are skipped with an error. The other bodies still move.
+				With Jolt, grounded characters in the same world can run collision queries in parallel against the same physics state. Each round of slides applies results in array order on the main thread. Moving platform adjustments and floor snapping also run on the main thread. Unsupported groups and backends use sequential movement.
+				Do not change the physics world from transform notifications during the batch. Use individual [method move_and_slide] calls if later characters must observe earlier changes.
+			</description>
+		</method>
 	</methods>
 	<members>
 		<member name="floor_block_on_wall" type="bool" setter="set_floor_block_on_wall_enabled" getter="is_floor_block_on_wall_enabled" default="true">

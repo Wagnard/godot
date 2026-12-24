@@ -30,6 +30,8 @@
 
 #include "jolt_physics_direct_space_state_3d.h"
 
+#include "core/object/worker_thread_pool.h"
+
 #include "../jolt_physics_server_3d.h"
 #include "../jolt_project_settings.h"
 #include "../misc/jolt_math_funcs.h"
@@ -878,7 +880,54 @@ bool JoltPhysicsDirectSpaceState3D::body_test_motion(const JoltBody3D &p_body, c
 	}
 
 	space->flush_pending_objects();
+	return _body_test_motion(p_body, p_parameters, r_result);
+}
 
+bool JoltPhysicsDirectSpaceState3D::test_body_motions(PhysicsBodyMotionTest3D *p_tests, int p_count) {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (p_count < 2 || !pool->get_thread_count() || !Thread::is_main_thread() || space->is_stepping()) {
+		return false;
+	}
+
+	// Direct state is obtained during physics sync. Publish pending changes once,
+	// then keep the space read-only until every worker has returned.
+	space->flush_pending_objects();
+	LocalVector<const JoltBody3D *> bodies;
+	bodies.resize(p_count);
+	for (int i = 0; i < p_count; i++) {
+#ifdef DEBUG_ENABLED
+		// The singular-basis warning formats the scene object. Keep it on the caller.
+		if (unlikely(p_tests[i].parameters.from.basis.determinant() == 0.0f)) {
+			return false;
+		}
+#endif
+		const JoltBody3D *body = JoltPhysicsServer3D::get_singleton()->get_body(p_tests[i].body);
+		if (!body || body->get_space() != space || !body->in_space()) {
+			return false;
+		}
+		bodies[i] = body;
+	}
+
+	struct Batch {
+		const JoltPhysicsDirectSpaceState3D *state;
+		const JoltBody3D **bodies;
+		PhysicsBodyMotionTest3D *tests;
+	} batch{ this, bodies.ptr(), p_tests };
+
+	auto run = [](void *p_data, uint32_t p_index) {
+		const Batch &work = *static_cast<const Batch *>(p_data);
+		PhysicsBodyMotionTest3D &test = work.tests[p_index];
+		test.collided = work.state->_body_test_motion(*work.bodies[p_index], test.parameters, &test.result);
+	};
+	// Keep the caller productive during short batches.
+	const int jobs = p_count - 1;
+	const WorkerThreadPool::GroupID group = pool->add_native_group_task(run, &batch, jobs, MIN(jobs, pool->get_thread_count()), true, "Jolt character motion");
+	run(&batch, jobs);
+	pool->wait_for_group_task_completion(group);
+	return true;
+}
+
+bool JoltPhysicsDirectSpaceState3D::_body_test_motion(const JoltBody3D &p_body, const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult *r_result) const {
 	const float margin = MAX((float)p_parameters.margin, 0.0001f);
 	const int max_collisions = MIN(p_parameters.max_collisions, 32);
 

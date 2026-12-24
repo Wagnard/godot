@@ -42,6 +42,13 @@
 #include "servers/physics_3d/queries/physics_ray_query_parameters_3d.h"
 #include "servers/physics_3d/queries/physics_shape_query_parameters_3d.h"
 
+struct PhysicsBodyMotionTest3D {
+	RID body;
+	PS3DT::MotionParameters parameters;
+	PS3DT::MotionResult result;
+	bool collided = false;
+};
+
 class PhysicsDirectSpaceState3D : public Object {
 	GDCLASS(PhysicsDirectSpaceState3D, Object);
 
@@ -64,6 +71,10 @@ protected:
 	static void _bind_methods();
 
 public:
+	// Optional read phase. Workers must finish before the caller applies any transforms.
+	virtual bool supports_motion_batches() const { return false; }
+	virtual bool test_body_motions(PhysicsBodyMotionTest3D *p_tests, int p_count) { return false; }
+
 	virtual bool intersect_ray(const PS3DT::RayParameters &p_parameters, PS3DT::RayResult &r_result) = 0;
 	virtual int intersect_point(const PS3DT::PointParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) = 0;
 	virtual int intersect_shape(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) = 0;

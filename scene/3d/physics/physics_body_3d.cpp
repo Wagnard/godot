@@ -110,8 +110,11 @@ Ref<KinematicCollision3D> PhysicsBody3D::_move(const Vector3 &p_motion, bool p_t
 }
 
 bool PhysicsBody3D::move_and_collide(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_test_only, bool p_cancel_sliding) {
-	bool colliding = PhysicsServer3D::get_singleton()->body_test_motion(get_rid(), p_parameters, &r_result);
+	const bool colliding = PhysicsServer3D::get_singleton()->body_test_motion(get_rid(), p_parameters, &r_result);
+	return _apply_motion_result(p_parameters, r_result, colliding, p_test_only, p_cancel_sliding);
+}
 
+bool PhysicsBody3D::_apply_motion_result(const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult &r_result, bool p_colliding, bool p_test_only, bool p_cancel_sliding) {
 	// Restore direction of motion to be along original motion,
 	// in order to avoid sliding due to recovery,
 	// but only if collision depth is low enough to avoid tunneling.
@@ -119,7 +122,7 @@ bool PhysicsBody3D::move_and_collide(const PS3DT::MotionParameters &p_parameters
 		real_t motion_length = p_parameters.motion.length();
 		real_t precision = 0.001;
 
-		if (colliding) {
+		if (p_colliding) {
 			// Can't just use margin as a threshold because collision depth is calculated on unsafe motion,
 			// so even in normal resting cases the depth can be a bit more than the margin.
 			precision += motion_length * (r_result.collision_unsafe_fraction - r_result.collision_safe_fraction);
@@ -162,7 +165,7 @@ bool PhysicsBody3D::move_and_collide(const PS3DT::MotionParameters &p_parameters
 		set_global_transform(gt);
 	}
 
-	return colliding;
+	return p_colliding;
 }
 
 bool PhysicsBody3D::test_move(const Transform3D &p_from, const Vector3 &p_motion, const Ref<KinematicCollision3D> &r_collision, real_t p_margin, bool p_recovery_as_collision, int p_max_collisions) {

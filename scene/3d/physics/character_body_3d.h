@@ -33,6 +33,8 @@
 #include "scene/3d/physics/kinematic_collision_3d.h"
 #include "scene/3d/physics/physics_body_3d.h"
 
+struct PhysicsBodyMotionTest3D;
+
 class CharacterBody3D : public PhysicsBody3D {
 	GDCLASS(CharacterBody3D, PhysicsBody3D);
 
@@ -47,6 +49,7 @@ public:
 		PLATFORM_ON_LEAVE_DO_NOTHING,
 	};
 	bool move_and_slide();
+	static void move_and_slide_batch(const TypedArray<CharacterBody3D> &p_bodies);
 	void apply_floor_snap();
 
 	const Vector3 &get_velocity() const;
@@ -165,7 +168,11 @@ private:
 	Vector<Ref<KinematicCollision3D>> slide_colliders;
 
 	void _move_and_slide_floating(double p_delta);
-	void _move_and_slide_grounded(double p_delta, bool p_was_on_floor);
+	struct GroundedMotion;
+	void _begin_motion(double p_delta, bool &r_was_on_floor, Vector3 &r_platform_velocity);
+	bool _finish_motion(double p_delta, Vector3 p_platform_velocity);
+	void _prepare_grounded(GroundedMotion &r_step);
+	bool _move_and_slide_grounded(GroundedMotion &r_step, const PhysicsBodyMotionTest3D *p_test);
 
 	Ref<KinematicCollision3D> _get_slide_collision(int p_bounce);
 	Ref<KinematicCollision3D> _get_last_slide_collision();
