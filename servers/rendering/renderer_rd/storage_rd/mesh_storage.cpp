@@ -433,6 +433,44 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 		s->index_buffer_size = new_surface.index_data.size();
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
+
+		// Finer directional shadow culling for large, static triangle lists. Bound complete triangles
+		// in their original order, with at most 32 boxes per surface. Never read a GPU buffer back.
+		constexpr uint64_t unsupported = RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE | RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+		if (!use_as_storage && !requested_storage_buffer && new_surface.lods.is_empty() && s->primitive == RSE::PRIMITIVE_TRIANGLES &&
+				s->index_count >= 3 * 8192 && !(s->format & unsupported) && (s->format & RSE::ARRAY_FORMAT_VERTEX) &&
+				uint64_t(new_surface.vertex_data.size()) >= uint64_t(s->vertex_count) * 3 * sizeof(float) && uint64_t(new_surface.index_data.size()) >= uint64_t(s->index_count) * (is_index_16 ? 2 : 4)) {
+			const float *positions = reinterpret_cast<const float *>(new_surface.vertex_data.ptr());
+			const uint8_t *indices = new_surface.index_data.ptr();
+			const uint32_t block_size = 3 * MAX(2048u, Math::division_round_up(s->index_count, 3u * 32u));
+			const uint32_t count = Math::division_round_up(s->index_count, block_size);
+			s->shadow_bounds.resize(count);
+			AABB *bounds = s->shadow_bounds.ptrw();
+			for (uint32_t block = 0; block < count; block++) {
+				const uint32_t first = block * block_size;
+				const uint32_t end = first + MIN(s->index_count - first, block_size);
+				AABB box;
+				for (uint32_t j = first; j < end; j++) {
+					const uint32_t index = is_index_16 ? reinterpret_cast<const uint16_t *>(indices)[j] : reinterpret_cast<const uint32_t *>(indices)[j];
+					if (index >= s->vertex_count) {
+						bounds = nullptr;
+						break;
+					}
+					const float *v = positions + size_t(index) * 3;
+					const Vector3 position(v[0], v[1], v[2]);
+					if (j == first) {
+						box.position = position;
+					} else {
+						box.expand_to(position);
+					}
+				}
+				if (!bounds) {
+					s->shadow_bounds.clear();
+					break;
+				}
+				bounds[block] = box;
+			}
+		}
 		if (s->primitive == RSE::PRIMITIVE_TRIANGLE_STRIP) {
 			s->strip_index_data = new_surface.index_data;
 		}
@@ -637,6 +675,8 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->shadow_bounds.clear();
+	mesh->surfaces[p_surface]->vertex_data_changed = true;
 
 	// Invalidate RT cache for this surface.
 	mesh->surfaces[p_surface]->rt_invalidation_counter = _next_rt_invalidation_counter();
@@ -686,6 +726,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 
 	Mesh::Surface &s = *mesh->surfaces[p_surface];
 	RD::get_singleton()->buffer_update(s.index_buffer, p_offset, data_size, r);
+	s.shadow_bounds.clear();
 
 	if (p_offset >= 0 && p_offset + data_size <= uint64_t(s.strip_index_data.size())) {
 		// A strip: the list of its triangles is made again when it is next traced.

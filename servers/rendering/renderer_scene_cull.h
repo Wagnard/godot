@@ -1199,6 +1199,7 @@ public:
 				real_t zfar;
 				real_t split;
 				real_t shadow_texel_size;
+				real_t caster_margin;
 				real_t bias_scale;
 				real_t range_begin;
 				Vector2 uv_scale;

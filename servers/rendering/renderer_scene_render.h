@@ -322,6 +322,9 @@ public:
 		RID light;
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
+		// Directional passes only. The culler owns the planes for this view.
+		Span<Plane> caster_planes;
+		real_t caster_margin = 0;
 	};
 
 	struct RenderSDFGIData {

@@ -772,6 +772,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			} else if (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) {
 				push_constant.multimesh_motion_vectors_current_offset = surf->owner->multimesh_motion_current_offset;
 				push_constant.multimesh_motion_vectors_previous_offset = surf->owner->multimesh_motion_previous_offset;
+				if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+					push_constant.multimesh_motion_vectors_current_offset += element_info.shadow_first;
+				}
 			} else {
 				push_constant.multimesh_motion_vectors_current_offset = 0;
 				push_constant.multimesh_motion_vectors_previous_offset = 0;
@@ -788,6 +791,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			}
 
 			uint32_t instance_count = surf->owner->instance_count > 1 ? surf->owner->instance_count : element_info.repeat;
+			if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+				if (element_info.shadow_count) {
+					instance_count = element_info.shadow_count;
+				}
+			}
 			if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
 				instance_count /= surf->owner->trail_steps;
 			}
@@ -1946,6 +1954,8 @@ void RenderForwardClustered::_fill_instance_data_range(RenderListType p_render_l
 		RenderElementInfo &element_info = rl->element_info[p_offset + i];
 		element_info.value = uint32_t(surface->sort.sort_key1 & 0xFFF);
 		element_info.cube_face_mask = inst->cube_face_mask;
+		element_info.shadow_first = surface->shadow_range.first;
+		element_info.shadow_count = surface->shadow_range.count;
 		element_info.uses_dither_fade = (inst->flags_cache & INSTANCE_DATA_FLAG_FADE_DITHER) != 0;
 		element_info.uses_lightmap_specular = surface->uses_lightmap_specular;
 	}
@@ -2195,6 +2205,70 @@ float RenderForwardClustered::_instance_fade_alpha(const GeometryInstanceForward
 	return fade_alpha * (p_instance->force_alpha * p_instance->parent_fade_alpha);
 }
 
+// The scene culler has tested the whole instance. Reuse its receiver volume (extruded towards
+// the sun) for finer tests. The bounds include all three vertices of each triangle.
+bool RenderForwardClustered::_cull_cascade_surface(GeometryInstanceSurfaceDataCache *p_surface, const RenderShadowData &p_cascade) {
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	const GeometryInstanceForwardClustered *inst = p_surface->owner;
+	if (inst->mesh_instance.is_valid() || mesh_storage->mesh_surface_get_rt_gpu_written(p_surface->surface_shadow)) {
+		return false;
+	}
+	const auto intersects = [&](const AABB &p_bounds) {
+		const Vector3 extent = p_bounds.size * 0.5f;
+		const Vector3 center = p_bounds.position + extent;
+		for (const Plane &plane : p_cascade.caster_planes) {
+			if (plane.distance_to(center) > plane.normal.abs().dot(extent) + p_cascade.caster_margin) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	if (inst->data->base_type == RSE::INSTANCE_MESH) {
+		const Span<AABB> bounds = mesh_storage->mesh_surface_get_shadow_bounds(p_surface->surface_shadow);
+		for (const AABB &part : bounds) {
+			if (intersects(inst->transform.xform(part))) {
+				return false;
+			}
+		}
+		return !bounds.is_empty();
+	}
+
+	// Only trim the ends. The remaining instances keep their order and share a single draw, with
+	// the starting transform offset saved per cascade (also when the lists are built in parallel).
+	if (inst->instance_count <= 1 || inst->instance_count > RenderElementInfo::MAX_SHADOW_INSTANCES) {
+		return false;
+	}
+	uint32_t stride;
+	const float *transforms = mesh_storage->multimesh_get_shadow_transforms(inst->data->base, p_surface->surface_shadow, inst->instance_count, stride);
+	if (!transforms) {
+		return false;
+	}
+	const AABB bounds = mesh_storage->mesh_surface_get_aabb(p_surface->surface_shadow);
+	const auto visible = [&](uint32_t p_index) {
+		const float *m = transforms + p_index * stride;
+		Transform3D t;
+		t.basis.rows[0] = Vector3(m[0], m[1], m[2]);
+		t.basis.rows[1] = Vector3(m[4], m[5], m[6]);
+		t.basis.rows[2] = Vector3(m[8], m[9], m[10]);
+		t.origin = Vector3(m[3], m[7], m[11]);
+		return intersects((inst->transform * t).xform(bounds));
+	};
+	uint32_t first = 0;
+	uint32_t end = inst->instance_count;
+	while (first < end && !visible(first)) {
+		first++;
+	}
+	if (first == end) {
+		return true;
+	}
+	while (end > first + 1 && !visible(end - 1)) {
+		end--;
+	}
+	p_surface->shadow_range = { uint8_t(first), uint8_t(end - first) };
+	return false;
+}
+
 void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chunk) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	const FillRenderListParameters &params = fill_render_list_params;
@@ -2398,6 +2472,11 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 			surf->sort.uses_forward_gi = 0;
 			surf->sort.uses_lightmap = 0;
 			surf->uses_lightmap_specular = false;
+			surf->shadow_range = {};
+			if (params.cascade && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_CULL_CASCADE) && _cull_cascade_surface(surf, *params.cascade)) {
+				surf = surf->next;
+				continue;
+			}
 
 			// LOD. An indirect MultiMesh stays at LOD 0: its command buffer holds LOD 0's index count, which the game may
 			// write too (RenderingServer.multimesh_get_command_buffer_rd_rid), and a LOD's smaller index buffer would be
@@ -2416,7 +2495,7 @@ void RenderForwardClustered::_fill_render_list_chunk(FillRenderListChunk &p_chun
 						indices = mesh_storage->mesh_surface_get_vertices_drawn_count(shadow_pass ? surf->surface_shadow : surf->surface);
 					}
 					// GPU-written indirect commands can only be estimated from the CPU instance count.
-					uint32_t instances = inst->instance_count;
+					uint32_t instances = surf->shadow_range.count ? surf->shadow_range.count : inst->instance_count;
 					if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
 						instances /= inst->trail_steps;
 					}
@@ -3019,7 +3098,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+			const RenderShadowData &cascade = p_render_data->render_shadows[p_render_data->directional_shadows[i]];
+			fill_render_list_params.cascade = cascade.caster_planes.is_empty() ? nullptr : &cascade;
+			_render_shadow_pass(cascade.light, p_render_data->shadow_atlas, cascade.pass, cascade.instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+			fill_render_list_params.cascade = nullptr;
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
@@ -4793,7 +4875,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		for (uint32_t i = render_list_from; i < render_list_from + render_list_size; i++) {
 			GeometryInstanceSurfaceDataCache *surface = render_list[RENDER_LIST_SECONDARY].elements[i];
 			const GeometryInstanceForwardClustered *inst = surface->owner;
-			shadow_elements[i] = { surface->sort.sort_key1, surface->sort.sort_key2, surface, inst->flags_cache, inst->gi_offset_cache, inst->cube_face_mask };
+			shadow_elements[i] = { surface->sort.sort_key1, surface->sort.sort_key2, surface, inst->flags_cache, inst->gi_offset_cache, inst->cube_face_mask, surface->shadow_range };
 		}
 		if (shadow_render_info) {
 			shadow_render_info[RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += render_list_size;
@@ -5526,6 +5608,8 @@ void RenderForwardClustered::_render_shadow_instance_range(uint32_t p_from, uint
 		shadow_repeats[i] = repeat;
 		rl->element_info[i].value = uint32_t(element.sort_key1 & 0xFFF);
 		rl->element_info[i].cube_face_mask = element.cube_face_mask;
+		rl->element_info[i].shadow_first = element.shadow_range.first;
+		rl->element_info[i].shadow_count = element.shadow_range.count;
 	}
 }
 
@@ -7171,6 +7255,12 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	sdcache->material_uniform_set_shadow = material_shadow->uniform_set;
 
 	sdcache->surface_shadow = surface_shadow ? surface_shadow : sdcache->surface;
+	if ((flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) && sdcache->primitive == RSE::PRIMITIVE_TRIANGLES &&
+			((ginstance->data->base_type == RSE::INSTANCE_MESH && !mesh_storage->mesh_surface_get_shadow_bounds(sdcache->surface_shadow).is_empty()) ||
+					(ginstance->data->base_type == RSE::INSTANCE_MULTIMESH && mesh_storage->mesh_surface_get_vertices_drawn_count(sdcache->surface_shadow) >= 3 * 256)) &&
+			sdcache->shader_shadow->uses_unmodified_shadow_geometry()) {
+		sdcache->flags |= GeometryInstanceSurfaceDataCache::FLAG_CULL_CASCADE;
+	}
 
 	sdcache->owner = ginstance;
 

@@ -2528,6 +2528,12 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
 			cull.shadows[p_shadow_index].cascades[i].split = distances[i + 1];
 			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = radius * 2.0 / texture_size;
+			// Keep casters within reach of the filter, including normal bias and the bilinear lookup.
+			// Directional PCF uses at most four texels before light blur. PCSS uses the angular light size.
+			const real_t blur = MAX(1.0f, RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_BLUR));
+			const real_t normal_bias = Math::abs(RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS));
+			const real_t texel = (radius + soft_shadow_expand) * 2 / texture_size;
+			cull.shadows[p_shadow_index].cascades[i].caster_margin = (soft_shadow_expand + 4 * texel) * blur + (normal_bias + 3) * texel;
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
@@ -3887,6 +3893,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
 				render_shadow_data[max_shadows_used].pass = j;
+				render_shadow_data[max_shadows_used].caster_planes = light_culler->get_directional_caster_planes(i, j);
+				render_shadow_data[max_shadows_used].caster_margin = c.caster_margin;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				max_shadows_used++;
 			}
@@ -4143,6 +4151,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	for (uint32_t i = 0; i < max_shadows_used; i++) {
 		render_shadow_data[i].instances.clear();
+		render_shadow_data[i].caster_planes = {};
 	}
 	max_shadows_used = 0;
 

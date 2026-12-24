@@ -146,6 +146,8 @@ private:
 			RID material;
 
 			uint32_t rt_invalidation_counter = 0; // Bump on geometry changes for RT cache invalidation.
+			Vector<AABB> shadow_bounds;
+			bool vertex_data_changed = false;
 			// RT_GPU_WRITTEN_* bits: the buffers whose RenderingDevice RIDs the game was handed
 			// (RenderingServer.mesh_surface_get_*_buffer_rd_rid()), which it may write on the GPU unseen by the counter above.
 			uint32_t rt_gpu_written = 0;
@@ -654,6 +656,25 @@ public:
 	_FORCE_INLINE_ uint32_t mesh_surface_get_rt_invalidation_counter(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->rt_invalidation_counter;
+	}
+
+	_FORCE_INLINE_ Span<AABB> mesh_surface_get_shadow_bounds(void *p_surface) const {
+		const Mesh::Surface *s = static_cast<const Mesh::Surface *>(p_surface);
+		return s->shadow_bounds.span();
+	}
+
+	const float *multimesh_get_shadow_transforms(RID p_multimesh, void *p_surface, uint32_t p_count, uint32_t &r_stride) const {
+		const MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+		const Mesh::Surface *s = static_cast<const Mesh::Surface *>(p_surface);
+		if (!mm || mm->indirect || mm->xform_format != RSE::MULTIMESH_TRANSFORM_3D || mm->rt_gpu_written || mm->custom_aabb != AABB() || mm->local_data_requested || s->vertex_data_changed || s->rt_gpu_written) {
+			return nullptr;
+		}
+		r_stride = mm->stride_cache;
+		const uint64_t offset = mm->motion_vectors_current_offset;
+		if (!r_stride || (offset + p_count) * r_stride > uint64_t(mm->data_cache.size())) {
+			return nullptr;
+		}
+		return mm->data_cache.ptr() + offset * r_stride;
 	}
 
 	// Advances whenever any mesh surface's rt_invalidation_counter is assigned.

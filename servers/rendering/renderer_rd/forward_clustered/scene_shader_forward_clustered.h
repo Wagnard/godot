@@ -621,9 +621,12 @@ public:
 			return rt_front_layer_skipped(rt_reflection());
 		}
 
+		_FORCE_INLINE_ bool uses_unmodified_shadow_geometry() const {
+			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !billboard.is_camera_dependent() && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+		}
+
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
-			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !billboard.is_camera_dependent() && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+			return cull_mode == RSE::CULL_MODE_BACK && uses_unmodified_shadow_geometry();
 		}
 
 		// The surfaces RenderForwardClustered::_mesh_compile_pipelines_for_surface() compiled this shader's pipelines for,
