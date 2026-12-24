@@ -524,7 +524,8 @@ void JoltBody3D::set_transform(Transform3D p_transform) {
 	JoltMath::decompose(p_transform, new_scale);
 
 	// Ideally we would do an exact comparison here, but due to floating-point precision this would be invalidated very often.
-	if (!scale.is_equal_approx(new_scale)) {
+	const bool scale_changed = !scale.is_equal_approx(new_scale);
+	if (scale_changed) {
 		scale = new_scale;
 		_shapes_changed();
 	}
@@ -533,6 +534,12 @@ void JoltBody3D::set_transform(Transform3D p_transform) {
 		jolt_settings->mPosition = to_jolt_r(p_transform.origin);
 		jolt_settings->mRotation = to_jolt(p_transform.basis);
 	} else if (is_kinematic()) {
+		// Reassigning a settled target every tick resets Jolt's sleep timer. Keep pending
+		// moves, scale changes and bodies that need per-step callbacks on the normal path.
+		if (!scale_changed && kinematic_transform == p_transform && is_sleep_actually_allowed() && !_should_call_queries() &&
+				jolt_body->GetPosition() == to_jolt_r(p_transform.origin) && jolt_body->GetRotation() == to_jolt(p_transform.basis)) {
+			return;
+		}
 		kinematic_transform = p_transform;
 	} else {
 		space->get_body_iface().SetPositionAndRotation(jolt_body->GetID(), to_jolt_r(p_transform.origin), to_jolt(p_transform.basis), JPH::EActivation::DontActivate);

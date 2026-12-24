@@ -89,10 +89,8 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 
 	JoltCustomMotionShape motion_shape(static_cast<const JPH::ConvexShape &>(p_jolt_shape));
 
-	auto collides = [&](const JPH::Body &p_other_body, float p_fraction) {
+	auto collides = [&](const JPH::TransformedShape &other_shape, float p_fraction) {
 		motion_shape.set_motion(motion_local * p_fraction);
-
-		const JPH::TransformedShape other_shape = p_other_body.GetTransformedShape();
 
 		JoltQueryCollectorAny<JPH::CollideShapeCollector> collector;
 
@@ -112,7 +110,8 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 	};
 
 	// Figure out the number of steps we need in our binary search in order to achieve millimeter precision, within reason.
-	const int step_count = CLAMP(int(std::log(1000.0f * motion_length) / (float)Math::LN2), 4, 16);
+	const int step_count = motion_length > 0.0f ? CLAMP(int(std::log(1000.0f * motion_length) / (float)Math::LN2), 4, 16) : 4;
+	const bool stationary = p_motion == Vector3();
 
 	bool collided = false;
 
@@ -127,11 +126,12 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 			continue;
 		}
 
-		if (!collides(*other_jolt_body, 1.0f)) {
+		const JPH::TransformedShape other_shape = other_jolt_body->GetTransformedShape();
+		if (!collides(other_shape, 1.0f)) {
 			continue;
 		}
 
-		if (p_ignore_overlaps && collides(*other_jolt_body, 0.0f)) {
+		if (p_ignore_overlaps && collides(other_shape, 0.0f)) {
 			continue;
 		}
 
@@ -142,7 +142,9 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 		for (int j = 0; j < step_count; ++j) {
 			const float fraction = lo + (hi - lo) * coeff;
 
-			if (collides(*other_jolt_body, fraction)) {
+			// A zero sweep tests the same overlap at every fraction. Preserve the fraction
+			// sequence exposed by body_test_motion without repeating the narrow phase.
+			if (stationary || collides(other_shape, fraction)) {
 				collided = true;
 
 				hi = fraction;
