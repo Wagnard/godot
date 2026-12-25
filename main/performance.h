@@ -68,7 +68,7 @@ class Performance : public Object {
 public:
 	// Main::iteration()'s own stages, next to SceneTree's (SceneTree::NodeTimingStage).
 	enum NodeTimingStage {
-		NODE_TIMING_STAGE_FRAME, // The whole iteration, physics ticks included, until the frame delay.
+		NODE_TIMING_STAGE_FRAME, // The whole iteration, physics ticks included, until the frame delay. Without NODE_TIMING_STAGE_SUBMISSION_HOLD.
 		NODE_TIMING_STAGE_PHYSICS_TICK, // One whole physics tick.
 		NODE_TIMING_STAGE_PHYSICS_INTERPOLATION, // MainLoop::iteration_prepare() / iteration_end().
 		NODE_TIMING_STAGE_PHYSICS_SYNC, // PhysicsServer*D::sync().
@@ -81,6 +81,7 @@ public:
 		NODE_TIMING_STAGE_PROCESS_MESSAGE_QUEUE, // Main's MessageQueue flush after process.
 		NODE_TIMING_STAGE_PROCESS_NAVIGATION, // NavigationServer*D::process().
 		NODE_TIMING_STAGE_RENDERING_SYNC, // RenderingServer::sync().
+		NODE_TIMING_STAGE_SUBMISSION_HOLD, // The wait of "application/run/steady_frame_submission", not work.
 		NODE_TIMING_STAGE_RENDERING_DRAW, // RenderingServer::draw().
 		NODE_TIMING_STAGE_SCRIPT_FRAME, // GDExtensionManager::frame() and the script languages' frame().
 		NODE_TIMING_STAGE_AUDIO, // AudioServer::update().

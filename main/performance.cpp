@@ -107,6 +107,7 @@ static const char *_node_timing_stage_names[Performance::NODE_TIMING_STAGE_MAX] 
 	"process/message_queue",
 	"process/navigation",
 	"process/rendering_sync",
+	"process/submission_hold",
 	"process/rendering_draw",
 	"process/script_frame",
 	"process/audio",

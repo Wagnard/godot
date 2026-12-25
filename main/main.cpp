@@ -61,6 +61,7 @@
 #include "core/version.h"
 #include "drivers/register_driver_types.h"
 #include "main/app_icon.gen.h"
+#include "main/main_submit_pacer.h"
 #include "main/main_timer_sync.h"
 #include "main/performance.h"
 #include "main/splash.gen.h"
@@ -2309,6 +2310,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	if (max_fps >= 0) {
 		Engine::get_singleton()->set_max_fps(max_fps);
 	}
+	GLOBAL_DEF("application/run/steady_frame_submission", false);
 
 	// Initialize user data dir.
 	OS::get_singleton()->ensure_user_data_dir();
@@ -4146,6 +4148,9 @@ String Main::get_locale_override() {
 // everything the main loop needs to know about frame timings
 static MainTimerSync main_timer_sync;
 
+// Evens out when frames reach the renderer, see "application/run/steady_frame_submission".
+static MainSubmitPacer main_submit_pacer;
+
 // Return value should be EXIT_SUCCESS if we start successfully
 // and should move on to `OS::run`, and EXIT_FAILURE otherwise for
 // an early exit with that error code.
@@ -5088,6 +5093,36 @@ public:
 	_FORCE_INLINE_ bool is_active() const { return active; }
 };
 
+// Whether a frame waits for its turn before it is drawn, see MainSubmitPacer. A headset paces its frames itself
+// (xrWaitFrame), a fixed FPS run has no pace to keep, and the low processor mode draws only on changes.
+static bool _is_frame_submission_paced(bool p_wants_present) {
+	if (!p_wants_present || !GLOBAL_GET_CACHED(bool, "application/run/steady_frame_submission")) {
+		return false;
+	}
+	if (Engine::get_singleton()->is_editor_hint() || Engine::get_singleton()->is_project_manager_hint() || fixed_fps != -1 || OS::get_singleton()->is_in_low_processor_usage_mode()) {
+		return false;
+	}
+#ifndef XR_DISABLED
+	if (XRServer::get_singleton()->get_primary_interface().is_valid()) {
+		return false;
+	}
+#endif // XR_DISABLED
+	return true;
+}
+
+// Waits as the FPS limit does (OS_Windows::add_frame_delay()): sleeps whole periods of the system timer, 1 ms, short of
+// one not to overshoot, then spins for the end. A sleep alone would be as uneven as what the hold evens out.
+static void _wait_until_usec(uint64_t p_usec) {
+	const uint64_t SLEEP_PERIOD_USEC = 1000;
+	const uint64_t now = OS::get_singleton()->get_ticks_usec();
+	if (p_usec >= now + 2 * SLEEP_PERIOD_USEC) {
+		OS::get_singleton()->delay_usec((p_usec - now - SLEEP_PERIOD_USEC) / SLEEP_PERIOD_USEC * SLEEP_PERIOD_USEC);
+	}
+	while (OS::get_singleton()->get_ticks_usec() < p_usec) {
+		Thread::yield();
+	}
+}
+
 // Return false means iterating further, returning true means `OS::run`
 // will terminate the program. In case of failure, the OS exit code needs
 // to be set explicitly here (defaults to EXIT_SUCCESS).
@@ -5293,7 +5328,6 @@ bool Main::iteration() {
 	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
 	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_RENDERING_SYNC);
 
-	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 #ifdef RD_ENABLED
 	const bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();
 #else
@@ -5303,6 +5337,20 @@ bool Main::iteration() {
 								 DisplayServer::get_singleton()->has_additional_outputs()) &&
 			RenderingServer::get_singleton()->is_render_loop_enabled();
 
+	// The time this frame is held is not work of the main thread: the timings below leave it out, it has a stage of its own.
+	uint64_t submit_hold_usec = 0;
+	if (_is_frame_submission_paced(wants_present)) {
+		GodotProfileZoneGrouped(_profile_zone, "steady frame submission");
+		const uint64_t work_end = OS::get_singleton()->get_ticks_usec();
+		const uint64_t submit_at = main_submit_pacer.end_work(work_end);
+		_wait_until_usec(submit_at);
+		submit_hold_usec = OS::get_singleton()->get_ticks_usec() - work_end;
+		node_timing_laps.lap(Performance::NODE_TIMING_STAGE_SUBMISSION_HOLD);
+	} else {
+		main_submit_pacer.reset();
+	}
+
+	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 	if (wants_present || has_pending_resources_for_processing) {
 		wants_present |= force_redraw_requested;
 		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
@@ -5318,9 +5366,9 @@ bool Main::iteration() {
 	}
 
 	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_RENDERING_DRAW);
-	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;
+	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin - submit_hold_usec;
 	process_max = MAX(process_ticks, process_max);
-	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks;
+	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks - submit_hold_usec;
 
 	GodotProfileZoneGrouped(_profile_zone, "GDExtensionManager::frame");
 	node_timing_laps.skip();
@@ -5337,7 +5385,7 @@ bool Main::iteration() {
 	node_timing_laps.lap(Performance::NODE_TIMING_STAGE_AUDIO);
 
 	if (unlikely(node_timing_laps.is_active())) {
-		performance->add_node_timing_stage(Performance::NODE_TIMING_STAGE_FRAME, OS::get_singleton()->get_ticks_usec() - ticks);
+		performance->add_node_timing_stage(Performance::NODE_TIMING_STAGE_FRAME, OS::get_singleton()->get_ticks_usec() - ticks - submit_hold_usec);
 		performance->commit_node_timing_stages(false);
 	}
 
@@ -5405,6 +5453,7 @@ bool Main::iteration() {
 	SceneTree *scene_tree = SceneTree::get_singleton();
 	bool wake_for_events = scene_tree && scene_tree->is_accessibility_enabled();
 
+	const uint64_t limiter_begin = OS::get_singleton()->get_ticks_usec();
 	GodotProfileZoneGrouped(_profile_zone, "OS::add_frame_delay");
 	OS::get_singleton()->add_frame_delay(DisplayServer::get_singleton()->window_can_draw(), wake_for_events);
 
@@ -5434,6 +5483,10 @@ bool Main::iteration() {
 	if (Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP);
 	}
+
+	// Both waits are over, the FPS limit's and Reflex's: the next frame starts here, with the window's events.
+	const uint64_t limiter_end = OS::get_singleton()->get_ticks_usec();
+	main_submit_pacer.begin_frame(limiter_end, limiter_end - limiter_begin);
 
 	return exit;
 }
