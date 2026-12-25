@@ -5147,6 +5147,14 @@ bool Main::iteration() {
 	XRServer::get_singleton()->_process();
 #endif // XR_DISABLED
 
+	// Publish the plan after the catch-up limit, before the first physics sync.
+	// Both deltas must match their callbacks even if time scale changes mid-frame.
+	MainLoop *frame_loop = OS::get_singleton()->get_main_loop();
+	const StringName &frame_prepare = SNAME("frame_prepare");
+	if (frame_loop->has_connections(frame_prepare)) {
+		frame_loop->emit_signal(frame_prepare, process_step * time_scale, advance.physics_steps, physics_step * time_scale);
+	}
+
 	GodotProfileZoneGrouped(_profile_zone, "physics");
 	for (int iters = 0; iters < advance.physics_steps; ++iters) {
 		GodotProfileZone("Physics Step");

@@ -95,6 +95,16 @@
 		</method>
 	</methods>
 	<signals>
+		<signal name="frame_prepare">
+			<param index="0" name="delta" type="float" />
+			<param index="1" name="physics_steps" type="int" />
+			<param index="2" name="physics_delta" type="float" />
+			<description>
+				Emitted on the main thread once per iteration before the physics ticks. [param delta] is the scaled time in seconds planned for [method _process], including any catch-up adjustment. [param physics_steps] is the number of fixed ticks scheduled for this iteration, which may be zero. [param physics_delta] is the scaled duration in seconds of each [method _physics_process] tick.
+				Use this to prepare inputs for independent work. Buffered input may still be pending and physics servers have not synchronized yet. Do not access direct physics state here. Keep [WorkerThreadPool] tasks independent of the active scene tree. Wait for completion before reading their output or releasing their data, including when a node exits the tree.
+				This signal also fires while [member SceneTree.paused] is [code]true[/code]. Check [method Node.can_process] when appropriate.
+			</description>
+		</signal>
 		<signal name="on_request_permissions_result">
 			<param index="0" name="permission" type="String" />
 			<param index="1" name="granted" type="bool" />

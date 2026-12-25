@@ -46,6 +46,7 @@ void MainLoop::_bind_methods() {
 	BIND_CONSTANT(NOTIFICATION_APPLICATION_PIP_MODE_ENTERED);
 	BIND_CONSTANT(NOTIFICATION_APPLICATION_PIP_MODE_EXITED);
 
+	ADD_SIGNAL(MethodInfo("frame_prepare", PropertyInfo(Variant::FLOAT, "delta"), PropertyInfo(Variant::INT, "physics_steps"), PropertyInfo(Variant::FLOAT, "physics_delta")));
 	ADD_SIGNAL(MethodInfo("on_request_permissions_result", PropertyInfo(Variant::STRING, "permission"), PropertyInfo(Variant::BOOL, "granted")));
 
 	GDVIRTUAL_BIND(_initialize);
