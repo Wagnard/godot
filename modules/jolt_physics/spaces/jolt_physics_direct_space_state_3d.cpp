@@ -91,22 +91,19 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 
 	JoltCustomMotionShape motion_shape(static_cast<const JPH::ConvexShape &>(p_jolt_shape));
 
+	// The sweep only needs to know whether there is a hit. Jolt's internal edge
+	// collector can discard a contact only after forwarding another one, so
+	// keep its edge mode without collecting faces or sorting contacts.
+	JPH::CollideShapeSettings settings = p_settings;
+	if (p_use_edge_removal) {
+		settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+	}
+
 	auto collides = [&](const JPH::TransformedShape &other_shape, float p_fraction) {
 		motion_shape.set_motion(motion_local * p_fraction);
 
 		JoltQueryCollectorAny<JPH::CollideShapeCollector> collector;
-
-		if (p_use_edge_removal) {
-			JPH::CollideShapeSettings eier_settings = p_settings;
-			eier_settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
-			eier_settings.mCollectFacesMode = JPH::ECollectFacesMode::CollectFaces;
-
-			JPH::InternalEdgeRemovingCollector eier_collector(collector, JPH::cDefaultInternalEdgeRemovalVertexToleranceSq);
-			other_shape.CollideShape(&motion_shape, scale, transform_com, eier_settings, base_offset, eier_collector, p_shape_filter);
-			eier_collector.Flush();
-		} else {
-			other_shape.CollideShape(&motion_shape, scale, transform_com, p_settings, base_offset, collector, p_shape_filter);
-		}
+		other_shape.CollideShape(&motion_shape, scale, transform_com, settings, base_offset, collector, p_shape_filter);
 
 		return collector.had_hit();
 	};
@@ -159,6 +156,11 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 			} else {
 				lo = fraction;
 
+				// The lower bound can only increase. A previous hit is already closer.
+				if (lo >= r_closest_unsafe) {
+					break;
+				}
+
 				if (j == 0 || hi < 1.0f) {
 					coeff = 0.5f;
 				} else {
@@ -170,6 +172,10 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 		if (lo < r_closest_safe) {
 			r_closest_safe = lo;
 			r_closest_unsafe = hi;
+
+			if (lo == 0.0f) {
+				break;
+			}
 		}
 	}
 
@@ -291,6 +297,12 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_cast(const JoltBody3D &p_body, 
 		Vector3 scale;
 		JoltMath::decompose(transform_com, scale);
 		JOLT_ENSURE_SCALE_VALID(jolt_shape, scale, "body_test_motion was passed an invalid transform along with body '%s'. This results in invalid scaling for shape at index %d.");
+
+		// All shapes use the same subdivision steps. A zero safe fraction means
+		// every step hit, so the unsafe fraction is already minimal too.
+		if (r_safe_fraction == 0.0) {
+			continue;
+		}
 
 		real_t shape_safe_fraction = 1.0;
 		real_t shape_unsafe_fraction = 1.0;
