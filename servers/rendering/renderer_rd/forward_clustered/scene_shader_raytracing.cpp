@@ -1024,7 +1024,12 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 	r_entry.uniform_total_size = gen_code.uniform_total_size;
 	r_entry.uniform_offsets = gen_code.uniform_offsets;
 	r_entry.uniforms = uniform_sink;
-	return _finalize_uniforms_with_textures(r_entry, gen_code, uniform_sink, /*strip_intersection_globals=*/p_is_procedural);
+	if (!_finalize_uniforms_with_textures(r_entry, gen_code, uniform_sink, /*strip_intersection_globals=*/p_is_procedural)) {
+		return false;
+	}
+	// Match build_tlas()'s force-opaque test after both discard and hint_alpha have been resolved.
+	r_entry.alpha_bakeable = r_entry.alpha_bakeable && (r_entry.uses_alpha_clip || r_entry.alpha_texture_buffer_offset != UINT32_MAX);
+	return true;
 }
 
 void SceneShaderRaytracing::finalize_custom_shaders() {
