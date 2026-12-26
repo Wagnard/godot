@@ -1283,7 +1283,7 @@ public:
 	void set_displace_scene_data(RID p_uniform_buffer) { displace_scene_data = p_uniform_buffer; }
 
 private:
-	void _displace_merged_multimeshes();
+	Error _displace_merged_multimeshes();
 
 	// RR's background albedo and color before transparency, then the traced reflections in that color.
 	struct SkyGuideShader {

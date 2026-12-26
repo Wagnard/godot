@@ -2085,6 +2085,23 @@ static RID _displace_job_uniform_set(RID &r_set, RID (&r_key)[10], RID p_shader,
 	return r_set;
 }
 
+// A failed bind can leave the preceding job's set bound. Check the common set before changing
+// pipelines, and only remember a pipeline whose sets were bound successfully.
+static bool _rt_bind_job_pipeline(RD::ComputeListID p_list, RID p_pipeline, RID p_shader, const LocalVector<RD::Uniform> &p_uniforms, RID p_textures, RID p_arrays, RID &r_bound_pipeline) {
+	if (p_pipeline == r_bound_pipeline) {
+		return true;
+	}
+	const RID frame_set = UniformSetCacheRD::get_singleton()->get_cache_vec(p_shader, 0, p_uniforms);
+	ERR_FAIL_COND_V(!frame_set.is_valid(), false);
+	RD *rd = RD::get_singleton();
+	rd->compute_list_bind_compute_pipeline(p_list, p_pipeline);
+	rd->compute_list_bind_uniform_set(p_list, frame_set, 0);
+	rd->compute_list_bind_uniform_set(p_list, p_textures, 1);
+	rd->compute_list_bind_uniform_set(p_list, p_arrays, 2);
+	r_bound_pipeline = p_pipeline;
+	return true;
+}
+
 // What vertex() reads when it runs again for the previous positions.
 void RenderRaytracing::_set_displace_previous_frame(RT_DisplaceJob &r_job, const Transform3D &p_camera, float p_time, float p_prev_time) {
 	RendererRD::MaterialStorage::store_transform(p_camera.affine_inverse(), r_job.prev_view_matrix);
@@ -2671,7 +2688,10 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 	const uint32_t guard_size = jobs.size() * DISPLACE_GUARD_WORDS * sizeof(uint32_t);
 	LocalVector<RID> guard_handles;
 	guard_handles.resize(jobs.size());
-	rd->buffer_clear(displace_guard_buffer, 0, guard_size);
+	if (rd->buffer_clear(displace_guard_buffer, 0, guard_size) != OK) {
+		retry_next_frame(jobs);
+		ERR_FAIL_MSG("RT: failed to clear displacement guard counts.");
+	}
 
 	const LocalVector<RD::Uniform> frame_uniforms = _displace_frame_uniforms(displace_job_buffer);
 
@@ -2680,13 +2700,6 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 	RID bound_pipeline;
 	for (uint32_t i = 0; i < jobs.size(); i++) {
 		const Job &job = jobs[i];
-		if (job.pipeline != bound_pipeline) {
-			rd->compute_list_bind_compute_pipeline(compute_list, job.pipeline);
-			rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache_vec(job.shader, 0, frame_uniforms), 0);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_set, 1);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_array_set, 2);
-			bound_pipeline = job.pipeline;
-		}
 
 		// Output, material, MultiMesh transforms, remap and previous positions, BLAS positions, guard counts, deformed and
 		// previous deformed vertices.
@@ -2704,6 +2717,13 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		// The same buffers every frame for a surface: cached (UniformSetCacheRD drops a set when one of its resources is
 		// freed). Created and freed each frame, the sets cost the render thread ~2 ms at godot3d's Mir (D3D12).
 		const RID job_set = _displace_job_uniform_set(job.entry->displace_set, job.entry->displace_set_key, job.shader, buffers);
+		if (!job_set.is_valid() || !_rt_bind_job_pipeline(compute_list, job.pipeline, job.shader, frame_uniforms, bindless_set, bindless_array_set, bound_pipeline)) {
+			// As for a missing pipeline: ignore this guard slot and retry the surface next frame.
+			job.entry->displaced_frame = 0;
+			displaced_evaluated--;
+			displaced_vertices -= job.vertex_count;
+			continue;
+		}
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
 		guard_handles[i] = job.handle;
 
@@ -2712,7 +2732,7 @@ void RenderRaytracing::_displace_surfaces(const RenderDataRD *p_render_data, con
 		_rt_dispatch_linear(rd, compute_list, job.vertex_count);
 	}
 	rd->compute_list_end();
-	if (!guard_handles.is_empty()) {
+	if (bound_pipeline.is_valid()) {
 		_displace_guard_read_back(displace_guard_buffer, guard_size, guard_handles);
 	}
 	RD::get_singleton()->draw_command_end_label();
@@ -3100,6 +3120,8 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 		uint32_t count; // Threads.
 		bool estimate;
 		bool last;
+		uint64_t cost = 0;
+		RID job_set = RID(); // Only a dispatched range can advance the bake.
 	};
 	// The bakes with the least work left first (estimates first: one evaluation per triangle), so that one costly surface
 	// does not hold back the many cheap ones: after a material change re-keys a forest's leaves, they all wait for their
@@ -3137,6 +3159,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 			const uint64_t total = uint64_t(entry->job.triangle_count) * micro_count;
 			const uint64_t first = entry->next_micro;
 			uint64_t end = first;
+			uint64_t cost = 0;
 			while (end < total) {
 				const uint64_t triangle_cost = uint64_t(entry->triangle_cost[end / micro_count]) * RT_OMM_COST_UNIT;
 				const uint64_t per_micro = MAX(uint64_t(1), triangle_cost / micro_count);
@@ -3149,14 +3172,14 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 					take = 1;
 				}
 				budget -= MIN(budget, take * per_micro);
-				entry->remaining_cost -= MIN(entry->remaining_cost, take * per_micro);
+				cost += take * per_micro;
 				end += take;
 				if (take < left_in_triangle) {
 					break;
 				}
 			}
 			if (end > first) {
-				work.push_back({ key, entry, uint32_t(first), uint32_t(end - first), false, end == total });
+				work.push_back({ key, entry, uint32_t(first), uint32_t(end - first), false, end == total, cost });
 			}
 		}
 	}
@@ -3186,7 +3209,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 		job_data[i] = work[i].entry->job;
 		if (!work[i].estimate && work[i].first == 0) {
 			// The bake ORs the states in.
-			rd->buffer_clear(work[i].entry->data_buffer, 0, work[i].entry->data_size);
+			ERR_FAIL_COND_MSG(rd->buffer_clear(work[i].entry->data_buffer, 0, work[i].entry->data_size) != OK, "RT: failed to clear opacity micromap data.");
 		}
 	}
 	ERR_FAIL_COND_MSG(rd->buffer_update(omm_job_buffer, 0, job_data.size() * sizeof(RT_OmmBakeJob), job_data.ptr()) != OK, "RT: the opacity micromap bakes' jobs could not be uploaded."); // Still queued.
@@ -3197,34 +3220,32 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 	rd->draw_command_begin_label("RT Bake Opacity Micromaps");
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 	RID bound_pipeline;
-	LocalVector<RID> job_sets;
 	for (uint32_t i = 0; i < work.size(); i++) {
-		const Work &w = work[i];
+		Work &w = work[i];
 		RTOmmEntry &entry = *w.entry;
-		if (entry.bake_pipeline != bound_pipeline) {
-			rd->compute_list_bind_compute_pipeline(compute_list, entry.bake_pipeline);
-			rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache_vec(entry.bake_shader, 0, frame_uniforms), 0);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_set, 1);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_array_set, 2);
-			bound_pipeline = entry.bake_pipeline;
+		if (!_rt_bind_job_pipeline(compute_list, entry.bake_pipeline, entry.bake_shader, frame_uniforms, bindless_set, bindless_array_set, bound_pipeline)) {
+			continue;
 		}
 		RD::Uniform data(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, entry.data_buffer);
 		RD::Uniform descs(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, entry.desc_buffer);
 		RD::Uniform material(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, entry.material_buffer);
 		RD::Uniform costs(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, entry.cost_buffer);
-		const RID job_set = rd->uniform_set_create(Vector<RD::Uniform>{ data, descs, material, costs }, entry.bake_shader, 3, /*p_linear_pool=*/true);
-		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
-		job_sets.push_back(job_set);
+		w.job_set = rd->uniform_set_create(Vector<RD::Uniform>{ data, descs, material, costs }, entry.bake_shader, 3, /*p_linear_pool=*/true);
+		if (!w.job_set.is_valid()) {
+			continue;
+		}
+		rd->compute_list_bind_uniform_set(compute_list, w.job_set, 3);
 
 		const uint32_t push_constant[8] = { i, 0, w.first, w.estimate ? 1u : 0u, w.count, 0, 0, 0 };
 		rd->compute_list_set_push_constant(compute_list, push_constant, sizeof(push_constant));
 		_rt_dispatch_linear(rd, compute_list, w.count);
 	}
 	rd->compute_list_end();
-	for (const RID &job_set : job_sets) {
-		rd->free_rid(job_set);
-	}
 	for (const Work &w : work) {
+		if (!w.job_set.is_valid()) {
+			continue; // Still queued at the same triangle. No readback or micromap build.
+		}
+		rd->free_rid(w.job_set);
 		RTOmmEntry &entry = *w.entry;
 		if (w.estimate) {
 			// Read when the GPU is done with the frame, without waiting for it. Refused, nothing will arrive: still queued, its
@@ -3235,6 +3256,7 @@ void RenderRaytracing::_omm_dispatch_bakes() {
 			}
 			continue;
 		}
+		entry.remaining_cost -= MIN(entry.remaining_cost, w.cost);
 		entry.next_micro = w.first + w.count;
 		if (w.last) {
 			// Its micromap, before the BLAS builds that read it: the next frames' callers get it.
@@ -3316,13 +3338,26 @@ void RenderRaytracing::_omm_evict(bool p_all) {
 	}
 }
 
-void RenderRaytracing::_displace_merged_multimeshes() {
+Error RenderRaytracing::_displace_merged_multimeshes() {
 	if (mm_displace_requests.is_empty()) {
-		return;
+		return OK;
 	}
 	SceneShaderRaytracing *rt_shader = SceneShaderRaytracing::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RD *rd = RD::get_singleton();
+
+	// The instance records already reference the previous and rest positions this pass writes.
+	// On failure do not trace them. Start from a fresh merge next time, even after a partial pass.
+	auto retry_next_frame = [&]() {
+		for (const MMDisplaceRequest &request : mm_displace_requests) {
+			if (RTMergedMMEntry *entry = merged_mm_pool.get_or_null(request.entry)) {
+				entry->displaced = false;
+				entry->displaced_this_frame = false;
+				entry->blas_built_once = false;
+			}
+		}
+		return ERR_CANT_CREATE;
+	};
 
 	struct Job {
 		const MMDisplaceRequest *request = nullptr;
@@ -3336,7 +3371,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		RID program_shader;
 		const RID pipeline = rt_shader->get_displace_pipeline(request.mat_data->rt_sbt_offset, program_shader);
 		if (!pipeline.is_valid()) {
-			continue;
+			return retry_next_frame();
 		}
 		const uint64_t format = mesh_storage->mesh_surface_get_format(request.mesh_surface);
 
@@ -3378,23 +3413,10 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		job.material_buffer = request.mat_data->uniform_buffer.is_valid() ? request.mat_data->uniform_buffer : mat_ubo_pool_buffer;
 		jobs.push_back(job);
 	}
-	if (jobs.is_empty()) {
-		return;
-	}
-
 	const RID bindless_set = bindless_block->get_secondary_uniform_set(jobs[0].shader, 1);
 	const RID bindless_array_set = bindless_array_block->get_secondary_uniform_set(jobs[0].shader, 2);
-	// Without the pass' buffer or tables, the positions are the merge's: the next frame displaces them.
-	auto retry_next_frame = [&]() {
-		for (const Job &job : jobs) {
-			if (RTMergedMMEntry *entry = merged_mm_pool.get_or_null(job.request->entry)) {
-				entry->displaced = false;
-			}
-		}
-	};
 	if (!bindless_set.is_valid() || !bindless_array_set.is_valid()) {
-		retry_next_frame();
-		ERR_FAIL_MSG("RT: no bindless tables for the MultiMesh displacement.");
+		ERR_FAIL_V_MSG(retry_next_frame(), "RT: no bindless tables for the MultiMesh displacement.");
 	}
 
 	if (!mm_displace_job_buffer.is_valid() || mm_displace_job_capacity < job_data.size()) {
@@ -3404,14 +3426,12 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		mm_displace_job_capacity = Math::next_power_of_2(job_data.size());
 		mm_displace_job_buffer = rd->storage_buffer_create(mm_displace_job_capacity * sizeof(RT_DisplaceJob));
 		if (!mm_displace_job_buffer.is_valid()) {
-			retry_next_frame();
-			ERR_FAIL_MSG("RT: no buffer for the MultiMesh displacement.");
+			ERR_FAIL_V_MSG(retry_next_frame(), "RT: no buffer for the MultiMesh displacement.");
 		}
 		rd->set_resource_name(mm_displace_job_buffer, "RT MultiMesh displace jobs");
 	}
 	if (rd->buffer_update(mm_displace_job_buffer, 0, job_data.size() * sizeof(RT_DisplaceJob), job_data.ptr()) != OK) {
-		retry_next_frame();
-		ERR_FAIL_MSG("RT: the MultiMesh displacement's jobs could not be uploaded.");
+		ERR_FAIL_V_MSG(retry_next_frame(), "RT: the MultiMesh displacement's jobs could not be uploaded.");
 	}
 	const LocalVector<RD::Uniform> frame_uniforms = _displace_frame_uniforms(mm_displace_job_buffer);
 
@@ -3421,13 +3441,6 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 	for (uint32_t i = 0; i < jobs.size(); i++) {
 		const Job &job = jobs[i];
 		const MMDisplaceRequest &request = *job.request;
-		if (job.pipeline != bound_pipeline) {
-			rd->compute_list_bind_compute_pipeline(compute_list, job.pipeline);
-			rd->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache_vec(job.shader, 0, frame_uniforms), 0);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_set, 1);
-			rd->compute_list_bind_uniform_set(compute_list, bindless_array_set, 2);
-			bound_pipeline = job.pipeline;
-		}
 
 		// The displaced positions replace the merged ones, which the BLAS build reads next. A merged MultiMesh folds removed
 		// points onto the origin, it needs no guard.
@@ -3447,6 +3460,11 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 		RID unkept_set;
 		RID unkept_key[10];
 		const RID job_set = _displace_job_uniform_set(entry ? entry->displace_set : unkept_set, entry ? entry->displace_set_key : unkept_key, job.shader, buffers);
+		if (!job_set.is_valid() || !_rt_bind_job_pipeline(compute_list, job.pipeline, job.shader, frame_uniforms, bindless_set, bindless_array_set, bound_pipeline)) {
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+			return retry_next_frame();
+		}
 		rd->compute_list_bind_uniform_set(compute_list, job_set, 3);
 
 		const uint32_t push_constant[4] = { i, 0, 0, 0 };
@@ -3455,6 +3473,7 @@ void RenderRaytracing::_displace_merged_multimeshes() {
 	}
 	rd->compute_list_end();
 	rd->draw_command_end_label();
+	return OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -4597,6 +4616,8 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 	const uint32_t sbt_records_per_slot = SceneShaderRaytracing::hit_sbt_records_per_slot(p_state->traced_rt_flags);
 	for (uint32_t i = 0; i < job_count; i++) {
 		const TlasExpandJob &job = tlas_expand_jobs[i];
+		// A valid buffer RID does not guarantee that the driver could allocate its address descriptor.
+		ERR_FAIL_COND_V((job.data.mm_address_lo | job.data.mm_address_hi) == 0, ERR_CANT_CREATE);
 		RD::AccelerationStructureInstance &inst = templates[i];
 		inst = RD::AccelerationStructureInstance();
 		inst.blas = _built_blas(job.blas);
@@ -4698,6 +4719,8 @@ Error RenderRaytracing::_build_tlas_with_expanded_multimeshes(RTViewportState *p
 		expand_pipeline = tlas_expand_shader.particles_pipeline;
 	}
 	const RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(expand_shader, 0, uniforms);
+	// Without the dispatch the GPU portion can still contain BLAS addresses from a previous frame.
+	ERR_FAIL_COND_V(!uniform_set.is_valid(), ERR_CANT_CREATE);
 
 	struct {
 		uint32_t job_count;
@@ -4828,6 +4851,8 @@ const RTLodView *RenderRaytracing::_get_lod_view(void *p_mesh_surface, uint32_t 
 	const uint32_t index_count = mesh_storage->mesh_surface_get_index_count(p_mesh_surface, p_lod);
 	const uint32_t vertex_count = mesh_storage->mesh_surface_get_vertex_count(p_mesh_surface);
 	ERR_FAIL_COND_V(!index_buffer.is_valid() || index_count == 0 || vertex_count == 0, nullptr);
+	const uint64_t index_address = _buffer_address(index_buffer);
+	ERR_FAIL_COND_V(index_address == 0, nullptr);
 
 	// Built on the GPU: reading the indices back would stall it in the middle of the frame.
 	RD *rd = RD::get_singleton();
@@ -4866,8 +4891,13 @@ const RTLodView *RenderRaytracing::_get_lod_view(void *p_mesh_surface, uint32_t 
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, new_view.vertex_remap_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, new_view.index_buffer));
 	const RID uniform_set = rd->uniform_set_create(uniforms, lod_compact_shader.version_shader[0], 0, /*p_linear_pool=*/true);
-
-	const uint64_t index_address = _buffer_address(index_buffer);
+	if (!uniform_set.is_valid()) {
+		// Do not cache an unwritten remap. The caller can use LOD 0 and try again next frame.
+		_free_lod_view(new_view);
+		rd->free_rid(kept_buffer);
+		rd->free_rid(counter_buffer);
+		ERR_FAIL_V(nullptr);
+	}
 	const uint32_t params[8] = { uint32_t(index_address), uint32_t(index_address >> 32), index_count, vertex_count <= 65536 ? 1u : 0u, vertex_count, 0, 0, 0 };
 	const uint32_t threads[LodCompactShader::MODE_MAX] = { index_count, vertex_count, index_count };
 
@@ -7342,7 +7372,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	RD::get_singleton()->compute_list_end();
 
 	// After the merges: the displaced positions overwrite the merged ones before the BLAS builds read them.
-	_displace_merged_multimeshes();
+	const Error displacement_err = _displace_merged_multimeshes();
 
 	if (p_render_data->environment.is_valid() &&
 			RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_debug_mode(p_render_data->environment) == RS::PT_DEBUG_DYNAMIC_GEOMETRY) {
@@ -7352,7 +7382,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	}
 
 	// The records first: the instances written on the GPU add theirs after these.
-	Error records_err = finalize_buffers(state);
+	Error records_err = displacement_err == OK ? finalize_buffers(state) : displacement_err;
 	if (records_err == OK) {
 		records_err = material_uniforms_err;
 	}
