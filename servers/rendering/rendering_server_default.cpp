@@ -31,6 +31,8 @@
 #include "rendering_server_default.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
+#include "core/io/resource_loader.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -468,9 +470,52 @@ void RenderingServerDefault::_thread_loop() {
 	DisplayServer::get_singleton()->release_rendering_thread();
 }
 
+void RenderingServerDefault::global_shader_parameters_load_settings(bool p_load_textures) {
+	redraw_request();
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		RSG::material_storage->global_shader_parameters_load_settings(p_load_textures);
+		return;
+	}
+
+	// Register all parameters first, with the same empty samplers used before editor import.
+	// Loading a resource on the render thread can wait for the main thread to connect
+	// changed signals while startup is waiting for the render thread.
+	command_queue.push(RSG::material_storage, &RendererMaterialStorage::global_shader_parameters_load_settings, false);
+	if (!p_load_textures || DisplayServer::get_singleton()->get_name() == "headless") {
+		return;
+	}
+
+	List<PropertyInfo> settings;
+	ProjectSettings::get_singleton()->get_property_list(&settings);
+	for (const PropertyInfo &setting : settings) {
+		if (!setting.name.begins_with("shader_globals/")) {
+			continue;
+		}
+		const Dictionary parameter = GLOBAL_GET(setting.name);
+		const String type = parameter.get("type", "");
+		if (!type.begins_with("sampler")) {
+			continue;
+		}
+		const String path = parameter.get("value", "");
+		if (!path.is_empty()) {
+			Ref<Resource> texture = ResourceLoader::load(path);
+			global_shader_parameter_set(setting.name.get_slicec('/', 1), texture);
+		}
+	}
+}
+
 /* INTERPOLATION */
 
 void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
+	if (Thread::get_caller_id() != server_thread) {
+		command_queue.push(this, &RenderingServerDefault::_set_physics_interpolation_enabled, p_enabled);
+	} else {
+		_set_physics_interpolation_enabled(p_enabled);
+	}
+}
+
+void RenderingServerDefault::_set_physics_interpolation_enabled(bool p_enabled) {
 	RSG::canvas->set_physics_interpolation_enabled(p_enabled);
 	RSG::scene->set_physics_interpolation_enabled(p_enabled);
 }
@@ -508,11 +553,29 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 }
 
 void RenderingServerDefault::tick() {
+	// Both interpolation phases touch the same lists as queued MultiMesh updates
+	// and may upload buffers, including the last tick when an instance stops.
+	if (Thread::get_caller_id() != server_thread) {
+		command_queue.push(this, &RenderingServerDefault::_tick);
+	} else {
+		_tick();
+	}
+}
+
+void RenderingServerDefault::_tick() {
 	RSG::canvas->tick();
 	RSG::scene->tick();
 }
 
 void RenderingServerDefault::pre_draw(bool p_will_draw) {
+	if (Thread::get_caller_id() != server_thread) {
+		command_queue.push(this, &RenderingServerDefault::_pre_draw, p_will_draw);
+	} else {
+		_pre_draw(p_will_draw);
+	}
+}
+
+void RenderingServerDefault::_pre_draw(bool p_will_draw) {
 	RSG::scene->pre_draw(p_will_draw);
 }
 

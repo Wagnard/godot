@@ -88,6 +88,9 @@ class RenderingServerDefault : public RenderingServer {
 	void _thread_exit();
 	void _thread_loop();
 
+	void _set_physics_interpolation_enabled(bool p_enabled);
+	void _tick();
+	void _pre_draw(bool p_will_draw);
 	void _draw(bool p_swap_buffers, double frame_step, double p_unscaled_step, uint64_t p_frame_token);
 	void _run_post_draw_steps();
 	void _init();
@@ -1242,7 +1245,7 @@ public:
 	FUNC1RC(RSE::GlobalShaderParameterType, global_shader_parameter_get_type, const StringName &)
 	FUNC1RC(Variant, global_shader_parameter_get, const StringName &)
 
-	FUNC1(global_shader_parameters_load_settings, bool)
+	virtual void global_shader_parameters_load_settings(bool p_load_textures) override;
 	FUNC0(global_shader_parameters_clear)
 
 	/* COMPOSITOR */
