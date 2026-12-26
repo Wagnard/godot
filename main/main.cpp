@@ -53,6 +53,7 @@
 #include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "core/os/process_id.h"
+#include "core/os/spin_lock.h"
 #include "core/os/time.h"
 #include "core/profiling/profiling.h"
 #include "core/register_core_types.h"
@@ -5118,7 +5119,12 @@ static void _wait_until_usec(uint64_t p_usec) {
 		OS::get_singleton()->delay_usec((p_usec - now - SLEEP_PERIOD_USEC) / SLEEP_PERIOD_USEC * SLEEP_PERIOD_USEC);
 	}
 	while (OS::get_singleton()->get_ticks_usec() < p_usec) {
+#if defined(THREADS_ENABLED) && !defined(__APPLE__)
+		// Yielding to the scheduler here can miss the submission deadline under CPU load.
+		_cpu_pause();
+#elif defined(THREADS_ENABLED)
 		Thread::yield();
+#endif
 	}
 }
 
