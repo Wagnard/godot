@@ -575,10 +575,12 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 	}
 
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
+	// A screen-reading material can request these buffers even at an internal resolution of 1x1.
+	const Size2i half_size(MAX(1, blur_size.x >> 1), MAX(1, blur_size.y >> 1));
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, half_size, view_count, mipmaps_required > 1 ? mipmaps_required - 1 : 1);
 
-	// TODO redo this:
-	if (!can_be_storage) {
+	// The last raster DoF framebuffer needs mip 1 of the full-size texture.
+	if (!can_be_storage && mipmaps_required > 1) {
 		// create 4 weight textures, 2 full size, 2 half size
 
 		RD::TextureFormat tf;
