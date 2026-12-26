@@ -278,13 +278,6 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
-			if (use_taa && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-				// Temporal upscalers can't be used with TAA.
-				// Turn it off and prefer using the temporal upscaler.
-				WARN_PRINT_ONCE("Temporal upscalers are not compatible with TAA. Disabling TAA internally.");
-				use_taa = false;
-			}
-
 			int target_width;
 			int target_height;
 			int render_width;
@@ -337,6 +330,20 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				}
 			}
 #endif
+
+			// FSR2 binds mip 5 of its half-resolution luminance pyramid and computes
+			// both shading-change dimensions as render size / 32 (mip 4).
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && (MAX(render_width, render_height) < 64 || MIN(render_width, render_height) < 32)) {
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+			}
+
+			if (use_taa && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+				// Temporal upscalers can't be used with TAA.
+				// Turn it off and prefer using the temporal upscaler.
+				WARN_PRINT_ONCE("Temporal upscalers are not compatible with TAA. Disabling TAA internally.");
+				use_taa = false;
+			}
 
 			uint32_t jitter_phase_count = 0;
 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
