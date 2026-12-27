@@ -3258,8 +3258,8 @@ void SceneShaderRaytracing::init(const String p_defines, bool p_start_probe) {
 		hit_group_slots.push_back(default_slot);
 	}
 
-	// Now create a version to access the embedded raytracing shader
-	raygen_shader_version = raygen_shader.version_create();
+	// Source template only. The baker exports the assembled ray tracing programs separately.
+	raygen_shader_version = raygen_shader.version_create(false);
 	if (raygen_shader_version.is_valid()) {
 		if (p_start_probe) {
 			start_probe();
