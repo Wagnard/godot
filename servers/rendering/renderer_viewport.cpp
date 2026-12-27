@@ -278,6 +278,13 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
+			// DLSS Programming Guide, 3.3.1: the minimum output is 32x32. Optimal settings
+			// can report a valid input range even when evaluation rejects the output.
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS && (p_viewport->size.width < 32 || p_viewport->size.height < 32)) {
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+			}
+
 			int target_width;
 			int target_height;
 			int render_width;
