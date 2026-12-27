@@ -1879,7 +1879,7 @@ public:
 
 	/* SHADER LIBRARY */
 
-	virtual void enable_features(BitField<FeatureBits> p_feature_bits) override;
+	virtual BakeGroups get_shader_bake_groups(BitField<FeatureBits> p_feature_bits) const override;
 	virtual String get_name() const override;
 
 	virtual bool free(RID p_rid) override;

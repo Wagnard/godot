@@ -94,8 +94,8 @@ public:
 	// - MATERIAL: the GI / lightmap bakes (_render_material(), _render_uv2()); DLSS-RR's guides of the path tracer's cards.
 	//   On demand: compiled for the materials those draw (the bakes ask for theirs before drawing).
 	// - SDF: SDFGI.
-	// The shader baker enables them all (ADVANCED_FEATURE_ALL), and bakes every enabled group for every material, on-demand
-	// ones included. Multiview keeps one SHADER_GROUP_ADVANCED_MULTIVIEW for all of them.
+	// The shader baker includes them all, even on-demand groups, for every material.
+	// Multiview keeps one SHADER_GROUP_ADVANCED_MULTIVIEW for all of them.
 	// GODOT_ADVANCED_GROUPS_SPLIT=0: any of them enables all of them, for every material (the single group's behaviour,
 	// for comparisons).
 	enum AdvancedFeature : uint32_t {
@@ -106,6 +106,18 @@ public:
 		ADVANCED_FEATURE_MATERIAL = 1 << 4,
 		ADVANCED_FEATURE_SDF = 1 << 5,
 		ADVANCED_FEATURE_ALL = (1 << 6) - 1,
+	};
+
+	static constexpr struct {
+		uint32_t feature;
+		ShaderGroup group;
+	} advanced_shader_groups[] = {
+		{ ADVANCED_FEATURE_MOTION_VECTORS, SHADER_GROUP_ADVANCED },
+		{ ADVANCED_FEATURE_SEPARATE_SPECULAR, SHADER_GROUP_ADVANCED_SEPARATE_SPECULAR },
+		{ ADVANCED_FEATURE_LIGHTMAP, SHADER_GROUP_ADVANCED_LIGHTMAP },
+		{ ADVANCED_FEATURE_VOXEL_GI, SHADER_GROUP_ADVANCED_VOXEL_GI },
+		{ ADVANCED_FEATURE_MATERIAL, SHADER_GROUP_ADVANCED_MATERIAL },
+		{ ADVANCED_FEATURE_SDF, SHADER_GROUP_ADVANCED_SDF },
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -761,7 +773,6 @@ public:
 
 	void init(const String p_defines);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
-	void enable_multiview_shader_group();
 	// p_features: AdvancedFeature bits (see there for who enables which). p_needs_multiview: the multiview group too.
 	void enable_advanced_shader_groups(uint32_t p_features, bool p_needs_multiview = false);
 	void enable_oit_shader_group(bool p_needs_multiview = false);

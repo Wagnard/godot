@@ -1010,22 +1010,6 @@ uint32_t SceneShaderForwardMobile::get_pipeline_compilations(RSE::PipelineSource
 	return pipeline_compilations[p_source];
 }
 
-void SceneShaderForwardMobile::enable_fp32_shader_group() {
-	shader.enable_group(SHADER_GROUP_FP32);
-
-	if (is_multiview_shader_group_enabled()) {
-		enable_multiview_shader_group();
-	}
-}
-
-void SceneShaderForwardMobile::enable_fp16_shader_group() {
-	shader.enable_group(SHADER_GROUP_FP16);
-
-	if (is_multiview_shader_group_enabled()) {
-		enable_multiview_shader_group();
-	}
-}
-
 void SceneShaderForwardMobile::enable_multiview_shader_group() {
 	if (shader.is_group_enabled(SHADER_GROUP_FP32)) {
 		shader.enable_group(SHADER_GROUP_FP32_MULTIVIEW);

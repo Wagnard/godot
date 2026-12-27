@@ -441,22 +441,25 @@ uint32_t RenderForwardMobile::get_pipeline_compilations(RSE::PipelineSource p_so
 	return scene_shader.get_pipeline_compilations(p_source);
 }
 
-void RenderForwardMobile::enable_features(BitField<FeatureBits> p_feature_bits) {
+RenderingShaderLibrary::BakeGroups RenderForwardMobile::get_shader_bake_groups(BitField<FeatureBits> p_feature_bits) const {
+	BakeGroups groups;
+	const bool multiview = p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT) || scene_shader.is_multiview_shader_group_enabled();
 	if (p_feature_bits.has_flag(FEATURE_FP32_BIT)) {
-		scene_shader.enable_fp32_shader_group();
+		groups.add(scene_shader.shader, SceneShaderForwardMobile::SHADER_GROUP_FP32);
+		if (multiview) {
+			groups.add(scene_shader.shader, SceneShaderForwardMobile::SHADER_GROUP_FP32_MULTIVIEW);
+		}
 	}
 
 	if (p_feature_bits.has_flag(FEATURE_FP16_BIT)) {
-		scene_shader.enable_fp16_shader_group();
+		groups.add(scene_shader.shader, SceneShaderForwardMobile::SHADER_GROUP_FP16);
+		if (multiview) {
+			groups.add(scene_shader.shader, SceneShaderForwardMobile::SHADER_GROUP_FP16_MULTIVIEW);
+		}
 	}
 
-	if (p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT)) {
-		scene_shader.enable_multiview_shader_group();
-	}
-
-	if (p_feature_bits.has_flag(FEATURE_VRS_BIT)) {
-		gi.enable_vrs_shader_group();
-	}
+	// Mobile never initializes dynamic GI, so it has no GI shader group to bake for VRS.
+	return groups;
 }
 
 String RenderForwardMobile::get_name() const {

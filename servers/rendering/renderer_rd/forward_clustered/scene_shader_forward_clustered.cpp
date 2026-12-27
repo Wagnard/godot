@@ -1594,10 +1594,6 @@ void SceneShaderForwardClustered::set_default_specialization(const ShaderSpecial
 	}
 }
 
-void SceneShaderForwardClustered::enable_multiview_shader_group() {
-	shader.enable_group(SHADER_GROUP_MULTIVIEW);
-}
-
 void SceneShaderForwardClustered::enable_oit_shader_group(bool p_needs_multiview) {
 	if (p_needs_multiview || RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 		shader.enable_group(SHADER_GROUP_OIT_MULTIVIEW);
@@ -1612,18 +1608,7 @@ void SceneShaderForwardClustered::enable_advanced_shader_groups(uint32_t p_featu
 	if (!advanced_groups_split && p_features) {
 		p_features = ADVANCED_FEATURE_ALL;
 	}
-	static const struct {
-		uint32_t feature;
-		ShaderGroup group;
-	} groups[] = {
-		{ ADVANCED_FEATURE_MOTION_VECTORS, SHADER_GROUP_ADVANCED },
-		{ ADVANCED_FEATURE_SEPARATE_SPECULAR, SHADER_GROUP_ADVANCED_SEPARATE_SPECULAR },
-		{ ADVANCED_FEATURE_LIGHTMAP, SHADER_GROUP_ADVANCED_LIGHTMAP },
-		{ ADVANCED_FEATURE_VOXEL_GI, SHADER_GROUP_ADVANCED_VOXEL_GI },
-		{ ADVANCED_FEATURE_MATERIAL, SHADER_GROUP_ADVANCED_MATERIAL },
-		{ ADVANCED_FEATURE_SDF, SHADER_GROUP_ADVANCED_SDF },
-	};
-	for (const auto &g : groups) {
+	for (const auto &g : advanced_shader_groups) {
 		if (p_features & g.feature) {
 			shader.enable_group(g.group);
 		}

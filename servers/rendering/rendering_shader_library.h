@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include "core/templates/hash_map.h"
+
+class ShaderRD;
 class String;
 template <typename T>
 class BitField;
@@ -44,8 +47,21 @@ public:
 		FEATURE_FP32_BIT = 1U << 4U,
 	};
 
-	// Used by the shader baker to globally enable features on all the shaders that will be exported.
-	virtual void enable_features(BitField<FeatureBits> p_feature_bits) = 0;
+	// Extra groups requested by one export. They must not enable compilation for the editor.
+	struct BakeGroups {
+		HashMap<const ShaderRD *, uint64_t> masks;
+
+		void add(const ShaderRD &p_shader, int p_group) {
+			masks[&p_shader] |= uint64_t(1) << p_group;
+		}
+
+		uint64_t get(const ShaderRD *p_shader) const {
+			const uint64_t *mask = masks.getptr(p_shader);
+			return mask ? *mask : 0;
+		}
+	};
+
+	virtual BakeGroups get_shader_bake_groups(BitField<FeatureBits> p_feature_bits) const = 0;
 
 	// Used by the shader baker to reference by name the library.
 	virtual String get_name() const = 0;

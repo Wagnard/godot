@@ -399,8 +399,6 @@ public:
 	void init(const String p_defines);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
-	void enable_fp32_shader_group();
-	void enable_fp16_shader_group();
 	void enable_multiview_shader_group();
 	bool is_multiview_shader_group_enabled() const;
 	RID get_default_shader_rd(bool p_is_multiview = false);

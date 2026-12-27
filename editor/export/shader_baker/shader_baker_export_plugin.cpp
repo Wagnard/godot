@@ -144,27 +144,31 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	if (raytracing_auto_reflect_effects) {
 		to_hash.append("[AutoReflectEffects]");
 	}
-	customization_configuration_hash = to_hash.as_string().hash64();
 
+	// The export cache reuses the previous file list and skips unchanged resources.
+	// Keep separate lists when the requested groups change between exports.
 	BitField<RenderingShaderLibrary::FeatureBits> renderer_features = {};
 #ifndef XR_DISABLED
 	bool xr_enabled = GLOBAL_GET("xr/shaders/enabled");
 	renderer_features.set_flag(RenderingShaderLibrary::FEATURE_ADVANCED_BIT);
 	if (xr_enabled) {
 		renderer_features.set_flag(RenderingShaderLibrary::FEATURE_MULTIVIEW_BIT);
+		to_hash.append("[Multiview]");
 	}
 #endif // XR_DISABLED
 
 	int vrs_mode = GLOBAL_GET("rendering/vrs/mode");
 	if (vrs_mode != 0) {
 		renderer_features.set_flag(RenderingShaderLibrary::FEATURE_VRS_BIT);
+		to_hash.append("[VRS]");
 	}
+	customization_configuration_hash = to_hash.as_string().hash64();
 
 	// Both FP16 and FP32 variants should be included.
 	renderer_features.set_flag(RenderingShaderLibrary::FEATURE_FP16_BIT);
 	renderer_features.set_flag(RenderingShaderLibrary::FEATURE_FP32_BIT);
 
-	RendererSceneRenderRD::get_singleton()->enable_features(renderer_features);
+	bake_groups = RendererSceneRenderRD::get_singleton()->get_shader_bake_groups(renderer_features);
 
 	// The path tracer's shaders are set up at its first traced frame, which an exporting editor may never have had:
 	// set up now, its ShaderRD shaders and the transparent pass' ray traced shadow variants are baked below with the
@@ -222,6 +226,7 @@ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlat
 }
 
 void ShaderBakerExportPlugin::_clear_customization() {
+	bake_groups = {};
 	shader_paths_processed.clear();
 	shaders_customized.clear();
 	shader_work_results.clear();
@@ -556,8 +561,9 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 	group_items.resize(group_count);
 
 	RBSet<uint32_t> groups_to_compile;
+	const uint64_t bake_mask = bake_groups.get(p_shader);
 	for (int64_t i = 0; i < group_count; i++) {
-		if (!p_shader->version_is_group_baked(p_version, i)) {
+		if (!p_shader->version_is_group_baked(p_version, i, bake_mask)) {
 			continue;
 		}
 

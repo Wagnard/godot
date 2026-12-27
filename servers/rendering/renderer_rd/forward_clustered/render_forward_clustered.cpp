@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/camera_reprojection.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -8692,21 +8693,28 @@ uint32_t RenderForwardClustered::get_pipeline_compilations(RSE::PipelineSource p
 	return scene_shader.get_pipeline_compilations(p_source);
 }
 
-void RenderForwardClustered::enable_features(BitField<FeatureBits> p_feature_bits) {
-	if (p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT)) {
-		scene_shader.enable_multiview_shader_group();
+RenderingShaderLibrary::BakeGroups RenderForwardClustered::get_shader_bake_groups(BitField<FeatureBits> p_feature_bits) const {
+	BakeGroups groups;
+	const bool multiview = p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT);
+	if (multiview) {
+		groups.add(scene_shader.shader, SceneShaderForwardClustered::SHADER_GROUP_MULTIVIEW);
 	}
 
 	if (p_feature_bits.has_flag(FEATURE_ADVANCED_BIT)) {
-		scene_shader.enable_advanced_shader_groups(SceneShaderForwardClustered::ADVANCED_FEATURE_ALL, p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT));
-		// The weighted-blended OIT pass' variants, enabled for every material at the first blend_oit one drawn
-		// (_render_scene()): like the advanced group, the variants a material may need at run time.
-		scene_shader.enable_oit_shader_group(p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT));
+		for (const auto &entry : SceneShaderForwardClustered::advanced_shader_groups) {
+			groups.add(scene_shader.shader, entry.group);
+		}
+		groups.add(scene_shader.shader, SceneShaderForwardClustered::SHADER_GROUP_OIT);
+		if (multiview || RendererCompositorRD::get_singleton()->is_xr_enabled()) {
+			groups.add(scene_shader.shader, SceneShaderForwardClustered::SHADER_GROUP_ADVANCED_MULTIVIEW);
+			groups.add(scene_shader.shader, SceneShaderForwardClustered::SHADER_GROUP_OIT_MULTIVIEW);
+		}
 	}
 
 	if (p_feature_bits.has_flag(FEATURE_VRS_BIT)) {
-		gi.enable_vrs_shader_group();
+		groups.add(gi.shader, RendererRD::GI::GROUP_VRS);
 	}
+	return groups;
 }
 
 String RenderForwardClustered::get_name() const {

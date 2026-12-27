@@ -284,7 +284,7 @@ public:
 	void set_group_on_demand(int p_group, bool p_on_demand, bool p_bake_on_request = false);
 	bool is_group_on_demand(int p_group) const;
 	// Whether the shader baker bakes the group for this version.
-	bool version_is_group_baked(RID p_version, int p_group);
+	bool version_is_group_baked(RID p_version, int p_group, uint64_t p_bake_mask);
 	// The version asks for an on-demand group: compiled now (in the background) if the group is enabled, otherwise when it
 	// is. Never waits. Its variants are placeholders until then. Returns true the first time.
 	bool version_request_group(RID p_version, int p_group);

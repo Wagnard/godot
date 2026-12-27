@@ -36,6 +36,7 @@
 #include "core/templates/list.h"
 #include "core/templates/rb_set.h"
 #include "editor/export/editor_export_plugin.h"
+#include "servers/rendering/rendering_shader_library.h"
 
 class ShaderRD;
 class RenderingShaderContainerFormat;
@@ -93,6 +94,7 @@ protected:
 	String shader_cache_platform_name;
 	String shader_cache_renderer_name;
 	String shader_cache_export_path;
+	RenderingShaderLibrary::BakeGroups bake_groups;
 	RBSet<String> shader_paths_processed;
 	HashSet<RID> shaders_customized; // Shaders whose material was customized.
 	HashMap<String, WorkResult> shader_work_results;

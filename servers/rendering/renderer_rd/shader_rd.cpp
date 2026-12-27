@@ -1094,12 +1094,13 @@ void ShaderRD::set_group_on_demand(int p_group, bool p_on_demand, bool p_bake_on
 	bake_on_request_groups = p_on_demand && p_bake_on_request ? (bake_on_request_groups | group_bit) : (bake_on_request_groups & ~group_bit);
 }
 
-bool ShaderRD::version_is_group_baked(RID p_version, int p_group) {
+bool ShaderRD::version_is_group_baked(RID p_version, int p_group, uint64_t p_bake_mask) {
 	ERR_FAIL_INDEX_V(p_group, group_count, false);
-	if (bake_on_request_groups & (uint64_t(1) << p_group)) {
+	const uint64_t group_bit = uint64_t(1) << p_group;
+	if (bake_on_request_groups & group_bit) {
 		return version_is_group_enabled(p_version, p_group);
 	}
-	return _is_group_enabled(p_group);
+	return (p_bake_mask & group_bit) || _is_group_enabled(p_group);
 }
 
 bool ShaderRD::is_group_on_demand(int p_group) const {
