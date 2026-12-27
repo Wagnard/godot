@@ -629,7 +629,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
-	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+	// Raster glow starts at quarter resolution and tonemaps from mip 2 of the full-size blur texture.
+	const bool use_glow = can_use_effects && (can_use_storage || MAX(color_size.x, color_size.y) >= 8) && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	if (use_glow) {
 		RENDER_TIMESTAMP("Glow");
 
 		rb->allocate_blur_textures();
@@ -647,7 +649,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 		}
 
-		max_glow_index = MIN(max_glow_index, mipmaps - 1);
+		// Raster level i writes mip i + 1 of the half-size texture. Compute writes mip i.
+		max_glow_index = MIN(max_glow_index, mipmaps - (can_use_storage ? 1 : 2));
 
 		float luminance_multiplier = rb->get_luminance_multiplier();
 		if (can_use_storage) {
@@ -740,7 +743,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
 
-		if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+		if (use_glow) {
 			tonemap.use_glow = true;
 			tonemap.glow_mode = environment_get_glow_blend_mode(p_render_data->environment);
 			tonemap.glow_intensity = tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? environment_get_glow_mix(p_render_data->environment) : environment_get_glow_intensity(p_render_data->environment);
