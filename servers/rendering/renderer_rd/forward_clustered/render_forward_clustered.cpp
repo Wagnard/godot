@@ -8075,12 +8075,8 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 	}
 
 	if (p_global.use_sdfgi) {
-		// Depth pass with SDFGI support.
+		// _render_sdfgi() voxelizes into storage images with an empty framebuffer.
 		pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_SDF;
-		pipeline_key.framebuffer_format_id = _get_depth_framebuffer_format_for_pipeline(buffers_can_be_storage, RD::TextureSamples(p_global.texture_samples), false, false);
-		_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
-
-		// Depth pass with SDFGI support for an empty framebuffer.
 		pipeline_key.framebuffer_format_id = RD::get_singleton()->framebuffer_format_create_empty();
 		_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
 	}
