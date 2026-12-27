@@ -457,6 +457,9 @@ void SceneShaderRaytracing::invalidate_pipeline_bundles() {
 		if (b.shadow_hit_group_shader.is_valid()) {
 			RD::get_singleton()->free_rid(b.shadow_hit_group_shader);
 		}
+		if (b.probe_shader.is_valid()) {
+			RD::get_singleton()->free_rid(b.probe_shader);
+		}
 		if (b.front_layer_shader.is_valid()) {
 			RD::get_singleton()->free_rid(b.front_layer_shader);
 		}
@@ -473,6 +476,7 @@ struct SceneShaderRaytracing::PipelineBuildTask {
 
 	RID base_shader;
 	RID shadow_shader; // PipelineBundle::shadow_hit_group_shader (null without a shadow ray type).
+	RID probe_shader;
 	RID front_layer_shader; // PipelineBundle::front_layer_shader (null in the peeling variant).
 	uint32_t base_shadow_group = 0; // PipelineBundle::shadow_group of base_pipeline.
 	Vector<RD::PipelineSpecializationConstant> spec_constants;
@@ -545,10 +549,12 @@ struct SceneShaderRaytracing::BaseBuild {
 	// VariantCompileContext::front_layer_sources / _key: empty in the peeling variant.
 	Vector<String> front_layer_sources;
 	String front_layer_sources_key;
-	// Worker output: both valid (and shadow_shader with shadow_sources, front_layer_shader with front_layer_sources), or
-	// all invalid with an error.
+	Vector<String> probe_sources;
+	String probe_sources_key;
+	// Worker output. _finish_base_build() also releases partial builds.
 	RID shader;
 	RID shadow_shader;
+	RID probe_shader;
 	RID front_layer_shader;
 	RID pipeline;
 	String error;
@@ -1654,6 +1660,15 @@ bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, 
 		r_ctx.front_layer_sources = front_layer_sources;
 		r_ctx.front_layer_key = _binary_cache_key("RT_front_layer", front_layer_sources);
 	}
+
+	// Probe paths start after a diffuse bounce. They never write primary guides, split light for NRD or trace
+	// motion rays. Share their program across denoisers while keeping the variant's hit stages and set layout.
+	const uint32_t probe_flags = p_rt_flags & ~(RT_FLAG_DLSS_RR_ENABLED | RT_FLAG_DLSS_RR_SPECULAR_MOTION_VECTORS | RT_FLAG_NRD_ENABLED | RT_FLAG_NRD_DIRECT_LIGHT);
+	const Vector<String> probe_stages = _variant_stage_sources(probe_flags, false, false, p_driver);
+	ERR_FAIL_COND_V(probe_stages.size() <= RD::SHADER_STAGE_RAYGEN, false);
+	r_ctx.probe_sources = hit_sources;
+	r_ctx.probe_sources.write[RD::SHADER_STAGE_RAYGEN] = _insert_after_version(probe_stages[RD::SHADER_STAGE_RAYGEN], "#define RT_PROBE_PASS\n");
+	r_ctx.probe_key = _binary_cache_key("RT_probe", r_ctx.probe_sources);
 	return true;
 }
 
@@ -1725,6 +1740,11 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 			return;
 		}
 	}
+	p_build->probe_shader = build_program(p_build->probe_sources, p_build->probe_sources_key, "RT_probe");
+	if (p_build->probe_shader.is_null()) {
+		p_build->error = "the probe ray generation shader failed to compile";
+		return;
+	}
 	if (!p_build->front_layer_sources.is_empty()) {
 		p_build->front_layer_shader = build_program(p_build->front_layer_sources, p_build->front_layer_sources_key, "RT_front_layer");
 		if (p_build->front_layer_shader.is_null()) {
@@ -1735,7 +1755,7 @@ void SceneShaderRaytracing::_build_base(BaseBuild *p_build) const {
 	const uint64_t pipeline_begin = OS::get_singleton()->get_ticks_usec();
 	p_build->program_usec = pipeline_begin - begin;
 	// Vulkan cold: seconds of the driver's compile (2.8-11.4 s per variant, PT-LOADING-STUDY 0).
-	p_build->pipeline = _create_initial_pipeline(p_build->shader, p_build->rt_flags, p_build->shadow_shader, p_build->front_layer_shader);
+	p_build->pipeline = _create_initial_pipeline(p_build->shader, p_build->rt_flags, p_build->shadow_shader, p_build->probe_shader, p_build->front_layer_shader);
 	p_build->pipeline_usec = OS::get_singleton()->get_ticks_usec() - pipeline_begin;
 	if (p_build->pipeline.is_null()) {
 		p_build->error = "raytracing_pipeline_create failed";
@@ -1774,6 +1794,8 @@ void SceneShaderRaytracing::_start_base_build(uint32_t p_rt_flags) {
 	build->shadow_sources_key = ctx.shadow_hit_group_key;
 	build->front_layer_sources = ctx.front_layer_sources;
 	build->front_layer_sources_key = ctx.front_layer_key;
+	build->probe_sources = ctx.probe_sources;
+	build->probe_sources_key = ctx.probe_key;
 	build->queued_usec = OS::get_singleton()->get_ticks_usec();
 	const uint64_t context_usec = build->queued_usec - begin;
 	base_builds.insert(p_rt_flags, build);
@@ -1813,6 +1835,7 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 			if (p_build->shadow_shader.is_valid()) {
 				RD::get_singleton()->free_rid(p_build->shadow_shader);
 			}
+			RD::get_singleton()->free_rid(p_build->probe_shader);
 			if (p_build->front_layer_shader.is_valid()) {
 				RD::get_singleton()->free_rid(p_build->front_layer_shader);
 			}
@@ -1820,6 +1843,7 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 		} else {
 			bundle.base_shader = p_build->shader;
 			bundle.shadow_hit_group_shader = p_build->shadow_shader;
+			bundle.probe_shader = p_build->probe_shader;
 			bundle.front_layer_shader = p_build->front_layer_shader;
 			_bundle_resize_for_slots(bundle);
 			if (!bundle.per_hg_states.is_empty()) {
@@ -1848,7 +1872,7 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 	} else {
 		if (p_build->pipeline.is_null()) {
 			// The programs the worker made before failing (it frees nothing itself). With a pipeline, the bundle has them.
-			for (const RID &program : { p_build->shader, p_build->shadow_shader, p_build->front_layer_shader }) {
+			for (const RID &program : { p_build->shader, p_build->shadow_shader, p_build->probe_shader, p_build->front_layer_shader }) {
 				if (program.is_valid()) {
 					RD::get_singleton()->free_rid(program);
 				}
@@ -1960,10 +1984,25 @@ void SceneShaderRaytracing::get_bake_programs(const String &p_driver, bool p_sim
 	}
 	// bake_compile_contexts' key of a context built with RT_SER_MOTION_RAYS (no variant flag uses this bit).
 	static constexpr uint32_t BAKE_CONTEXT_SER_MOTION_RAYS = 1u << 31;
-	HashSet<String> shadow_keys;
+	HashSet<String> program_keys;
+	auto add_program = [&](const String &p_key, const String &p_name, const Vector<String> &p_sources) {
+		if (p_key.is_empty() || program_keys.has(p_key)) {
+			return;
+		}
+		program_keys.insert(p_key);
+		BakeProgram program;
+		program.cache_key = p_key;
+		program.name = p_name;
+		for (int i = 0; i < p_sources.size(); i++) {
+			if (!p_sources[i].strip_edges().is_empty()) {
+				program.stages.push_back(RD::ShaderStage(i));
+				program.sources.push_back(p_sources[i]);
+			}
+		}
+		r_programs.push_back(program);
+	};
 	for (const uint32_t variant_flags : variants) {
-		// A SER variant's ray generation stage both ways (_variant_stage_sources()): the players' devices decide it, not the
-		// exporting one's. Only the base and front layer programs differ; the shadow hit group's is shared (shadow_keys).
+		// Bake both SER motion paths for the player's device. Shadow and probe programs share their keys across them.
 		for (const bool ser_motion_rays : { false, true }) {
 			if (ser_motion_rays && !(variant_flags & RT_FLAG_SER_ENABLED)) {
 				continue;
@@ -1978,44 +2017,10 @@ void SceneShaderRaytracing::get_bake_programs(const String &p_driver, bool p_sim
 				bake_compile_contexts.insert(context_key, ctx);
 			}
 			const VariantCompileContext &ctx = bake_compile_contexts[context_key];
-			// As _ensure_variant_compile_context() compiles it (ShaderRD::compile_stages()).
-			BakeProgram program;
-			program.cache_key = ctx.base_sources_key;
-			program.name = "RT_base";
-			for (int i = 0; i < ctx.base_sources.size(); i++) {
-				if (!ctx.base_sources[i].strip_edges().is_empty()) {
-					program.stages.push_back(RD::ShaderStage(i));
-					program.sources.push_back(ctx.base_sources[i]);
-				}
-			}
-			r_programs.push_back(program);
-			// The shadow hit group's closest hit (_build_base()), once per key: the variants with the same hit stages share it.
-			if (!ctx.shadow_hit_group_key.is_empty() && !shadow_keys.has(ctx.shadow_hit_group_key)) {
-				shadow_keys.insert(ctx.shadow_hit_group_key);
-				BakeProgram shadow_program;
-				shadow_program.cache_key = ctx.shadow_hit_group_key;
-				shadow_program.name = "RT_shadow_hg";
-				for (int i = 0; i < ctx.shadow_hit_group_sources.size(); i++) {
-					if (!ctx.shadow_hit_group_sources[i].strip_edges().is_empty()) {
-						shadow_program.stages.push_back(RD::ShaderStage(i));
-						shadow_program.sources.push_back(ctx.shadow_hit_group_sources[i]);
-					}
-				}
-				r_programs.push_back(shadow_program);
-			}
-			// The front layer pass's ray generation (_build_base()), one per variant, as the base.
-			if (!ctx.front_layer_key.is_empty()) {
-				BakeProgram front_layer_program;
-				front_layer_program.cache_key = ctx.front_layer_key;
-				front_layer_program.name = "RT_front_layer";
-				for (int i = 0; i < ctx.front_layer_sources.size(); i++) {
-					if (!ctx.front_layer_sources[i].strip_edges().is_empty()) {
-						front_layer_program.stages.push_back(RD::ShaderStage(i));
-						front_layer_program.sources.push_back(ctx.front_layer_sources[i]);
-					}
-				}
-				r_programs.push_back(front_layer_program);
-			}
+			add_program(ctx.base_sources_key, "RT_base", ctx.base_sources);
+			add_program(ctx.shadow_hit_group_key, "RT_shadow_hg", ctx.shadow_hit_group_sources);
+			add_program(ctx.front_layer_key, "RT_front_layer", ctx.front_layer_sources);
+			add_program(ctx.probe_key, "RT_probe", ctx.probe_sources);
 		}
 	}
 
@@ -2189,16 +2194,17 @@ static RD::HitGroup _shadow_hit_group(RID p_shadow_shader, RID p_any_hit_shader,
 	return hg;
 }
 
-LocalVector<RD::PipelineShader> SceneShaderRaytracing::_raygen_shaders(RID p_base_shader, RID p_front_layer_shader, const Vector<RD::PipelineSpecializationConstant> &p_spec_constants) {
+LocalVector<RD::PipelineShader> SceneShaderRaytracing::_raygen_shaders(RID p_base_shader, RID p_probe_shader, RID p_front_layer_shader, const Vector<RD::PipelineSpecializationConstant> &p_spec_constants) {
 	LocalVector<RD::PipelineShader> raygens;
 	raygens.push_back({ p_base_shader, p_spec_constants }); // RAYGEN_CAMERA.
+	raygens.push_back({ p_probe_shader, p_spec_constants }); // RAYGEN_PROBE.
 	if (p_front_layer_shader.is_valid()) {
 		raygens.push_back({ p_front_layer_shader, p_spec_constants }); // RAYGEN_FRONT_LAYER.
 	}
 	return raygens;
 }
 
-RID SceneShaderRaytracing::_create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags, RID p_shadow_shader, RID p_front_layer_shader) {
+RID SceneShaderRaytracing::_create_initial_pipeline(RID p_base_shader, uint32_t p_rt_flags, RID p_shadow_shader, RID p_probe_shader, RID p_front_layer_shader) {
 	Vector<RD::PipelineSpecializationConstant> spec_constants;
 	{
 		RD::PipelineSpecializationConstant sc;
@@ -2223,7 +2229,7 @@ RID SceneShaderRaytracing::_create_initial_pipeline(RID p_base_shader, uint32_t 
 		hit_groups.push_back(_shadow_hit_group(p_shadow_shader, p_base_shader, spec_constants));
 	}
 
-	const LocalVector<RD::PipelineShader> raygens = _raygen_shaders(p_base_shader, p_front_layer_shader, spec_constants);
+	const LocalVector<RD::PipelineShader> raygens = _raygen_shaders(p_base_shader, p_probe_shader, p_front_layer_shader, spec_constants);
 	RID new_pipeline = RD::get_singleton()->raytracing_pipeline_create(
 			{ raygens.ptr(), (uint64_t)raygens.size() }, { &base_ps, 1 },
 			{ hit_groups.ptr(), (uint64_t)hit_groups.size() },
@@ -2323,6 +2329,7 @@ SceneShaderRaytracing::PipelineBuildTask *SceneShaderRaytracing::_make_pipeline_
 	task->rt_flags = p_rt_flags;
 	task->base_shader = p_bundle.base_shader;
 	task->shadow_shader = p_bundle.shadow_hit_group_shader;
+	task->probe_shader = p_bundle.probe_shader;
 	task->front_layer_shader = p_bundle.front_layer_shader;
 	task->base_shadow_group = p_bundle.shadow_group;
 	task->base_pipeline = p_bundle.pipeline;
@@ -2841,7 +2848,7 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	p_task->new_group_count = hit_groups.size();
 
 	const uint64_t pipeline_begin = OS::get_singleton()->get_ticks_usec();
-	const LocalVector<RD::PipelineShader> raygens = _raygen_shaders(p_task->base_shader, p_task->front_layer_shader, p_task->spec_constants);
+	const LocalVector<RD::PipelineShader> raygens = _raygen_shaders(p_task->base_shader, p_task->probe_shader, p_task->front_layer_shader, p_task->spec_constants);
 	RID new_pipeline = RD::get_singleton()->raytracing_pipeline_create(
 			{ raygens.ptr(), (uint64_t)raygens.size() }, { &base_ps, 1 },
 			{ hit_groups.ptr(), (uint64_t)hit_groups.size() },

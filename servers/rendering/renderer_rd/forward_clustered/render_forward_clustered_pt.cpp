@@ -741,8 +741,8 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		Size2i rt_size = rb->get_internal_size();
 		RD::RaytracingListID raytracing_list = begin_raytracing_list();
 		bool traced = RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, rt_size.width, rt_size.height, 1) == OK;
-		// The rasterized instances' probes: one ray per x, one probe per y; the depth of 2 tells the raygen.
-		const bool probes_traced = traced && probe_dispatch_count > 0 && RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_CAMERA, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 2) == OK;
+		// One ray per x, one probe per y. Both dispatches read the same scene and have independent outputs.
+		const bool probes_traced = traced && probe_dispatch_count > 0 && RD::get_singleton()->raytracing_list_trace_rays(raytracing_list, SceneShaderRaytracing::RAYGEN_PROBE, hit_sbt, RendererRD::PTProbes::RAYS, probe_dispatch_count, 1) == OK;
 		RD::get_singleton()->raytracing_list_end();
 		// The front layer pass, from where the camera rays stopped (scene_raytracing_raygen.glsl, RT_FRONT_LAYER_PASS). Without
 		// such surfaces nothing writes nor reads the front layer (front_layer_reflection, the same count).

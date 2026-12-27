@@ -84,6 +84,7 @@ void apply_segment_fog(vec3 p_ray_origin, vec3 p_ray_dir, float p_segment_t, boo
 // ============================================================================
 // THE PRIMARY SURFACE'S DEPTH AND MOTION
 // ============================================================================
+#ifndef RT_PROBE_PASS
 // Sample 0's camera ray, its last trace at bounce 0 (past the points vertex() removed and the hits a visibility fade
 // dropped): the raygen keeps its NDC depth and motion vector in these variables and writes rt_depth_image and
 // rt_velocity_image once, at the end of the pixel (rt_primary_outputs_store()). Nothing reads those images back. The
@@ -285,6 +286,7 @@ vec2 rt_specular_motion_vector(HitRecord r, float p_roughness, vec3 p_ray_origin
 	return rt_motion_vector(virtual_pos, reflector_motion + reflect(reflected_motion - reflector_motion, N));
 }
 #endif // DLSS_RR_SPECULAR_MOTION_VECTORS
+#endif // !RT_PROBE_PASS
 
 // ============================================================================
 // QUALITY PRESET
@@ -929,7 +931,8 @@ void path_drop_hit(float p_t) {
 	path_drop_count++;
 }
 
-#ifdef VISIBILITY_RANGE_DITHERED_FADE
+#if defined(VISIBILITY_RANGE_DITHERED_FADE) && !defined(RT_PROBE_PASS)
+#define RT_PATH_VISIBILITY_FADE
 // ============================================================================
 // VISIBILITY RANGE FADES (rendering/visibility_range/dithered_fade)
 // ============================================================================
@@ -994,14 +997,13 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	// After a diffuse or rough bounce, opaque with the Performance preset (rt_performance_ray_flags()).
 	const uint ray_flags = RT_RAY_FLAGS | (path_retry_cutouts ? 0u : rt_performance_ray_flags(ps.packed_bounces_flags));
 	path_retry_cutouts = false;
-#ifdef VISIBILITY_RANGE_DITHERED_FADE
-	// The camera's own ray: not the first ray of a probe (trace_probe_ray()), which has no pixel.
+#ifdef RT_PATH_VISIBILITY_FADE
 	const bool fade_ray = p_camera_ray && get_total_bounces(ps.packed_bounces_flags) == 0u;
 #endif
 #ifdef USE_SER
 	hitObjectEXT hitObject;
 	hitObjectTraceRayEXT(hitObject, tlas, ray_flags, mask, 0, 0, 0, ray_origin, path_ray_tmin, ray_dir, PATH_RAY_TMAX, 0);
-#ifdef VISIBILITY_RANGE_DITHERED_FADE
+#ifdef RT_PATH_VISIBILITY_FADE
 	if (fade_ray) {
 		// Read from the hit object, before any hit shader runs: a dropped hit costs its traversal only.
 		if (hitObjectIsHitEXT(hitObject) && visibility_fade_drops(uint(hitObjectGetInstanceCustomIndexEXT(hitObject)), hitObjectGetRayTMaxEXT(hitObject))) {
@@ -1041,7 +1043,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 		r.hit_t = 0.0;
 	}
 #endif
-#ifdef VISIBILITY_RANGE_DITHERED_FADE
+#ifdef RT_PATH_VISIBILITY_FADE
 	if (fade_ray) {
 		// Without hit objects the instance is known once its closest hit has run: a dropped hit costs its material too,
 		// as nothing was written for the pixel yet. A debug view's color returns no geometry index: kept. Nor does a point
@@ -1095,6 +1097,8 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	path_drop_count = 0u;
 	path_ray_tmin = 0.001;
 	r_hit_t = r.hit_t;
+#ifndef RT_PROBE_PASS
+	// Probes have no primary hit. Even unreachable hit-object vertex reads can trigger Intel's SER driver bug.
 	if (get_total_bounces(ps.packed_bounces_flags) == 0u && is_sample_zero(ps.packed_bounces_flags)) {
 		// Sample 0's camera ray (rt_primary_depth): its depth and motion, as the closest hit and the miss shader computed them
 		// from the same ray (rt_camera_relative() of the ray and the hit's distance; a miss, a far point along the ray).
@@ -1137,6 +1141,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 		}
 #endif
 	}
+#endif // !RT_PROBE_PASS
 #ifdef RT_DEBUG_ENABLED
 	{
 		const int vis_mode = int(get_rt_param(RT_PARAM_VIS_MODE));
@@ -1181,7 +1186,7 @@ bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_di
 	return true;
 }
 
-#ifdef RT_TRANSPARENCY_PEELING
+#if defined(RT_TRANSPARENCY_PEELING) && !defined(RT_PROBE_PASS)
 // ============================================================================
 // TRANSPARENCY PEELING (rendering/pathtracing/max_transparency_layers)
 // ============================================================================

@@ -40,8 +40,8 @@ namespace RendererRD {
 /// Irradiance probes for the instances the path tracer leaves to its raster pass (pathtracing_rasterized: Sprite3D by
 /// default). Their ambient light came from the Environment, which nothing blocks, while the traced surfaces around them
 /// get the traced light: in the shade or indoors they stood out brighter than the scene. Each such instance gets a probe
-/// at its center. The path tracer traces RAYS paths from it every frame, as from a surface after a diffuse bounce (a
-/// dispatch of depth 2, into binding 31 of its set); reduce() projects them into the 9 SH coefficients of a LightmapGI
+/// at its center. A dedicated raygen traces RAYS paths from it every frame, as from a surface after a diffuse bounce,
+/// writing to binding 31. reduce() projects them into the 9 SH coefficients of a LightmapGI
 /// capture, blended over frames, and they come back asynchronously to light the instance as a capture does.
 class PTProbes {
 public:
