@@ -563,7 +563,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 	RBSet<uint32_t> groups_to_compile;
 	const uint64_t bake_mask = bake_groups.get(p_shader);
 	for (int64_t i = 0; i < group_count; i++) {
-		if (!p_shader->version_is_group_baked(p_version, i, bake_mask)) {
+		if (!p_shader->version_is_group_baked(p_version, i, bake_mask, shader_container_driver)) {
 			continue;
 		}
 

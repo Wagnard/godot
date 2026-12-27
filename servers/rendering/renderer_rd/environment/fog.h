@@ -359,6 +359,9 @@ public:
 	const String &get_process_shader_defines() const { return volumetric_fog.process_shader_defines; }
 	static String get_process_shader_group_define(int p_group);
 	static int get_process_shader_group() { return _get_fog_shader_group(); }
+#ifdef TOOLS_ENABLED
+	static int get_d3d12_process_shader_group() { return VolumetricFogShader::SHADER_GROUP_BASE; }
+#endif
 	static int get_process_shader_group_count() { return VolumetricFogShader::SHADER_GROUP_MAX; }
 
 	/// Fog to sample this frame. Null when p_environment disables it, even if p_render_buffers still keeps its froxels.

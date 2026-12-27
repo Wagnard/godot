@@ -226,6 +226,10 @@ void Fog::init_fog_shader(uint32_t p_max_directional_lights, int p_roughness_lay
 		volumetric_fog_modes.push_back(ShaderRD::VariantDefine(VolumetricFogShader::SHADER_GROUP_VULKAN_MEMORY_MODEL_NO_ATOMICS, "#define USE_VULKAN_MEMORY_MODEL\n#define NO_IMAGE_ATOMICS\n", false));
 
 		volumetric_fog.shader.initialize(volumetric_fog_modes, defines);
+#ifdef TOOLS_ENABLED
+		// D3D12 always supports 32-bit image atomics and never uses the Vulkan memory model.
+		volumetric_fog.shader.add_target_bake_group("d3d12", get_d3d12_process_shader_group());
+#endif
 		volumetric_fog.shader.enable_group(_get_fog_shader_group());
 
 		material_storage->shader_set_data_request_function(RendererRD::MaterialStorage::SHADER_TYPE_FOG, _create_fog_shader_funcs);
@@ -320,6 +324,9 @@ ALBEDO = vec3(1.0);
 		}
 
 		volumetric_fog.process_shader.initialize(volumetric_fog_modes, defines);
+#ifdef TOOLS_ENABLED
+		volumetric_fog.process_shader.add_target_bake_group("d3d12", get_d3d12_process_shader_group());
+#endif
 		volumetric_fog.process_shader.enable_group(_get_fog_shader_group());
 
 		volumetric_fog.process_shader_version = volumetric_fog.process_shader.version_create();

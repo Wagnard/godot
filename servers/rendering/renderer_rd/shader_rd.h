@@ -71,6 +71,10 @@ private:
 	// such a group (enable_group()) compiles it for the versions that asked; a version asking later compiles it then.
 	uint64_t on_demand_groups = 0;
 	uint64_t bake_on_request_groups = 0;
+#ifdef TOOLS_ENABLED
+	// For targets whose groups are fixed by the driver rather than the editor's device.
+	HashMap<String, uint64_t> target_bake_groups;
+#endif
 
 	Vector<RD::PipelineImmutableSampler> immutable_samplers;
 	Vector<uint64_t> dynamic_buffers;
@@ -283,8 +287,11 @@ public:
 	// with p_bake_on_request, for those that asked only: for a group asked for as soon as the version has its code.
 	void set_group_on_demand(int p_group, bool p_on_demand, bool p_bake_on_request = false);
 	bool is_group_on_demand(int p_group) const;
-	// Whether the shader baker bakes the group for this version.
-	bool version_is_group_baked(RID p_version, int p_group, uint64_t p_bake_mask);
+#ifdef TOOLS_ENABLED
+	// Register all groups for this target before creating versions. Replaces the live group selection for exports only.
+	void add_target_bake_group(const String &p_driver, int p_group);
+	bool version_is_group_baked(RID p_version, int p_group, uint64_t p_bake_mask, const String &p_driver);
+#endif
 	// The version asks for an on-demand group: compiled now (in the background) if the group is enabled, otherwise when it
 	// is. Never waits. Its variants are placeholders until then. Returns true the first time.
 	bool version_request_group(RID p_version, int p_group);

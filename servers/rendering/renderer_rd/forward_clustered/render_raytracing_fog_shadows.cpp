@@ -64,6 +64,12 @@ void RTFogShadows::initialize() {
 		variants.push_back(ShaderRD::VariantDefine(group * 2 + 1, defines + "#define RT_OPACITY_MICROMAPS\n#define ENABLE_SDFGI\n", false));
 	}
 	shader.initialize(variants, fog->get_process_shader_defines());
+#ifdef TOOLS_ENABLED
+	// Bake both opacity micromap layouts for the target driver's fog group.
+	const int d3d12_group = RendererRD::Fog::get_d3d12_process_shader_group() * 2;
+	shader.add_target_bake_group("d3d12", d3d12_group);
+	shader.add_target_bake_group("d3d12", d3d12_group + 1);
+#endif
 
 	const int group = RendererRD::Fog::get_process_shader_group();
 	const bool opacity_micromaps = RD::get_singleton()->has_feature(RD::SUPPORTS_OPACITY_MICROMAP);
