@@ -172,7 +172,8 @@ protected:
 	virtual uint64_t _get_customization_configuration_hash() const; // Hash used for caching customized resources and scenes.
 
 	virtual void _end_customize_scenes();
-	virtual void _end_customize_resources();
+	// Native plugins can fail the export or veto caching an incomplete customization.
+	virtual Error _end_customize_resources(bool &r_cacheable);
 
 	// Called instead of _end_customize_*() when the export stops before its customization ends (cancelled by the user
 	// while packing, or failed): work the plugin started in the background must stop, its results are not used. Not

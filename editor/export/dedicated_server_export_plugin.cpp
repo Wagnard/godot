@@ -134,6 +134,7 @@ void DedicatedServerExportPlugin::_end_customize_scenes() {
 	current_export_mode = EditorExportPreset::MODE_FILE_NOT_CUSTOMIZED;
 }
 
-void DedicatedServerExportPlugin::_end_customize_resources() {
+Error DedicatedServerExportPlugin::_end_customize_resources(bool &r_cacheable) {
 	current_export_mode = EditorExportPreset::MODE_FILE_NOT_CUSTOMIZED;
+	return OK;
 }

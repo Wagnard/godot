@@ -231,8 +231,9 @@ void EditorExportPlugin::_end_customize_scenes() {
 	GDVIRTUAL_CALL(_end_customize_scenes);
 }
 
-void EditorExportPlugin::_end_customize_resources() {
+Error EditorExportPlugin::_end_customize_resources(bool &r_cacheable) {
 	GDVIRTUAL_CALL(_end_customize_resources);
+	return OK;
 }
 
 String EditorExportPlugin::get_name() const {

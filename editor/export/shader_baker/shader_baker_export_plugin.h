@@ -69,6 +69,7 @@ protected:
 	};
 
 	struct ShaderGroupItem {
+		String name;
 		String cache_path;
 		LocalVector<int> variants;
 		LocalVector<WorkerThreadPool::TaskID> variant_tasks;
@@ -86,6 +87,7 @@ protected:
 	};
 
 	struct RaytracingItem {
+		String name;
 		String cache_path;
 		WorkerThreadPool::TaskID task = WorkerThreadPool::INVALID_TASK_ID;
 		bool nrd = false; // In NRDDenoiser's cache file format, else SceneShaderRaytracing's.
@@ -121,6 +123,7 @@ protected:
 	uint64_t customization_configuration_hash = 0;
 	uint32_t tasks_processed = 0;
 	uint32_t tasks_total = 0;
+	uint32_t failed_shaders = 0;
 	std::atomic<bool> tasks_cancelled;
 	BinaryMutex tasks_mutex;
 	struct ActiveShader {
@@ -135,10 +138,11 @@ protected:
 	virtual bool _is_active(const Vector<String> &p_features) const;
 	virtual bool _initialize_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset);
 	virtual void _cleanup_container_format();
-	virtual bool _initialize_cache_directory();
+	Error _initialize_cache_directory();
+	Error _store_cache_file(const String &p_path, const PackedByteArray &p_bytes);
 	virtual bool _begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
 	virtual bool _begin_customize_scenes(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
-	virtual void _end_customize_resources() override;
+	virtual Error _end_customize_resources(bool &r_cacheable) override;
 	virtual void _abort_customize_resources() override;
 	void _clear_customization();
 	virtual Ref<Resource> _customize_resource(const Ref<Resource> &p_resource, const String &p_path) override;

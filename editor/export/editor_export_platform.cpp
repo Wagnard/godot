@@ -1757,14 +1757,29 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	customization_abort_notifier.ended = true;
-	const bool store_export_cache = convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty();
+	bool store_export_cache = convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty();
 	if (store_export_cache) {
+		// Finish every plugin, including those with outstanding workers, before returning the first failure.
+		Error finalize_error = OK;
 		for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
-			plugin->_end_customize_resources();
+			bool cacheable = true;
+			const Error result = plugin->_end_customize_resources(cacheable);
+			store_export_cache &= cacheable;
+			if (finalize_error == OK) {
+				finalize_error = result;
+			}
 		}
 
 		for (Ref<EditorExportPlugin> &plugin : customize_scenes_plugins) {
 			plugin->_end_customize_scenes();
+		}
+
+		if (finalize_error != OK) {
+			// Discard files already queued by finalizers so they cannot leak into the next export.
+			for (const Ref<EditorExportPlugin> &plugin : export_plugins) {
+				plugin->_clear();
+			}
+			return finalize_error;
 		}
 	}
 

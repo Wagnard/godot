@@ -84,15 +84,31 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 	}
 }
 
-bool ShaderBakerExportPlugin::_initialize_cache_directory() {
+Error ShaderBakerExportPlugin::_initialize_cache_directory() {
 	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
-		ERR_FAIL_COND_V_MSG(err != OK, false, "Can't create shader cache folder for exporting.");
+		ERR_FAIL_COND_V_MSG(err != OK, err, "Can't create shader cache folder for exporting.");
 	}
 
-	return true;
+	return OK;
+}
+
+Error ShaderBakerExportPlugin::_store_cache_file(const String &p_path, const PackedByteArray &p_bytes) {
+	const String path = shader_cache_export_path.path_join(p_path);
+	const String directory = path.get_base_dir();
+	if (!DirAccess::dir_exists_absolute(directory)) {
+		const Error err = DirAccess::make_dir_recursive_absolute(directory);
+		ERR_FAIL_COND_V_MSG(err != OK, err, vformat("Can't create shader cache directory '%s'.", directory));
+	}
+
+	Error err = OK;
+	Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE, &err);
+	ERR_FAIL_COND_V_MSG(err != OK, err, vformat("Can't open shader cache file '%s'.", path));
+	ERR_FAIL_COND_V_MSG(!file->store_buffer(p_bytes), ERR_FILE_CANT_WRITE, vformat("Can't write shader cache file '%s'.", path));
+	add_file(ShaderRD::get_shader_cache_user_dir().path_join(p_path), p_bytes, false);
+	return OK;
 }
 
 bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
@@ -113,6 +129,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	shader_cache_renderer_name = RendererSceneRenderRD::get_singleton()->get_name();
 	tasks_processed = 0;
 	tasks_total = 0;
+	failed_shaders = 0;
 	tasks_cancelled = false;
 
 	StringBuilder to_hash;
@@ -254,11 +271,12 @@ void ShaderBakerExportPlugin::_abort_customize_resources() {
 	_clear_customization();
 }
 
-void ShaderBakerExportPlugin::_end_customize_resources() {
-	if (!_initialize_cache_directory()) {
+Error ShaderBakerExportPlugin::_end_customize_resources(bool &r_cacheable) {
+	Error err = _initialize_cache_directory();
+	if (err != OK) {
 		// Nowhere to bake to: the queued compilations are stopped as for an export that did not finish.
 		_abort_customize_resources();
-		return;
+		return err;
 	}
 
 	// A single long compile must not prevent the editor from handling events or Cancel.
@@ -306,13 +324,17 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			}
 		}
 	};
-	String shader_cache_user_dir = ShaderRD::get_shader_cache_user_dir();
+	// Even on failure, join every queued task before clearing the results.
+	RBSet<String> failed_paths;
 	for (const ShaderGroupItem &group_item : shader_group_items) {
 		// Wait for all shader compilation tasks of the group to be finished.
 		for (WorkerThreadPool::TaskID task_id : group_item.variant_tasks) {
 			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
 		}
 
+		if (err != OK) {
+			continue;
+		}
 		update_cache_progress(group_item.cache_path);
 		if (!tasks_cancelled) {
 			WorkResult work_result;
@@ -321,23 +343,27 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 				work_result = shader_work_results[group_item.cache_path];
 			}
 
-			PackedByteArray cache_file_bytes = ShaderRD::save_shader_cache_bytes(group_item.variants, work_result.variant_data);
-			add_file(shader_cache_user_dir.path_join(group_item.cache_path), cache_file_bytes, false);
-
-			String cache_file_path = shader_cache_export_path.path_join(group_item.cache_path);
-			if (!DirAccess::exists(cache_file_path)) {
-				DirAccess::make_dir_recursive_absolute(cache_file_path.get_base_dir());
+			// Disabled variants have no task and intentionally leave an empty slot.
+			uint32_t compiled = 0;
+			for (int variant : group_item.variants) {
+				if (!work_result.variant_data[variant].is_empty()) {
+					compiled++;
+				}
 			}
-
-			Ref<FileAccess> cache_file_access = FileAccess::open(cache_file_path, FileAccess::WRITE);
-			if (cache_file_access.is_valid()) {
-				cache_file_access->store_buffer(cache_file_bytes);
+			if (compiled != group_item.variant_tasks.size()) {
+				ERR_PRINT(vformat("Failed to bake %s. Omitting incomplete shader group '%s'.", group_item.name, group_item.cache_path));
+				failed_paths.insert(group_item.cache_path);
+				continue;
 			}
+			err = _store_cache_file(group_item.cache_path, ShaderRD::save_shader_cache_bytes(group_item.variants, work_result.variant_data));
 		}
 	}
 
 	for (const RaytracingItem &item : raytracing_items) {
 		WorkerThreadPool::get_singleton()->wait_for_task_completion(item.task);
+		if (err != OK) {
+			continue;
+		}
 		update_cache_progress(item.cache_path);
 		if (tasks_cancelled) {
 			continue;
@@ -349,62 +375,91 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			binary = raytracing_work_results[item.cache_path];
 		}
 		if (binary.is_empty()) {
-			// Failed to compile: left to the run time, which reports it.
-			shader_paths_processed.erase(item.cache_path);
+			ERR_PRINT(vformat("Failed to bake %s. Omitting shader '%s'.", item.name, item.cache_path));
+			failed_paths.insert(item.cache_path);
 			continue;
 		}
 
 		const PackedByteArray cache_file_bytes = item.nrd ? RendererRD::NRDDenoiser::make_cache_file(binary) : RendererSceneRenderImplementation::SceneShaderRaytracing::make_binary_cache_file(binary);
-		add_file(shader_cache_user_dir.path_join(item.cache_path), cache_file_bytes, false);
-
-		String cache_file_path = shader_cache_export_path.path_join(item.cache_path);
-		if (!DirAccess::exists(cache_file_path.get_base_dir())) {
-			DirAccess::make_dir_recursive_absolute(cache_file_path.get_base_dir());
-		}
-
-		Ref<FileAccess> cache_file_access = FileAccess::open(cache_file_path, FileAccess::WRITE);
-		if (cache_file_access.is_valid()) {
-			cache_file_access->store_buffer(cache_file_bytes);
-		}
+		err = _store_cache_file(item.cache_path, cache_file_bytes);
 	}
 
-	if (!tasks_cancelled) {
+	if (err == OK && !tasks_cancelled) {
 		String file_cache_path = shader_cache_export_path.path_join("file_cache");
-		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
-		if (cache_list_access.is_null()) {
-			cache_list_access = FileAccess::open(file_cache_path, FileAccess::WRITE);
-		}
+		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::exists(file_cache_path) ? FileAccess::READ_WRITE : FileAccess::WRITE_READ, &err);
 
-		if (cache_list_access.is_valid()) {
+		if (cache_list_access.is_null()) {
+			ERR_PRINT(vformat("Can't open shader cache list '%s'.", file_cache_path));
+		} else {
 			String cache_list_line;
+			StringBuilder retained;
+			bool rewrite_list = false;
 			while (cache_list_line = cache_list_access->get_line(), !cache_list_line.is_empty()) {
+				if (failed_paths.has(cache_list_line)) {
+					rewrite_list = true;
+					continue;
+				}
+				if (!failed_paths.is_empty()) {
+					retained.append(cache_list_line);
+					retained.append("\n");
+				}
 				// Only add if it wasn't already added.
 				update_cache_progress(cache_list_line);
 				if (tasks_cancelled) {
 					break;
 				}
 				if (!shader_paths_processed.has(cache_list_line)) {
-					PackedByteArray cache_file_bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(cache_list_line));
-					if (!cache_file_bytes.is_empty()) {
-						add_file(shader_cache_user_dir.path_join(cache_list_line), cache_file_bytes, false);
+					Ref<FileAccess> cached = FileAccess::open(shader_cache_export_path.path_join(cache_list_line), FileAccess::READ);
+					const int64_t length = cached.is_valid() ? cached->get_length() : 0;
+					const PackedByteArray cache_file_bytes = length > 0 ? cached->get_buffer(length) : PackedByteArray();
+					if (cache_file_bytes.is_empty() || cache_file_bytes.size() != length) {
+						ERR_PRINT(vformat("Can't read cached shader '%s'.", cache_list_line));
+						err = ERR_FILE_CANT_READ;
+						break;
 					}
+					add_file(ShaderRD::get_shader_cache_user_dir().path_join(cache_list_line), cache_file_bytes, false);
 				}
 
 				shader_paths_processed.erase(cache_list_line);
 			}
 
+			if (cache_list_access->get_error() != OK && cache_list_access->get_error() != ERR_FILE_EOF) {
+				ERR_PRINT(vformat("Can't read shader cache list '%s'.", file_cache_path));
+				err = ERR_FILE_CANT_READ;
+			}
+			if (rewrite_list && !tasks_cancelled && err == OK) {
+				cache_list_access->seek(0);
+				if (!cache_list_access->store_string(retained.as_string()) || cache_list_access->resize(cache_list_access->get_position()) != OK) {
+					ERR_PRINT(vformat("Can't update shader cache list '%s'.", file_cache_path));
+					err = ERR_FILE_CANT_WRITE;
+				}
+			}
 			for (const String &shader_path : shader_paths_processed) {
-				if (tasks_cancelled) {
+				if (err != OK || tasks_cancelled) {
 					break;
 				}
-				cache_list_access->store_line(shader_path);
+				if (failed_paths.has(shader_path)) {
+					continue;
+				}
+				if (!cache_list_access->store_line(shader_path)) {
+					ERR_PRINT(vformat("Can't write shader cache list '%s'.", file_cache_path));
+					err = ERR_FILE_CANT_WRITE;
+					break;
+				}
 			}
 
 			cache_list_access->close();
 		}
 	}
 
+	failed_shaders += failed_paths.size();
+	if (failed_shaders && !tasks_cancelled) {
+		// Do not publish new resource cache hits that would skip the failed materials next time.
+		r_cacheable = false;
+		ERR_PRINT(vformat("Shader baking skipped %d failed shaders or groups. The game will compile them on demand. The next export will retry.", failed_shaders));
+	}
 	_clear_customization();
+	return tasks_cancelled ? ERR_SKIP : err;
 }
 
 Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &p_resource, const String &p_path) {
@@ -443,8 +498,12 @@ Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &
 			RendererRD::MaterialStorage::ShaderData *shader_data = singleton->material_get_shader_data(material_rid);
 			if (shader_data != nullptr) {
 				Pair<ShaderRD *, RID> shader_version_pair = shader_data->get_native_shader_and_version();
-				if (shader_version_pair.first != nullptr) {
+				if (shader_version_pair.first != nullptr && shader_version_pair.second.is_valid()) {
 					_customize_shader_version(shader_version_pair.first, shader_version_pair.second, resource_name);
+				} else if (shader_material.is_valid() && shader_material->get_shader().is_valid() && !shader_material->get_shader()->get_code().is_empty()) {
+					ERR_PRINT(vformat("Failed to bake '%s': the shader has no compiled version.", resource_name));
+					failed_shaders++;
+					return Ref<Resource>();
 				}
 			}
 			_customize_raytracing_programs(material_rid, resource_name);
@@ -575,6 +634,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		shader_paths_processed.insert(cache_path);
 		groups_to_compile.insert(i);
 
+		group_items[i].name = p_resource_name.is_empty() ? p_shader->get_name() : p_resource_name;
 		group_items[i].cache_path = cache_path;
 		group_items[i].variants = p_shader->get_group_to_variants(i);
 
@@ -684,6 +744,7 @@ void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material, con
 		work_item.stage_sources = program.sources;
 
 		RaytracingItem item;
+		item.name = p_resource_name.is_empty() ? program.name : p_resource_name + " (" + program.name + ")";
 		item.cache_path = cache_path;
 		item.task = WorkerThreadPool::get_singleton()->add_template_task(this, &ShaderBakerExportPlugin::_process_raytracing_work_item, work_item);
 		raytracing_items.push_back(item);
@@ -712,6 +773,7 @@ void ShaderBakerExportPlugin::_customize_nrd_programs() {
 		work_item.spirv = program.spirv;
 
 		RaytracingItem item;
+		item.name = program.name;
 		item.cache_path = cache_path;
 		item.nrd = true;
 		item.task = WorkerThreadPool::get_singleton()->add_template_task(this, &ShaderBakerExportPlugin::_process_raytracing_work_item, work_item);

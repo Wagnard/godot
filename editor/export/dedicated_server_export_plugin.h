@@ -53,5 +53,5 @@ protected:
 	Ref<Resource> _customize_resource(const Ref<Resource> &p_resource, const String &p_path) override;
 
 	void _end_customize_scenes() override;
-	void _end_customize_resources() override;
+	Error _end_customize_resources(bool &r_cacheable) override;
 };
