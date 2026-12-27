@@ -754,6 +754,10 @@ private:
 	};
 	HashMap<uint32_t, VariantCompileContext> variant_compile_contexts;
 	HashMap<uint32_t, VariantCompileContext> bake_compile_contexts; // The shader baker's, which create no bundle.
+	String bake_driver;
+	String bake_displace_template;
+	String bake_omm_template;
+	void _set_bake_driver(const String &p_driver);
 
 	// The flags of a variant that its hit stages (closest hit, any-hit, intersection) depend on: the others change only its
 	// ray generation and miss stages (RT_RAYGEN_ONLY_FLAGS).
@@ -761,8 +765,8 @@ private:
 	// A variant's stage sources, with the defines its flags inject; p_layout_stub: its ray generation and miss stages
 	// reduced to their declarations. p_ser_motion_rays: RT_SER_MOTION_RAYS in a SER variant's ray generation stage
 	// (RD::DriverWorkarounds::ser_motion_rays: the run's device decides it, the shader baker bakes both).
-	Vector<String> _variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays = false);
-	bool _build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays);
+	Vector<String> _variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays, const String &p_driver = String());
+	bool _build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays, const String &p_driver = String());
 	// RD::DriverWorkarounds::ser_motion_rays of the run's device (Intel D3D12).
 	static bool _device_ser_motion_rays();
 	// Its sources only (strings, on the render thread): its base is built by _start_base_build().
@@ -778,8 +782,8 @@ private:
 	// Whether the hit group has an any-hit of its own (the material's fragment code), in the variant of p_rt_flags.
 	static bool _custom_any_hit(const CustomShaderEntry &p_entry, uint32_t p_rt_flags);
 	static HitGroupSources _hit_group_sources(const CustomShaderEntry &p_entry, const VariantCompileContext &p_ctx, bool p_custom_any_hit);
-	String _displace_source(const CustomShaderEntry &p_entry) const;
-	String _omm_bake_source(const CustomShaderEntry *p_entry) const; // Null: hit group 0's (BaseMaterial3D's alpha).
+	String _displace_source(const CustomShaderEntry &p_entry, const String &p_template) const;
+	String _omm_bake_source(const CustomShaderEntry *p_entry, const String &p_template) const; // Null: hit group 0's (BaseMaterial3D's alpha).
 
 	RaytracingDisplaceShaderRD displace_shader;
 	RID displace_shader_version;
@@ -855,10 +859,10 @@ public:
 	// max_transparency_layers above 0, shadow_groups, specular_energy_compensation and raster_brdf.
 	// p_nrd_direct_light: the project's rendering/pathtracing/nrd_direct_light_denoising (the NRD variant baked with it).
 	// p_ray_cones: the project's rendering/pathtracing/ray_cones.
-	void get_bake_programs(bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs);
+	void get_bake_programs(const String &p_driver, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs);
 	// p_material's hit group in every such variant, and its displacement and opacity micromap bake programs; nothing for a
 	// material path traced by hit group 0.
-	void get_material_bake_programs(RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs);
+	void get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs);
 	// RT_FLAG_NRD_DIRECT_LIGHT when the NRD variant takes it (rendering/pathtracing/nrd_direct_light_denoising, and an NRD
 	// install with its programs), else 0. Read every frame.
 	static uint32_t nrd_direct_light_flag();

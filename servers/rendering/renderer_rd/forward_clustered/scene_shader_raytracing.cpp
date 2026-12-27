@@ -1063,8 +1063,8 @@ static String _texture_defines(const Vector<SceneShaderRaytracing::TextureUnifor
 	return tex_defines;
 }
 
-String SceneShaderRaytracing::_displace_source(const CustomShaderEntry &p_entry) const {
-	String source = displace_template;
+String SceneShaderRaytracing::_displace_source(const CustomShaderEntry &p_entry, const String &p_template) const {
+	String source = p_template;
 	source = source.replace("/* RT_CUSTOM_DEFINES */", p_entry.defines + (p_entry.writes_modelview ? "\n#define RT_MODELVIEW_WRITTEN\n" : ""));
 	source = source.replace("/* RT_CUSTOM_FRAGMENT_GLOBALS */", p_entry.fragment_globals);
 	source = source.replace("/* RT_CUSTOM_UNIFORM_MEMBERS */", p_entry.uniform_members.is_empty() ? String("float _rt_pad;") : p_entry.uniform_members);
@@ -1074,8 +1074,8 @@ String SceneShaderRaytracing::_displace_source(const CustomShaderEntry &p_entry)
 	return _apply_varying_code(source, p_entry.varyings);
 }
 
-String SceneShaderRaytracing::_omm_bake_source(const CustomShaderEntry *p_entry) const {
-	String source = omm_bake_template;
+String SceneShaderRaytracing::_omm_bake_source(const CustomShaderEntry *p_entry, const String &p_template) const {
+	String source = p_template;
 	if (p_entry) {
 		source = source.replace("/* RT_CUSTOM_DEFINES */", p_entry->defines);
 		source = source.replace("/* RT_CUSTOM_FRAGMENT_GLOBALS */", p_entry->fragment_globals);
@@ -1178,10 +1178,10 @@ void SceneShaderRaytracing::precompile_slot_programs(uint32_t p_slot_index, bool
 		return program.pipeline.is_valid() || program.failed || program.build != nullptr;
 	};
 	if (entry && entry->writes_vertex && !displace_template.is_empty() && !started(displace_programs)) {
-		_start_program_build(displace_programs, false, p_slot_index, _displace_source(*entry), "RT displace");
+		_start_program_build(displace_programs, false, p_slot_index, _displace_source(*entry, displace_template), "RT displace");
 	}
 	if (p_omm_bake && (!entry || entry->alpha_bakeable) && !omm_bake_template.is_empty() && !started(omm_bake_programs)) {
-		_start_program_build(omm_bake_programs, true, p_slot_index, _omm_bake_source(entry), "RT OMM bake");
+		_start_program_build(omm_bake_programs, true, p_slot_index, _omm_bake_source(entry, omm_bake_template), "RT OMM bake");
 	}
 }
 
@@ -1211,9 +1211,9 @@ RID SceneShaderRaytracing::_get_program_pipeline(LocalVector<DisplaceProgram> &r
 	}
 	// The names are part of the programs' cache keys (_compile_compute_binary()): the same as precompile_slot_programs().
 	if (p_omm_bake) {
-		_start_program_build(r_programs, true, p_slot_index, _omm_bake_source(p_entry), "RT OMM bake");
+		_start_program_build(r_programs, true, p_slot_index, _omm_bake_source(p_entry, omm_bake_template), "RT OMM bake");
 	} else {
-		_start_program_build(r_programs, false, p_slot_index, _displace_source(*p_entry), "RT displace");
+		_start_program_build(r_programs, false, p_slot_index, _displace_source(*p_entry, displace_template), "RT displace");
 	}
 	if (r_pending) {
 		*r_pending = true;
@@ -1498,12 +1498,12 @@ bool SceneShaderRaytracing::_device_ser_motion_rays() {
 	return ser_motion_rays;
 }
 
-Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays) {
+Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags, bool p_layout_stub, bool p_ser_motion_rays, const String &p_driver) {
 	ERR_FAIL_COND_V(!raygen_shader_version.is_valid(), Vector<String>());
 
 	int variant = (int)_raygen_variant_from_rt_flags(p_rt_flags);
 
-	Vector<String> sources = raygen_shader.version_build_variant_stage_sources(raygen_shader_version, variant);
+	Vector<String> sources = raygen_shader.version_build_variant_stage_sources(raygen_shader_version, variant, p_driver);
 	ERR_FAIL_COND_V(sources.is_empty(), Vector<String>());
 
 	auto inject_define = [](Vector<String> &p_sources, const String &p_define) {
@@ -1591,8 +1591,8 @@ Vector<String> SceneShaderRaytracing::_variant_stage_sources(uint32_t p_rt_flags
 	return sources;
 }
 
-bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays) {
-	Vector<String> sources = _variant_stage_sources(p_rt_flags, false, p_ser_motion_rays);
+bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, VariantCompileContext &r_ctx, bool p_ser_motion_rays, const String &p_driver) {
+	Vector<String> sources = _variant_stage_sources(p_rt_flags, false, p_ser_motion_rays, p_driver);
 	ERR_FAIL_COND_V(sources.size() <= RD::SHADER_STAGE_INTERSECTION, false);
 	// Hit group 0 is a triangle hit group: the base has no intersection stage (the procedural templates are below).
 	sources.write[RD::SHADER_STAGE_INTERSECTION] = String();
@@ -1600,7 +1600,7 @@ bool SceneShaderRaytracing::_build_variant_compile_context(uint32_t p_rt_flags, 
 	r_ctx.base_sources_key = _binary_cache_key("RT_base", sources);
 
 	// The custom hit groups', from the hit stage options alone: one binary for every variant that has the same ones.
-	Vector<String> hit_sources = _variant_stage_sources(_hit_stage_flags(p_rt_flags), true);
+	Vector<String> hit_sources = _variant_stage_sources(_hit_stage_flags(p_rt_flags), true, false, p_driver);
 	ERR_FAIL_COND_V(hit_sources.size() <= RD::SHADER_STAGE_INTERSECTION, false);
 	const String intersection_source_template = hit_sources[RD::SHADER_STAGE_INTERSECTION];
 	hit_sources.write[RD::SHADER_STAGE_INTERSECTION] = String();
@@ -1923,6 +1923,26 @@ static LocalVector<uint32_t> _bake_rt_flags(bool p_simple_shadows, bool p_ser, b
 	return flags;
 }
 
+static String _compute_template(ShaderRD &p_shader, RID p_version, const String &p_driver = String()) {
+	if (p_version.is_null()) {
+		return String();
+	}
+	const Vector<String> sources = p_shader.version_build_variant_stage_sources(p_version, 0, p_driver);
+	return sources.size() > RD::SHADER_STAGE_COMPUTE ? sources[RD::SHADER_STAGE_COMPUTE] : String();
+}
+
+void SceneShaderRaytracing::_set_bake_driver(const String &p_driver) {
+	if (bake_driver == p_driver) {
+		return;
+	}
+	// The binary keys include the full stage sources, including RENDER_DRIVER_*.
+	// Keep the editor's live templates intact when exporting for another driver.
+	bake_driver = p_driver;
+	bake_compile_contexts.clear();
+	bake_displace_template = _compute_template(displace_shader, displace_shader_version, p_driver);
+	bake_omm_template = _compute_template(omm_bake_shader, omm_bake_shader_version, p_driver);
+}
+
 static SceneShaderRaytracing::BakeProgram _compute_bake_program(const String &p_name, const String &p_source, const String &p_key) {
 	SceneShaderRaytracing::BakeProgram program;
 	program.cache_key = p_key;
@@ -1932,7 +1952,8 @@ static SceneShaderRaytracing::BakeProgram _compute_bake_program(const String &p_
 	return program;
 }
 
-void SceneShaderRaytracing::get_bake_programs(bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs) {
+void SceneShaderRaytracing::get_bake_programs(const String &p_driver, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs) {
+	_set_bake_driver(p_driver);
 	LocalVector<uint32_t> variants = _bake_rt_flags(p_simple_shadows, p_ser, p_specular_motion_vectors, p_transparent_shadows, p_decal_mode, p_transparency_peeling, p_shadow_groups, p_specular_energy_compensation, p_raster_brdf, p_nrd_direct_light, p_ray_cones);
 	if (!variants.has(RT_FLAG_NONE)) {
 		variants.push_back(RT_FLAG_NONE); // init()'s probe builds its base.
@@ -1951,7 +1972,7 @@ void SceneShaderRaytracing::get_bake_programs(bool p_simple_shadows, bool p_ser,
 			const uint32_t context_key = flags | (ser_motion_rays ? BAKE_CONTEXT_SER_MOTION_RAYS : 0u);
 			if (!bake_compile_contexts.has(context_key)) {
 				VariantCompileContext ctx;
-				if (!_build_variant_compile_context(flags, ctx, ser_motion_rays)) {
+				if (!_build_variant_compile_context(flags, ctx, ser_motion_rays, bake_driver)) {
 					continue;
 				}
 				bake_compile_contexts.insert(context_key, ctx);
@@ -1998,8 +2019,8 @@ void SceneShaderRaytracing::get_bake_programs(bool p_simple_shadows, bool p_ser,
 		}
 	}
 
-	if (!omm_bake_template.is_empty()) {
-		const String source = _omm_bake_source(nullptr);
+	if (!bake_omm_template.is_empty()) {
+		const String source = _omm_bake_source(nullptr, bake_omm_template);
 		Vector<String> sources;
 		sources.resize(RD::SHADER_STAGE_MAX);
 		sources.write[RD::SHADER_STAGE_COMPUTE] = source;
@@ -2020,7 +2041,8 @@ uint32_t SceneShaderRaytracing::nrd_direct_light_flag() {
 	return (RendererRD::NRDDenoiser::is_direct_light_available() && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/nrd_direct_light_denoising")) ? RT_FLAG_NRD_DIRECT_LIGHT : 0;
 }
 
-void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs) {
+void SceneShaderRaytracing::get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs) {
+	_set_bake_driver(p_driver);
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	// Only spatial materials have hit groups: the export walks every material, particle process, canvas item, sky and fog
 	// ones included, which the hit group compiler would reject ("Invalid render mode").
@@ -2056,7 +2078,7 @@ void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_si
 		if (!bake_compile_contexts.has(flags)) {
 			VariantCompileContext ctx;
 			// The hit groups' sources do not depend on RT_SER_MOTION_RAYS (a ray generation define).
-			if (!_build_variant_compile_context(flags, ctx, false)) {
+			if (!_build_variant_compile_context(flags, ctx, false, bake_driver)) {
 				continue;
 			}
 			bake_compile_contexts.insert(flags, ctx);
@@ -2094,15 +2116,15 @@ void SceneShaderRaytracing::get_material_bake_programs(RID p_material, bool p_si
 		r_programs.push_back(program);
 	}
 
-	if (entry.writes_vertex && !displace_template.is_empty()) {
-		const String source = _displace_source(entry);
+	if (entry.writes_vertex && !bake_displace_template.is_empty()) {
+		const String source = _displace_source(entry, bake_displace_template);
 		Vector<String> sources;
 		sources.resize(RD::SHADER_STAGE_MAX);
 		sources.write[RD::SHADER_STAGE_COMPUTE] = source;
 		r_programs.push_back(_compute_bake_program("RT displace", source, _binary_cache_key("RT displace", sources)));
 	}
-	if (entry.alpha_bakeable && !omm_bake_template.is_empty()) {
-		const String source = _omm_bake_source(&entry);
+	if (entry.alpha_bakeable && !bake_omm_template.is_empty()) {
+		const String source = _omm_bake_source(&entry, bake_omm_template);
 		Vector<String> sources;
 		sources.resize(RD::SHADER_STAGE_MAX);
 		sources.write[RD::SHADER_STAGE_COMPUTE] = source;
@@ -3234,22 +3256,12 @@ void SceneShaderRaytracing::init(const String p_defines, bool p_start_probe) {
 	// Source template of the displacement pass; each slot's material code is injected into it.
 	displace_shader.initialize({ "" }, p_defines);
 	displace_shader_version = displace_shader.version_create(false);
-	if (displace_shader_version.is_valid()) {
-		Vector<String> displace_sources = displace_shader.version_build_variant_stage_sources(displace_shader_version, 0);
-		if (displace_sources.size() > RD::SHADER_STAGE_COMPUTE) {
-			displace_template = displace_sources[RD::SHADER_STAGE_COMPUTE];
-		}
-	}
+	displace_template = _compute_template(displace_shader, displace_shader_version);
 
 	// Source template of the opacity micromap bakes, likewise.
 	omm_bake_shader.initialize({ "" }, p_defines);
 	omm_bake_shader_version = omm_bake_shader.version_create(false);
-	if (omm_bake_shader_version.is_valid()) {
-		Vector<String> omm_bake_sources = omm_bake_shader.version_build_variant_stage_sources(omm_bake_shader_version, 0);
-		if (omm_bake_sources.size() > RD::SHADER_STAGE_COMPUTE) {
-			omm_bake_template = omm_bake_sources[RD::SHADER_STAGE_COMPUTE];
-		}
-	}
+	omm_bake_template = _compute_template(omm_bake_shader, omm_bake_shader_version);
 
 	// Slot 0: default HG (source_hash stays zero).
 	{

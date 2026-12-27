@@ -654,7 +654,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		work_item.cache_path = group_items[group].cache_path;
 		work_item.shader_name = p_shader->get_name();
 		work_item.resource_name = p_resource_name;
-		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i);
+		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i, shader_container_driver);
 		work_item.dynamic_buffers = p_shader->get_dynamic_buffers();
 		work_item.variant = i;
 
@@ -721,9 +721,9 @@ void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material, con
 
 	LocalVector<SceneShaderRaytracing::BakeProgram> programs;
 	if (p_material.is_valid()) {
-		raytracing->get_material_bake_programs(p_material, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, raytracing_auto_reflect_effects, programs);
+		raytracing->get_material_bake_programs(shader_container_driver, p_material, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, raytracing_auto_reflect_effects, programs);
 	} else {
-		raytracing->get_bake_programs(raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, programs);
+		raytracing->get_bake_programs(shader_container_driver, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, programs);
 	}
 
 	for (const SceneShaderRaytracing::BakeProgram &program : programs) {
