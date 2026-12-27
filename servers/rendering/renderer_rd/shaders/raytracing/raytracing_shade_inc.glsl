@@ -910,7 +910,7 @@ const uint PATH_MAX_EFFECT_LAYERS = 16u;
 // Where the path's ray starts, and the hits it dropped: 0 again once a hit or a miss is kept.
 float path_ray_tmin = 0.001;
 uint path_drop_count = 0u;
-// Retry the current segment once with any-hit enabled, without dropping a hit or consuming an effect layer.
+// Each of the PATH_MAX_DROPS + 1 intervals can retry once. RT_RAY_FLAGS alone never forces opacity.
 bool path_retry_cutouts = false;
 
 // Where the path's ray ends.
@@ -972,6 +972,9 @@ bool visibility_fade_drops(uint p_geometry_idx, float p_t) {
 bool trace_path_ray(inout PathState ps, inout vec3 ray_origin, inout vec3 ray_dir, out float r_hit_t, bool p_camera_ray) {
 	if (!rt_ray_is_finite(ray_origin, ray_dir, PATH_RAY_TMAX)) {
 		// An untraceable ray (rt_ray_is_finite(), a degenerate sample): the path ends here and brings nothing more.
+		path_retry_cutouts = false;
+		path_drop_count = 0u;
+		path_ray_tmin = 0.001;
 		r_hit_t = 0.0;
 		return false;
 	}

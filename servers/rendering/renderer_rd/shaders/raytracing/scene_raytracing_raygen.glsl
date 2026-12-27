@@ -527,7 +527,7 @@ void main() {
 			// for every pixel of a window close to the camera doubled the cost of the trace.
 			uint front_layer_bounces = min(max_bounces, 1u);
 			float front_reflection_t = -1.0; // -1 when the reflection reaches the sky.
-			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces; bounce++) {
+			[[dont_unroll]] for (uint bounce = 0u; bounce <= front_layer_bounces;) {
 				if (bounce == front_layer_bounces) {
 					rs.packed_bounces_flags = set_unextended(rs.packed_bounces_flags);
 				}
@@ -536,7 +536,6 @@ void main() {
 				const bool reflected_ray = get_total_bounces(rs.packed_bounces_flags) == 0u;
 				const bool goes_on = trace_path_ray(rs, ray_origin, ray_dir, hit_t, false);
 				if (path_retry_cutouts || path_drop_count != 0u) {
-					bounce--;
 					continue;
 				}
 				if (reflected_ray) {
@@ -547,6 +546,7 @@ void main() {
 				if (!goes_on) {
 					break;
 				}
+				bounce++;
 			}
 			front_layer = vec4(rs.radiance, view_depth);
 
@@ -691,14 +691,12 @@ void main() {
 		}
 
 		// The probe's path starts as the ray a traced surface sends after its diffuse bounce (probe_path_begin()): at bounce 1.
-		// Derived from the launch size where it is needed, so that nothing more stays live across the trace calls.
-		[[dont_unroll]] for (uint bounce = RT_PATH_FIRST_BOUNCE; bounce <= max_bounces; bounce++) {
+		// Only advance after a retained hit. Keep retries in this loop (a nested trace loop hung on NVIDIA Vulkan with SER).
+		[[dont_unroll]] for (uint bounce = RT_PATH_FIRST_BOUNCE; bounce <= max_bounces;) {
 			float hit_t;
 			// The first ray leaves the rasterized instances out (a probe's own sprite among them).
-			const bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == RT_PATH_FIRST_BOUNCE);
+			bool goes_on = trace_path_ray(ps, ray_origin, ray_dir, hit_t, bounce == RT_PATH_FIRST_BOUNCE);
 			if (path_retry_cutouts || path_drop_count != 0u) {
-				// Retry the same bounce. At zero the unsigned decrement wraps and the loop increment restores zero.
-				bounce--;
 				continue;
 			}
 			// Whether the path goes on from that surface or ends there (unshaded, a rejected bounce): it hides the front layers
@@ -713,22 +711,19 @@ void main() {
 				HitRecord first;
 				float first_alpha;
 				float reactive_alpha;
-				const bool peeled_goes_on = peel_camera_segment(ps, ray_origin, ray_dir, goes_on, origin.xyz, direction.xyz, hit_t > 0.0 ? hit_t : 10000.0, peel_budget, layers, first, first_alpha, reactive_alpha);
+				goes_on = peel_camera_segment(ps, ray_origin, ray_dir, goes_on, origin.xyz, direction.xyz, hit_t > 0.0 ? hit_t : 10000.0, peel_budget, layers, first, first_alpha, reactive_alpha);
 				if (sample_idx == 0u && layers > 0u) {
 					peel_first = first;
 					peel_first_t = first.hit_t;
 					peel_first_alpha = first_alpha;
 					peel_reactive_alpha = reactive_alpha;
 				}
-				if (!peeled_goes_on) {
-					break;
-				}
-				continue;
 			}
 #endif
 			if (!goes_on) {
 				break;
 			}
+			bounce++;
 		}
 		total_radiance += ps.radiance;
 #ifdef NRD_ENABLED
