@@ -423,6 +423,15 @@ bool shade_and_bounce(inout PathState ps, HitRecord r, vec3 p_ray_origin, vec3 p
 	}
 
 	// BRDF material setup.
+#ifdef RT_PROBE_PASS
+	// Probe paths already have a diffuse bounce. Regularize narrow GGX lobes as in PBRT v4
+	// (TrowbridgeReitzDistribution::Regularize) so one sun reflection cannot dominate a probe.
+	// Use the same roughness for light evaluation and sampling. GGX alpha is roughness squared here.
+	float probe_alpha = roughness * roughness;
+	if (probe_alpha < 0.3) {
+		roughness = sqrt(clamp(2.0 * probe_alpha, 0.1, 0.3));
+	}
+#endif
 	MaterialProperties brdf_mat;
 	brdf_mat.baseColor = r.albedo;
 	brdf_mat.metalness = metalness;
