@@ -1840,7 +1840,7 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 				RD::get_singleton()->free_rid(p_build->front_layer_shader);
 			}
 			built = true;
-		} else {
+		} else if (_install_initial_pipeline(flags, bundle, p_build->pipeline)) {
 			bundle.base_shader = p_build->shader;
 			bundle.shadow_hit_group_shader = p_build->shadow_shader;
 			bundle.probe_shader = p_build->probe_shader;
@@ -1849,16 +1849,15 @@ void SceneShaderRaytracing::_finish_base_build(BaseBuild *p_build) {
 			if (!bundle.per_hg_states.is_empty()) {
 				bundle.per_hg_states[0] = HGState::Ready;
 			}
-			if (_install_initial_pipeline(flags, bundle, p_build->pipeline)) {
-				// Dirty if custom slots exist: a full or incremental build adds them (_kick_rebuild_if_idle()).
-				if (hit_group_slots.size() > 1) {
-					bundle.dirty = true;
-				}
-				bundle.initial_pipeline_built = true;
-				built = true;
-			} else {
-				p_build->error = "its shader binding table could not be made";
+			// Dirty if custom slots exist: a full or incremental build adds them (_kick_rebuild_if_idle()).
+			if (hit_group_slots.size() > 1) {
+				bundle.dirty = true;
 			}
+			bundle.initial_pipeline_built = true;
+			built = true;
+		} else {
+			p_build->pipeline = RID(); // _install_initial_pipeline() freed it. Release the programs below.
+			p_build->error = "its shader binding table could not be made";
 		}
 	}
 	if (built) {
@@ -2242,11 +2241,10 @@ RID SceneShaderRaytracing::_create_initial_pipeline(RID p_base_shader, uint32_t 
 	return new_pipeline;
 }
 
-void SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups) const {
+Error SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups, RID p_new_pipeline) const {
 	const uint32_t per_slot = hit_sbt_records_per_slot(p_rt_flags);
 	if (per_slot == 1) {
-		RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, p_slot_groups);
-		return;
+		return RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, p_slot_groups, p_new_pipeline);
 	}
 	// The variants with a shadow ray type: each slot's hit group, then the one that ray type takes. That is the shadow hit
 	// group for a triangle slot: hit group 0's any-hit, the generic alpha test (and, with transparent shadows, the generic
@@ -2265,7 +2263,7 @@ void SceneShaderRaytracing::_hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTa
 		records[i * per_slot] = group;
 		records[i * per_slot + 1] = own_shadow_group ? group : (slot_shadow_group != UINT32_MAX ? slot_shadow_group : p_shadow_group);
 	}
-	RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, records);
+	return RD::get_singleton()->hit_sbt_range_update(p_hit_sbt, p_range, 0, records, p_new_pipeline);
 }
 
 bool SceneShaderRaytracing::_install_initial_pipeline(uint32_t p_rt_flags, PipelineBundle &r_bundle, RID p_pipeline) {
@@ -2297,7 +2295,11 @@ bool SceneShaderRaytracing::_install_initial_pipeline(uint32_t p_rt_flags, Pipel
 	for (uint32_t i = 0; i < sbt_size; i++) {
 		indices[i] = (i == 0) ? 0 : 1;
 	}
-	_hit_sbt_write(new_sbt, sbt_range, p_rt_flags, indices, 1, 2);
+	if (_hit_sbt_write(new_sbt, sbt_range, p_rt_flags, indices, 1, 2) != OK) {
+		RD::get_singleton()->free_rid(new_sbt);
+		RD::get_singleton()->free_rid(new_pipeline);
+		return false;
+	}
 
 	r_bundle.pipeline = new_pipeline;
 	r_bundle.shadow_group = shadow_ray_type ? 2 : 0;
@@ -2884,46 +2886,59 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 		return;
 	}
 
-	// Install worker outputs into bundle arrays.
-	uint32_t n = (uint32_t)p_task->slots.size();
-	for (uint32_t i = 1; i < n; i++) {
-		const PipelineBuildTask::SlotInput &si = p_task->slots[i];
-		if (i >= bundle.per_hg_shaders.size()) {
-			break;
+	const uint32_t n = p_task->slots.size();
+	// Only publish the new shaders once their records are usable. A rejected batch uses the
+	// existing failed-material fallback, without retrying it every frame or blocking later batches.
+	auto fail_sbt = [&](const char *p_operation) {
+		WARN_PRINT(vformat("RT: %s failed for variant 0x%x. Keeping the previous pipeline and hit table.", p_operation, p_task->rt_flags));
+		for (uint32_t i = 1; i < n; i++) {
+			if (p_task->slots[i].needs_compile) {
+				bundle.per_hg_states[i] = HGState::Failed;
+			}
 		}
-		if (si.existing_per_hg_shader.is_valid()) {
-			continue;
+		_free_unused_build_outputs(p_task);
+	};
+
+	auto install_shaders = [&]() {
+		for (uint32_t i = 1; i < n; i++) {
+			const PipelineBuildTask::SlotInput &si = p_task->slots[i];
+			if (i >= bundle.per_hg_shaders.size()) {
+				break;
+			}
+			if (si.existing_per_hg_shader.is_valid()) {
+				continue;
+			}
+			if (si.needs_compile && i < p_task->new_per_hg_shaders.size() && p_task->new_per_hg_shaders[i].is_valid()) {
+				bundle.per_hg_shaders[i] = p_task->new_per_hg_shaders[i];
+				bundle.per_hg_states[i] = HGState::Ready;
+			} else if (si.needs_compile) {
+				bundle.per_hg_states[i] = HGState::Failed;
+				WARN_PRINT(vformat("RT: hit group %d%s failed to compile for variant 0x%x; %s.", i, si.name.is_empty() ? String() : " (" + si.name + ")", p_task->rt_flags, _failed_shader_fallback(si.is_procedural)));
+			}
 		}
-		if (si.needs_compile && i < p_task->new_per_hg_shaders.size() && p_task->new_per_hg_shaders[i].is_valid()) {
-			bundle.per_hg_shaders[i] = p_task->new_per_hg_shaders[i];
-			bundle.per_hg_states[i] = HGState::Ready;
-		} else if (si.needs_compile) {
-			bundle.per_hg_states[i] = HGState::Failed;
-			WARN_PRINT(vformat("RT: hit group %d%s failed to compile for variant 0x%x; %s.", i, si.name.is_empty() ? String() : " (" + si.name + ")", p_task->rt_flags, _failed_shader_fallback(si.is_procedural)));
-		}
-	}
+	};
 
 	if (p_task->incremental) {
 		if (bundle.pipeline != p_task->base_pipeline || !bundle.hit_sbt.is_valid()) {
 			// Swapped since the task was made: its pipeline extends one no longer in use; built again from the bundle.
-			if (p_task->new_pipeline != p_task->base_pipeline && p_task->new_pipeline.is_valid()) {
-				RD::get_singleton()->free_rid(p_task->new_pipeline);
-			}
+			_free_unused_build_outputs(p_task);
 			bundle.dirty = true;
 			return;
 		}
+		// The shadow hit group stays where the base pipeline has it: added hit groups come after its groups.
+		if (_hit_sbt_write(bundle.hit_sbt, bundle.hit_sbt_range, p_task->rt_flags, { p_task->new_slot_groups.ptr(), (uint64_t)p_task->new_slot_groups.size() }, bundle.empty_group, p_task->base_shadow_group,
+					{ p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() }, p_task->new_pipeline) != OK) {
+			fail_sbt("Incremental hit table update");
+			return;
+		}
+		install_shaders();
 		if (p_task->new_pipeline != bundle.pipeline) {
-			// The same SBT, its records written again from the new pipeline (its groups are a superset of the old one's).
-			RD::get_singleton()->hit_sbt_set_pipeline(bundle.hit_sbt, p_task->new_pipeline);
 			RD::get_singleton()->set_resource_name(p_task->new_pipeline, String("RT Pipeline [flags=") + itos(p_task->rt_flags) + "]");
 			RD::get_singleton()->free_rid(bundle.pipeline);
 			bundle.pipeline = p_task->new_pipeline;
 			bundle.pipeline_group_count = p_task->new_group_count;
 			pipeline_swap_count++;
 		}
-		// The shadow hit group stays where the base pipeline has it: added hit groups come after its groups.
-		_hit_sbt_write(bundle.hit_sbt, bundle.hit_sbt_range, p_task->rt_flags, { p_task->new_slot_groups.ptr(), (uint64_t)p_task->new_slot_groups.size() }, bundle.empty_group, p_task->base_shadow_group,
-				{ p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() });
 		bundle.slot_groups = p_task->new_slot_groups;
 		bundle.slot_shadow_groups = p_task->new_slot_shadow_groups;
 		bundle.live_hg_count = n;
@@ -2937,17 +2952,15 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 
 	RID new_sbt = RD::get_singleton()->hit_sbt_create(p_task->new_pipeline, sbt_records);
 	if (new_sbt.is_null()) {
-		WARN_PRINT(vformat("RT: hit_sbt_create failed for variant 0x%x.", p_task->rt_flags));
-		RD::get_singleton()->free_rid(p_task->new_pipeline);
+		fail_sbt("hit_sbt_create");
 		return;
 	}
 	RD::get_singleton()->set_resource_name(new_sbt, String("RT Hit SBT [flags=") + itos(p_task->rt_flags) + "]");
 
 	RD::HitShaderBindingTableRange sbt_range = RD::get_singleton()->hit_sbt_range_alloc(new_sbt, sbt_records);
 	if (!sbt_range) {
-		WARN_PRINT(vformat("RT: hit_sbt_range_alloc failed for variant 0x%x.", p_task->rt_flags));
 		RD::get_singleton()->free_rid(new_sbt);
-		RD::get_singleton()->free_rid(p_task->new_pipeline);
+		fail_sbt("hit_sbt_range_alloc");
 		return;
 	}
 
@@ -2958,7 +2971,12 @@ void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) 
 		indices[i] = (i < n) ? i : n;
 	}
 	const bool shadow_ray_type = p_task->shadow_shader.is_valid();
-	_hit_sbt_write(new_sbt, sbt_range, p_task->rt_flags, indices, n, n + 1, { p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() });
+	if (_hit_sbt_write(new_sbt, sbt_range, p_task->rt_flags, indices, n, n + 1, { p_task->new_slot_shadow_groups.ptr(), (uint64_t)p_task->new_slot_shadow_groups.size() }) != OK) {
+		RD::get_singleton()->free_rid(new_sbt);
+		fail_sbt("Hit table update");
+		return;
+	}
+	install_shaders();
 
 	if (bundle.hit_sbt.is_valid()) {
 		RD::get_singleton()->free_rid(bundle.hit_sbt);

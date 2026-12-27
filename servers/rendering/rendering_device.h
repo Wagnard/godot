@@ -1724,7 +1724,8 @@ public:
 
 	HitShaderBindingTableRange hit_sbt_range_alloc(RID p_hit_sbt, uint32_t p_hit_group_count);
 	Error hit_sbt_range_free(RID p_hit_sbt, HitShaderBindingTableRange p_range);
-	Error hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTableRange p_range, uint32_t p_hit_group_offset, Span<uint32_t> p_hit_group_indices);
+	// Optional replacement pipeline and records are validated together before changing the table.
+	Error hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTableRange p_range, uint32_t p_hit_group_offset, Span<uint32_t> p_hit_group_indices, RID p_new_pipeline = RID());
 
 	/*************************/
 	/**** DRAW LISTS (II) ****/

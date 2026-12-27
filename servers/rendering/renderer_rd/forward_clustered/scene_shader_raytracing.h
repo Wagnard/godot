@@ -700,7 +700,7 @@ private:
 	// p_range, hit_sbt_records_per_slot() records per slot; p_shadow_group: the shadow hit group's index in the pipeline;
 	// p_slot_shadow_groups (PipelineBundle::slot_shadow_groups, may be shorter): a slot's own shadow hit group, UINT32_MAX
 	// where it takes p_shadow_group.
-	void _hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups = Span<uint32_t>()) const;
+	Error _hit_sbt_write(RID p_hit_sbt, RD::HitShaderBindingTableRange p_range, uint32_t p_rt_flags, Span<uint32_t> p_slot_groups, uint32_t p_empty_group, uint32_t p_shadow_group, Span<uint32_t> p_slot_shadow_groups = Span<uint32_t>(), RID p_new_pipeline = RID()) const;
 	// Whether the shadow ray type of p_rt_flags runs a cut-out's own any-hit (a shadow hit group per such slot), rather than
 	// hit group 0's generic alpha test: every variant but rendering/pathtracing/use_simple_shadows', whose shadows trade the
 	// material's own cut-out for the generic test on purpose (PT-FAST-SHADOWS-SBT).

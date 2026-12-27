@@ -1581,7 +1581,7 @@ Error RenderingDevice::hit_sbt_range_free(RID p_hit_sbt, HitShaderBindingTableRa
 	return OK;
 }
 
-Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTableRange p_range, uint32_t p_offset, Span<uint32_t> p_hit_group_indices) {
+Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTableRange p_range, uint32_t p_offset, Span<uint32_t> p_hit_group_indices, RID p_new_pipeline) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
 	HitShaderBindingTable *hit_sbt = hit_sbt_owner.get_or_null(p_hit_sbt);
@@ -1594,11 +1594,24 @@ Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTable
 	ERR_FAIL_COND_V((offset + count) > hit_sbt->used_hit_group_count, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V((p_offset + p_hit_group_indices.size()) > count, ERR_INVALID_PARAMETER);
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < p_hit_group_indices.size(); i++) {
-		ERR_FAIL_COND_V(p_hit_group_indices[i] >= hit_sbt->raytracing_pipeline_hit_group_count, ERR_INVALID_PARAMETER);
+	// Validate against the destination pipeline. Switching back after a failed write may be
+	// impossible, since hit_sbt_set_pipeline() only accepts supersets of the current pipeline.
+	uint32_t group_count = hit_sbt->raytracing_pipeline_hit_group_count;
+	if (p_new_pipeline.is_valid()) {
+		const RaytracingPipeline *pipeline = raytracing_pipeline_owner.get_or_null(p_new_pipeline);
+		ERR_FAIL_NULL_V(pipeline, ERR_INVALID_PARAMETER);
+		group_count = pipeline->hit_group_count;
 	}
-#endif
+	for (uint32_t i = 0; i < p_hit_group_indices.size(); i++) {
+		ERR_FAIL_COND_V(p_hit_group_indices[i] >= group_count, ERR_INVALID_PARAMETER);
+	}
+
+	if (p_new_pipeline.is_valid()) {
+		Error err = hit_sbt_set_pipeline(p_hit_sbt, p_new_pipeline);
+		if (err != OK) {
+			return err;
+		}
+	}
 
 	memcpy(hit_sbt->hit_group_indices.ptrw() + (offset + p_offset), p_hit_group_indices.ptr(), sizeof(uint32_t) * p_hit_group_indices.size());
 
