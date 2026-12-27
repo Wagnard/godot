@@ -7972,13 +7972,19 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 					_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.surface_format, true, p_surface.instanced, p_source, layer_key, r_pipeline_pairs);
 				}
 
+				// The transparent pass strips both flags. Transparent motion vectors and rasterized
+				// path tracing cards have their own pipelines, above and below respectively.
+				if (alpha) {
+					continue;
+				}
+
 				// Generate all the possible variants used during the advanced color passes.
 				const uint32_t separate_specular_iterations = p_global.use_separate_specular ? 2 : 1;
 				const uint32_t motion_vectors_iterations = p_global.use_motion_vectors ? 2 : 1;
 				uint32_t base_color_pass_flags = pipeline_key.color_pass_flags;
 				// The opaque surfaces that trace their own shadows in a view with a traced shadow mask (OPAQUE_SHADOW_TRACERS_ONLY):
 				// the opaque passes' pipelines once more, with RT shadows.
-				const bool opaque_shadow_tracer = !alpha && !multiview && raster_rt_shadows_enabled && p_surface.shader->traces_opaque_shadows() && p_global.use_rt_shadows && scene_shader.is_rt_shadows_shader_group_enabled();
+				const bool opaque_shadow_tracer = !multiview && raster_rt_shadows_enabled && p_surface.shader->traces_opaque_shadows() && p_global.use_rt_shadows && scene_shader.is_rt_shadows_shader_group_enabled();
 				if (opaque_shadow_tracer) {
 					SceneShaderForwardClustered::ShaderData::PipelineKey tracer_key = pipeline_key;
 					tracer_key.color_pass_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_RT_SHADOWS;
