@@ -33,9 +33,8 @@
 #include "servers/rendering/rendering_compilation_pool.h"
 #include "servers/rendering/rendering_device.h"
 
-// Helper class for automatically deferring compilation of a pipeline to a background task.
-// When attempting to retrieve the pipeline with the getter, the caller will automatically
-// wait for it to be ready.
+// The owner serializes creation, retrieval and release. Only the owner consumes the task ID.
+// A first draw can take over a queued compilation instead of waiting behind unrelated work.
 
 class PipelineDeferredRD {
 protected:
@@ -55,26 +54,50 @@ protected:
 	};
 
 	RID pipeline;
+	CreationParameters *pending = nullptr;
 	WorkerThreadPool::TaskID task = WorkerThreadPool::INVALID_TASK_ID;
 
-	void _create(const CreationParameters &c) {
+	void _create() {
+		const CreationParameters &c = *pending;
 		if (c.is_compute) {
 			pipeline = RD::get_singleton()->compute_pipeline_create(c.shader, c.specialization_constants);
 		} else {
 			pipeline = RD::get_singleton()->render_pipeline_create(c.shader, c.framebuffer_format, c.vertex_format, c.render_primitive, c.rasterization_state, c.multisample_state, c.depth_stencil_state, c.blend_state, c.dynamic_state_flags, c.for_render_pass, c.specialization_constants);
 		}
+		memdelete(pending);
+		pending = nullptr;
+	}
+
+	static void _create_task(void *p_userdata) {
+		static_cast<PipelineDeferredRD *>(p_userdata)->_create();
 	}
 
 	void _start(const CreationParameters &c) {
 		free();
-		task = RenderingCompilationPool::get()->add_template_task(this, &PipelineDeferredRD::_create, c, true, "PipelineCompilation");
+		pending = memnew(CreationParameters(c));
+		task = RenderingCompilationPool::get()->add_native_task(&_create_task, this, true, "PipelineCompilation");
 	}
 
-	void _wait() {
-		if (task != WorkerThreadPool::INVALID_TASK_ID) {
-			RenderingCompilationPool::get()->wait_for_task_completion(task);
-			task = WorkerThreadPool::INVALID_TASK_ID;
+	void _finish(bool p_needed) {
+		if (task == WorkerThreadPool::INVALID_TASK_ID) {
+			return;
 		}
+
+		WorkerThreadPool *pool = RenderingCompilationPool::get();
+		if (pool->try_cancel_task(task)) {
+			// The worker never took the task. We now own its parameters.
+			if (p_needed) {
+				_create();
+			} else {
+				memdelete(pending);
+				pending = nullptr;
+			}
+		} else {
+			// The worker owns the parameters and may still be writing the RID.
+			[[maybe_unused]] const Error err = pool->wait_for_task_completion(task);
+			DEV_ASSERT(err == OK);
+		}
+		task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
 public:
@@ -84,7 +107,7 @@ public:
 
 	~PipelineDeferredRD() {
 #ifdef DEV_ENABLED
-		ERR_FAIL_COND_MSG(pipeline.is_valid(), "'free()' must be called manually before deconstruction and before the corresponding shader is freed.");
+		ERR_FAIL_COND_MSG(task != WorkerThreadPool::INVALID_TASK_ID || pipeline.is_valid(), "'free()' must be called manually before deconstruction and before the corresponding shader is freed.");
 #endif
 	}
 
@@ -114,12 +137,12 @@ public:
 	}
 
 	RID get_rid() {
-		_wait();
+		_finish(true);
 		return pipeline;
 	}
 
 	void free() {
-		_wait();
+		_finish(false);
 
 		if (pipeline.is_valid()) {
 #ifdef DEV_ENABLED
