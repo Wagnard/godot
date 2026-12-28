@@ -61,16 +61,15 @@ private:
 	LocalVector<Pair<uint32_t, RID>> compiled_queue;
 	Mutex compiled_queue_mutex;
 	RBSet<uint32_t> compilation_set;
-	// The pool frees a task only when its ID is waited for, and a task may still use this object after it published its
-	// pipeline: an ID stays in one of these two until its task is over (_add_new_pipelines_to_map(), clear_pipelines()). Who
-	// waits for a pipeline never takes it: another thread may wait for the same one. The tasks whose pipeline is in hash_map
-	// are in published_tasks.
+	// A task may still use this object after publishing its pipeline. Keep its ID until the task finishes or
+	// invalidation cancels it. Once the pipeline is in hash_map, its task's ID is in published_tasks.
+	// Threads waiting for a pipeline never take its ID: another thread may wait for the same pipeline.
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	LocalVector<WorkerThreadPool::TaskID> published_tasks;
 	uint32_t unfinished_tasks = 0; // Those that may still use this object, whoever waits for them.
 	uint32_t invalidations = 0; // While above zero, compile_pipeline() refuses.
 	// A compilation runs once, in its task or in the first thread that needs the pipeline before the task starts (the task
-	// still has to run then, and does nothing).
+	// does nothing then, or is cancelled on invalidation).
 	// Threads wait for the running compilation, never for a queued task: blocking several pool threads on a task still
 	// queued could leave no thread to run it.
 	RBSet<uint32_t> started_compilations;
@@ -202,12 +201,32 @@ private:
 		LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
 		{
 			MutexLock local_lock(local_mutex);
-			tasks_to_wait = published_tasks;
+			// Cancel all queued work before waiting for any worker. A pipeline compiled inline can
+			// already be published while its now redundant task is still queued.
+			for (WorkerThreadPool::TaskID id : published_tasks) {
+				if (RenderingCompilationPool::get()->try_cancel_task(id)) {
+					unfinished_tasks--;
+				} else {
+					tasks_to_wait.push_back(id);
+				}
+			}
 			published_tasks.clear();
 			for (const KeyValue<uint32_t, WorkerThreadPool::TaskID> &key_value : compilation_tasks) {
-				tasks_to_wait.push_back(key_value.value);
+				if (!RenderingCompilationPool::get()->try_cancel_task(key_value.value)) {
+					tasks_to_wait.push_back(key_value.value);
+					continue;
+				}
+				unfinished_tasks--;
+				if (!started_compilations.has(key_value.key)) {
+					// Prevent _wait_for_compilation() from starting it inline after we release local_mutex.
+					compilation_set.erase(key_value.key);
+					pipeline_hash_map_rd_compilations_in_flight.decrement();
+				}
 			}
 			compilation_tasks.clear();
+			if (unfinished_tasks == 0) {
+				compilations_condition.notify_all();
+			}
 		}
 
 		for (WorkerThreadPool::TaskID task_id : tasks_to_wait) {

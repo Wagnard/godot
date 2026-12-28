@@ -252,6 +252,59 @@ TEST_CASE("[WorkerThreadPool] A thread outside the pool waits for a group task w
 
 #ifdef THREADS_ENABLED
 
+struct CancellationTest {
+	Semaphore started;
+	Semaphore resume;
+	SafeNumeric<uint32_t> calls;
+
+	void block(int p_unused) {
+		started.post();
+		resume.wait();
+	}
+
+	void count(int p_unused) {
+		calls.increment();
+	}
+};
+
+TEST_CASE("[WorkerThreadPool] Canceling queued tasks preserves low priority slots") {
+	WorkerThreadPool *pool = memnew(WorkerThreadPool(false));
+	pool->init(2, 0.5f);
+	CancellationTest high;
+	CancellationTest low;
+	CancellationTest next;
+	const WorkerThreadPool::TaskID high_id = pool->add_template_task(&high, &CancellationTest::block, 0, true);
+	const WorkerThreadPool::TaskID low_id = pool->add_template_task(&low, &CancellationTest::block, 0);
+	high.started.wait();
+	low.started.wait();
+	CHECK_FALSE(pool->try_cancel_task(low_id));
+
+	// Both workers and the only low priority slot are occupied.
+	const WorkerThreadPool::TaskID queued = pool->add_template_task(&low, &CancellationTest::count, 0);
+	const WorkerThreadPool::TaskID promoted = pool->add_template_task(&low, &CancellationTest::count, 0);
+	const WorkerThreadPool::TaskID last = pool->add_template_task(&low, &CancellationTest::count, 0);
+	const WorkerThreadPool::TaskID queued_high = pool->add_template_task(&high, &CancellationTest::count, 0, true);
+	const WorkerThreadPool::TaskID next_id = pool->add_template_task(&next, &CancellationTest::block, 0, true);
+	CHECK(pool->try_cancel_task(queued));
+	CHECK_FALSE(pool->try_cancel_task(queued));
+	CHECK(pool->try_cancel_task(queued_high));
+
+	// Completing low promotes the next low priority task behind the high priority blocker.
+	low.resume.post();
+	next.started.wait();
+	CHECK_FALSE(pool->try_cancel_task(low_id)); // Completed but not yet reclaimed.
+	CHECK(pool->wait_for_task_completion(low_id) == OK);
+	CHECK(pool->try_cancel_task(promoted));
+	high.resume.post();
+	next.resume.post();
+	CHECK(pool->wait_for_task_completion(high_id) == OK);
+	CHECK(pool->wait_for_task_completion(next_id) == OK);
+	CHECK(pool->wait_for_task_completion(last) == OK);
+	CHECK(low.calls.get() == 1);
+	CHECK(high.calls.get() == 0);
+	memdelete(pool);
+}
+
 // A pool of its own for the tests that end one: exit_languages_threads() must come back, and run every task posted by
 // the tasks that still ran when it was called.
 struct ExitingPool {

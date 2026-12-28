@@ -451,6 +451,45 @@ bool WorkerThreadPool::is_task_completed(TaskID p_task_id) const {
 	return (*taskp)->completed;
 }
 
+bool WorkerThreadPool::try_cancel_task(TaskID p_task_id) {
+	// Release user data outside task_mutex: its destructor may use the pool.
+	Callable keep_alive;
+	BaseTemplateUserdata *userdata = nullptr;
+	{
+		MutexLock task_lock(task_mutex);
+		Task **taskp = tasks.getptr(p_task_id);
+		if (!taskp) {
+			return false;
+		}
+		Task *task = *taskp;
+		// A worker removes the task before it starts the callback. Once removed, it owns the task.
+		if (!task->task_elem.in_list() || task->is_pump_task || task->group || task->waiting_user || task->waiting_pool) {
+			return false;
+		}
+
+		const bool release_slot = task->low_priority && task->task_elem.in_list(task_queue);
+		task->task_elem.remove_from_list();
+		if (release_slot) {
+			low_priority_threads_used--;
+			if (_try_promote_low_priority_task()) {
+				_notify_threads(_get_caller_thread_data(), 1, 0);
+			}
+		}
+		if (runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES) {
+			control_cond_var.notify_all();
+		}
+
+		keep_alive = task->callable;
+		userdata = task->template_userdata;
+		tasks.erase(p_task_id);
+		task_allocator.free(task);
+	}
+	if (userdata) {
+		memdelete(userdata);
+	}
+	return true;
+}
+
 Error WorkerThreadPool::wait_for_task_completion(TaskID p_task_id) {
 	task_mutex.lock();
 	Task **taskp = tasks.getptr(p_task_id);

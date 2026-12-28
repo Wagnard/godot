@@ -260,6 +260,9 @@ public:
 	TaskID add_task_bind(const Callable &p_action, bool p_high_priority = false, const String &p_description = String());
 
 	bool is_task_completed(TaskID p_task_id) const;
+	// For the sole owner of a task ID. Success consumes the ID instead of wait_for_task_completion().
+	// Never interrupts a running task. Not exposed to scripts.
+	bool try_cancel_task(TaskID p_task_id);
 	Error wait_for_task_completion(TaskID p_task_id);
 
 	void yield();
