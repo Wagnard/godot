@@ -446,6 +446,116 @@ TEST_CASE("[SceneTree][ArrayMesh] Get/Set mesh metadata and actions") {
 	}
 }
 
+// Adds a compressed surface with these normals and tangents, and returns the arrays read back from it.
+static Array compress_normals_and_tangents(const PackedVector3Array &p_normals, const PackedFloat32Array &p_tangents) {
+	PackedVector3Array vertices;
+	for (int i = 0; i < p_normals.size(); i++) {
+		vertices.push_back(Vector3(i % 3, i % 5, i % 7));
+	}
+
+	Array arrays;
+	arrays.resize(Mesh::ARRAY_MAX);
+	arrays[Mesh::ARRAY_VERTEX] = vertices;
+	arrays[Mesh::ARRAY_NORMAL] = p_normals;
+	if (!p_tangents.is_empty()) {
+		arrays[Mesh::ARRAY_TANGENT] = p_tangents;
+	}
+
+	Ref<ArrayMesh> mesh;
+	mesh.instantiate();
+	mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, TypedArray<Array>(), Dictionary(), Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES);
+	return mesh->surface_get_arrays(0);
+}
+
+TEST_CASE("[SceneTree][ArrayMesh] Compressed normals and tangents") {
+	const Vector3 axes[] = {
+		Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1), Vector3(1, 1, 0), Vector3(0, 1, -1), Vector3(-1, 0, 1),
+		Vector3(1, 1, 1), Vector3(0.3, -0.9, 0.2), Vector3(-0.7, 0.1, 0.6), Vector3(0.01, 0.02, -1)
+	};
+	// How far each frame is turned about an axis, in degrees. Compression stores that rotation as an axis and an angle.
+	const double turns[] = { 0.0, 0.001, 45.0, 90.0, 135.0, 170.0, 179.0, 179.9, 179.99, 179.999, 180.0 };
+
+	SUBCASE("Normals and tangents are kept for every orientation, also when they are not perpendicular.") {
+		for (const double skew : { 0.0, 0.0001, 0.001, 0.01, 0.1 }) {
+			PackedVector3Array normals;
+			PackedVector3Array directions; // The tangents, made perpendicular to the normals.
+			PackedFloat32Array tangents;
+			for (const Vector3 &axis : axes) {
+				for (const double turn : turns) {
+					for (const double side : { -1.0, 1.0 }) {
+						const Basis frame = Basis(axis.normalized(), Math::deg_to_rad(turn));
+						const Vector3 normal = frame.rows[2];
+						const Vector3 tangent = (frame.rows[0] + normal * skew * side).normalized();
+						normals.push_back(normal);
+						directions.push_back(frame.rows[0]);
+						tangents.append_array({ (float)tangent.x, (float)tangent.y, (float)tangent.z, (float)side });
+					}
+				}
+			}
+
+			const Array arrays = compress_normals_and_tangents(normals, tangents);
+			const PackedVector3Array read_normals = arrays[Mesh::ARRAY_NORMAL];
+			const PackedFloat32Array read_tangents = arrays[Mesh::ARRAY_TANGENT];
+			REQUIRE(read_normals.size() == normals.size());
+			REQUIRE(read_tangents.size() == tangents.size());
+
+			double worst_normal = 0.0;
+			double worst_tangent = 0.0;
+			bool sides_kept = true;
+			for (int i = 0; i < normals.size(); i++) {
+				const Vector3 read_tangent = Vector3(read_tangents[i * 4], read_tangents[i * 4 + 1], read_tangents[i * 4 + 2]);
+				worst_normal = MAX(worst_normal, (double)read_normals[i].angle_to(normals[i]));
+				worst_tangent = MAX(worst_tangent, (double)read_tangent.angle_to(directions[i]));
+				sides_kept = sides_kept && read_tangents[i * 4 + 3] == tangents[i * 4 + 3];
+			}
+			CAPTURE(skew);
+			CHECK(Math::rad_to_deg(worst_normal) < 0.1);
+			CHECK(Math::rad_to_deg(worst_tangent) < 0.1);
+			CHECK(sides_kept);
+		}
+	}
+
+	SUBCASE("A tangent that is null or along the normal does not change the normal.") {
+		PackedVector3Array normals;
+		PackedFloat32Array tangents;
+		for (const Vector3 &axis : axes) {
+			const Vector3 normal = axis.normalized();
+			normals.push_back(normal);
+			tangents.append_array({ 0.0f, 0.0f, 0.0f, 1.0f });
+			normals.push_back(normal);
+			tangents.append_array({ (float)normal.x, (float)normal.y, (float)normal.z, -1.0f });
+		}
+
+		const PackedVector3Array read_normals = compress_normals_and_tangents(normals, tangents)[Mesh::ARRAY_NORMAL];
+		REQUIRE(read_normals.size() == normals.size());
+		for (int i = 0; i < normals.size(); i++) {
+			CHECK(Math::rad_to_deg(read_normals[i].angle_to(normals[i])) < 0.1);
+		}
+	}
+
+	SUBCASE("Normals without tangents are kept.") {
+		PackedVector3Array normals;
+		for (const Vector3 &axis : axes) {
+			normals.push_back(axis.normalized());
+			normals.push_back(-axis.normalized());
+		}
+
+		const PackedVector3Array read_normals = compress_normals_and_tangents(normals, PackedFloat32Array())[Mesh::ARRAY_NORMAL];
+		REQUIRE(read_normals.size() == normals.size());
+		for (int i = 0; i < normals.size(); i++) {
+			CHECK(Math::rad_to_deg(read_normals[i].angle_to(normals[i])) < 0.1);
+		}
+	}
+
+	SUBCASE("A null normal gives finite values.") {
+		const Array arrays = compress_normals_and_tangents({ Vector3(), Vector3() }, { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f });
+		const PackedVector3Array read_normals = arrays[Mesh::ARRAY_NORMAL];
+		REQUIRE(read_normals.size() == 2);
+		CHECK(read_normals[0].is_finite());
+		CHECK(read_normals[1].is_finite());
+	}
+}
+
 } // namespace TestArrayMesh
 
 #endif // _3D_DISABLED

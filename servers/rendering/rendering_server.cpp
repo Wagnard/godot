@@ -321,15 +321,40 @@ void _get_axis_angle(const Vector3 &p_normal, const Vector4 &p_tangent, float &r
 	Vector3 normal = p_normal.normalized();
 	Vector3 tangent = Vector3(p_tangent.x, p_tangent.y, p_tangent.z).normalized();
 	float d = p_tangent.w;
-	Vector3 binormal = normal.cross(tangent).normalized();
-	real_t angle;
+
+	// An axis and an angle only hold a rotation, so the frame has to be orthonormal: the normal is kept and the tangent is
+	// made perpendicular to it. Close to half a turn, the axis would otherwise come from the frame's skew.
+	// The comparisons are negated to catch NaN too.
+	if (!(normal.length_squared() > 0.5)) {
+		normal = Vector3(0, 0, 1);
+	}
+	tangent -= normal * normal.dot(tangent);
+	if (!(tangent.length_squared() > CMP_EPSILON)) {
+		tangent = normal.get_any_perpendicular();
+	}
+	tangent.normalize();
 
 	Basis tbn = Basis();
 	tbn.rows[0] = tangent;
-	tbn.rows[1] = binormal;
+	tbn.rows[1] = normal.cross(tangent).normalized();
 	tbn.rows[2] = normal;
-	tbn.get_axis_angle(r_axis, angle);
-	r_angle = float(angle);
+
+	// Through a quaternion, which is accurate at any angle. Basis::get_axis_angle() divides by the sine of the angle, which
+	// is only rounding noise close to half a turn.
+	Quaternion rotation = tbn.get_quaternion();
+	if (rotation.w < 0.0) {
+		rotation = -rotation; // The same rotation, with an angle of at most half a turn.
+	}
+	const Vector3 axis = Vector3(rotation.x, rotation.y, rotation.z);
+	const real_t axis_length = axis.length();
+	if (axis_length < CMP_EPSILON) {
+		// No rotation: any axis will do, but it has to be a unit vector.
+		r_axis = Vector3(0, 1, 0);
+		r_angle = 0.0;
+	} else {
+		r_axis = axis / axis_length;
+		r_angle = float(2.0 * Math::atan2(axis_length, rotation.w));
+	}
 
 	if (d < 0.0) {
 		r_angle = CLAMP((1.0 - r_angle / Math::PI) * 0.5, 0.0, 0.49999);
