@@ -41,6 +41,7 @@
 #include "scene/3d/trail_3d.h"
 #include "servers/rendering/renderer_rd/effects/nrd_denoiser.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered_pt.h"
+#include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -246,6 +247,7 @@ void ShaderBakerExportPlugin::_clear_customization() {
 	bake_groups = {};
 	shader_paths_processed.clear();
 	shaders_customized.clear();
+	raytracing_materials_processed.clear();
 	shader_work_results.clear();
 	shader_group_items.clear();
 	raytracing_items.clear();
@@ -721,7 +723,33 @@ void ShaderBakerExportPlugin::_customize_raytracing_programs(RID p_material, con
 
 	LocalVector<SceneShaderRaytracing::BakeProgram> programs;
 	if (p_material.is_valid()) {
-		raytracing->get_material_bake_programs(shader_container_driver, p_material, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, raytracing_auto_reflect_effects, programs);
+		using namespace RendererSceneRenderImplementation;
+
+		// Recheck eligibility on every visit. A plugin can change the material in place, and
+		// even a parameter change can move a BaseMaterial3D in or out of hit group 0.
+		RendererRD::MaterialStorage *storage = RendererRD::MaterialStorage::get_singleton();
+		if (!storage->owns_material(p_material)) {
+			return;
+		}
+		const SceneShaderForwardClustered::MaterialData *data = static_cast<const SceneShaderForwardClustered::MaterialData *>(storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+		if (!data || RenderRaytracing::is_base_material(p_material, storage->material_get_param(p_material, "albedo"))) {
+			return;
+		}
+
+		// The same shader can be visited once per mesh instance. Use the runtime's two source
+		// hashes before assembling any variants. Visibility can also depend on the raster code.
+		const RenderForwardClustered *renderer = RenderForwardClustered::get_singleton();
+		const RaytracingMaterialKey key = {
+			storage->material_get_shader_code_rt_hash(p_material),
+			storage->material_get_shader_code_rt_hash_b(p_material),
+			renderer && data->shader_data && renderer->rt_never_traced(data->shader_data, raytracing_auto_reflect_effects),
+		};
+		if (raytracing_materials_processed.has(key)) {
+			return;
+		}
+		if (raytracing->get_material_bake_programs(shader_container_driver, p_material, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, key.never_traced, programs)) {
+			raytracing_materials_processed.insert(key);
+		}
 	} else {
 		raytracing->get_bake_programs(shader_container_driver, raytracing_simple_shadows, raytracing_ser, raytracing_specular_motion_vectors, raytracing_transparent_shadows, raytracing_decal_mode, raytracing_transparency_peeling, raytracing_shadow_groups, raytracing_specular_energy_compensation, raytracing_raster_brdf, raytracing_nrd_direct_light, raytracing_ray_cones, programs);
 	}

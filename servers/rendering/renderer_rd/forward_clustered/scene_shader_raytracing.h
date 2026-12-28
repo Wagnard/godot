@@ -861,9 +861,9 @@ public:
 	// p_nrd_direct_light: the project's rendering/pathtracing/nrd_direct_light_denoising (the NRD variant baked with it).
 	// p_ray_cones: the project's rendering/pathtracing/ray_cones.
 	void get_bake_programs(const String &p_driver, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, LocalVector<BakeProgram> &r_programs);
-	// p_material's hit group in every such variant, and its displacement and opacity micromap bake programs; nothing for a
-	// material path traced by hit group 0.
-	void get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs);
+	// Assemble programs for a custom spatial material. False leaves this source eligible for
+	// another visit if a variant context failed. Already assembled programs can still be baked.
+	bool get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_never_traced, LocalVector<BakeProgram> &r_programs);
 	// RT_FLAG_NRD_DIRECT_LIGHT when the NRD variant takes it (rendering/pathtracing/nrd_direct_light_denoising, and an NRD
 	// install with its programs), else 0. Read every frame.
 	static uint32_t nrd_direct_light_flag();

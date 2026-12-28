@@ -2045,14 +2045,9 @@ uint32_t SceneShaderRaytracing::nrd_direct_light_flag() {
 	return (RendererRD::NRDDenoiser::is_direct_light_available() && GLOBAL_GET_CACHED(bool, "rendering/pathtracing/nrd_direct_light_denoising")) ? RT_FLAG_NRD_DIRECT_LIGHT : 0;
 }
 
-void SceneShaderRaytracing::get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_auto_reflect_effects, LocalVector<BakeProgram> &r_programs) {
+bool SceneShaderRaytracing::get_material_bake_programs(const String &p_driver, RID p_material, bool p_simple_shadows, bool p_ser, bool p_specular_motion_vectors, bool p_transparent_shadows, bool p_decal_mode, bool p_transparency_peeling, bool p_shadow_groups, bool p_specular_energy_compensation, bool p_raster_brdf, bool p_nrd_direct_light, bool p_ray_cones, bool p_never_traced, LocalVector<BakeProgram> &r_programs) {
 	_set_bake_driver(p_driver);
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
-	// Only spatial materials have hit groups: the export walks every material, particle process, canvas item, sky and fog
-	// ones included, which the hit group compiler would reject ("Invalid render mode").
-	if (!material_storage->owns_material(p_material) || material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D) == nullptr || RenderRaytracing::is_base_material(p_material, material_storage->material_get_param(p_material, "albedo"))) {
-		return;
-	}
 
 	// As _register_slot() makes its slot: a procedural hit group for a material with an intersection(), as
 	// RTProceduralInstance3D registers it, a triangle one otherwise.
@@ -2063,26 +2058,26 @@ void SceneShaderRaytracing::get_material_bake_programs(const String &p_driver, R
 	}
 	if (!valid) {
 		// A triangle hit group no ray can meet is not baked (the run time never precompiles it either).
-		const SceneShaderForwardClustered::MaterialData *material_data = static_cast<const SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		const RenderForwardClustered *renderer = RenderForwardClustered::get_singleton();
-		if (renderer && material_data->shader_data && renderer->rt_never_traced(material_data->shader_data, p_auto_reflect_effects)) {
-			return;
+		if (p_never_traced) {
+			return true;
 		}
 		entry = CustomShaderEntry();
 		valid = _preprocess_shader(p_material, false, entry) && !(entry.fragment_code.is_empty() && entry.vertex_code.is_empty());
 	}
 	if (!valid) {
-		return;
+		return true;
 	}
 	entry.name = material_storage->material_get_shader_path_hint(p_material);
 
 	// The variants that differ only by RT_RAYGEN_ONLY_FLAGS share one hit group binary: baked once.
+	bool complete = true;
 	HashSet<String> baked_keys;
 	for (const uint32_t flags : _bake_rt_flags(p_simple_shadows, p_ser, p_specular_motion_vectors, p_transparent_shadows, p_decal_mode, p_transparency_peeling, p_shadow_groups, p_specular_energy_compensation, p_raster_brdf, p_nrd_direct_light, p_ray_cones)) {
 		if (!bake_compile_contexts.has(flags)) {
 			VariantCompileContext ctx;
 			// The hit groups' sources do not depend on RT_SER_MOTION_RAYS (a ray generation define).
 			if (!_build_variant_compile_context(flags, ctx, false, bake_driver)) {
+				complete = false;
 				continue;
 			}
 			bake_compile_contexts.insert(flags, ctx);
@@ -2134,6 +2129,7 @@ void SceneShaderRaytracing::get_material_bake_programs(const String &p_driver, R
 		sources.write[RD::SHADER_STAGE_COMPUTE] = source;
 		r_programs.push_back(_compute_bake_program("RT OMM bake", source, _binary_cache_key("RT OMM bake", sources)));
 	}
+	return complete;
 }
 
 void SceneShaderRaytracing::_bundle_resize_for_slots(PipelineBundle &r_bundle) {

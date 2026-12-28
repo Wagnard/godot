@@ -99,6 +99,24 @@ protected:
 	RenderingShaderLibrary::BakeGroups bake_groups;
 	RBSet<String> shader_paths_processed;
 	HashSet<RID> shaders_customized; // Shaders whose material was customized.
+
+	struct RaytracingMaterialKey {
+		uint64_t source_a;
+		uint64_t source_b;
+		bool never_traced;
+
+		bool operator==(const RaytracingMaterialKey &p_other) const {
+			return source_a == p_other.source_a && source_b == p_other.source_b && never_traced == p_other.never_traced;
+		}
+
+		uint32_t hash() const {
+			uint32_t h = hash_murmur3_one_64(source_a);
+			h = hash_murmur3_one_64(source_b, h);
+			return hash_fmix32(hash_murmur3_one_32(never_traced, h));
+		}
+	};
+	HashSet<RaytracingMaterialKey> raytracing_materials_processed;
+
 	HashMap<String, WorkResult> shader_work_results;
 	Mutex shader_work_results_mutex;
 	LocalVector<ShaderGroupItem> shader_group_items;
