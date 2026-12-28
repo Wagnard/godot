@@ -1760,10 +1760,11 @@ Error GLTFDocument::_parse_meshes(Ref<GLTFState> p_state) {
 				array[Mesh::ARRAY_INDEX] = indices;
 			}
 
-			bool generate_tangents = p_state->force_generate_tangents && (primitive == Mesh::PRIMITIVE_TRIANGLES && !a.has("TANGENT") && a.has("NORMAL"));
+			const bool generate_tangents = p_state->force_generate_tangents && (primitive == Mesh::PRIMITIVE_TRIANGLES && !a.has("TANGENT") && a.has("NORMAL"));
+			const bool has_uvs = a.has("TEXCOORD_0");
 
-			if (generate_tangents && !a.has("TEXCOORD_0")) {
-				// If we don't have UVs we provide a dummy tangent array.
+			if (generate_tangents && !has_uvs) {
+				// Without UVs, blend shapes inherit these fallback tangents from the base mesh.
 				Vector<float> tangents;
 				tangents.resize(vertex_num * 4);
 				float *tangentsw = tangents.ptrw();
@@ -1800,7 +1801,7 @@ Error GLTFDocument::_parse_meshes(Ref<GLTFState> p_state) {
 				mesh_surface_tool->set_skin_weight_count(SurfaceTool::SKIN_8_WEIGHTS);
 			}
 			mesh_surface_tool->index();
-			if (generate_tangents && a.has("TEXCOORD_0")) {
+			if (generate_tangents && has_uvs) {
 				mesh_surface_tool->generate_tangents(/*split*/ !mesh_prim.has("targets"));
 			}
 			array = mesh_surface_tool->commit_to_arrays();
@@ -1939,7 +1940,7 @@ Error GLTFDocument::_parse_meshes(Ref<GLTFState> p_state) {
 						blend_surface_tool->set_skin_weight_count(SurfaceTool::SKIN_8_WEIGHTS);
 					}
 					blend_surface_tool->index();
-					if (generate_tangents) {
+					if (generate_tangents && has_uvs) {
 						blend_surface_tool->generate_tangents(/*split*/ false);
 					}
 					array_copy = blend_surface_tool->commit_to_arrays();
