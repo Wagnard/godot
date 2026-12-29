@@ -137,6 +137,7 @@ public:
 		uint32_t user_rc = 0; // Having user RC implies regular RC incremented in one, until the user RC reaches zero.
 		ThreadLoadTask *task_if_unregistered = nullptr;
 
+		ThreadLoadStatus get_status() const;
 		void clear();
 
 		virtual ~LoadToken();

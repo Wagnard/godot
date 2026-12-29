@@ -51,6 +51,9 @@
 #endif // _2D_DISABLED
 
 #ifndef _3D_DISABLED
+#ifdef TOOLS_ENABLED
+#include "scene/3d/gpu_particles_3d.h"
+#endif
 #include "scene/3d/node_3d.h"
 #include "scene/resources/3d/primitive_meshes.h"
 #include "scene/resources/material.h"
@@ -2708,6 +2711,425 @@ PackedInt32Array SceneState::get_pipeline_surfaces() const {
 	}
 #endif
 	return surfaces;
+}
+
+Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances, const HashMap<String, String> &p_exported_scenes, const String &p_source_path, bool p_allow_embedded_shader_source, PipelinePreloadDiagnostics &r_diagnostics) const {
+	Dictionary data;
+	r_instances.clear();
+#ifndef _3D_DISABLED
+	// Unlike the bundled hints, this description must work before the scene or
+	// any of its materials or meshes are loaded. Only refer to reusable shaders.
+	struct Entry {
+		int64_t fields[6];
+
+		uint32_t hash() const { return hash_murmur3_buffer(fields, sizeof(fields)); }
+		bool operator==(const Entry &p_other) const { return memcmp(fields, p_other.fields, sizeof(fields)) == 0; }
+	};
+	HashSet<Entry> seen;
+	HashMap<Variant, int> shader_indices;
+	Array shaders;
+	PackedInt64Array surfaces;
+	// Count distinct active materials within this scene, independently of
+	// the number of surfaces or instances that share them.
+	HashSet<const Material *> unsupported_materials;
+	HashMap<String, String> source_by_output;
+	if (const String *output = p_exported_scenes.getptr(p_source_path)) {
+		source_by_output.insert(*output, p_source_path);
+	}
+	int uninspected_scenes = 0;
+	bool incomplete_inspection = false;
+	// Count a partially inspected scene once even if a whole forest uses
+	// the same unsupported layout. Bound the log without limiting inspection.
+	const int first_issue = r_diagnostics.omissions.size();
+	const auto location = [&](int p_node) {
+		return vformat("%s [%s]", p_source_path, p_node > 0 ? String(get_node_path(p_node)) : String("."));
+	};
+	const auto report = [&](int p_node, const String &p_reason) {
+		if (r_diagnostics.omissions.size() - first_issue >= 8 || r_diagnostics.omissions.size() >= 64) {
+			r_diagnostics.truncated = true;
+			return;
+		}
+		const String message = vformat("%s %s", location(p_node), p_reason);
+		if (r_diagnostics.omissions.find(message, first_issue) == -1) {
+			r_diagnostics.omissions.push_back(message);
+		}
+	};
+	const auto uninspected = [&](int p_node, const String &p_reason) {
+		incomplete_inspection = true;
+		report(p_node, p_reason);
+	};
+	HashSet<String> instances;
+	const auto add_instance = [&](int p_index, int p_node) {
+		Ref<PackedScene> scene;
+		if (p_index >= 0 && p_index < variants.size()) {
+			scene = variants[p_index];
+		}
+		if (scene.is_null() || !scene->get_path().is_resource_file()) {
+			uninspected_scenes++;
+			report(p_node, TTR("The nested scene has no external resource path."));
+		} else if (!instances.has(scene->get_path())) {
+			instances.insert(scene->get_path());
+			r_instances.push_back(scene->get_path());
+		}
+	};
+	if (base_scene_idx >= 0) {
+		add_instance(base_scene_idx, 0);
+	}
+
+	// An inherited node stores only its changes. Walk back through the nearest
+	// instance root or base scene to find the original node and intermediate
+	// overrides. The usual node path cache requires instantiating the scene.
+	struct Layer {
+		const SceneState *state;
+		const NodeData *node;
+	};
+	LocalVector<Layer> layers;
+	HashMap<const SceneState *, HashMap<NodePath, int>> node_indices;
+	HashMap<String, Ref<SceneState>> child_states;
+	const auto needs_base = [](const SceneState &p_state, int p_index) {
+		const NodeData &node = p_state.nodes[p_index];
+		return node.type == TYPE_INSTANTIATED || node.instance >= 0 || (p_index == 0 && p_state.base_scene_idx >= 0);
+	};
+	const auto resolve_layers = [&](int p_node) {
+		const SceneState *state = this;
+		NodePath target = get_node_path(p_node).simplified();
+		HashSet<const SceneState *> visited;
+		while (!visited.has(state)) {
+			visited.insert(state);
+			HashMap<NodePath, int> &indices = node_indices[state];
+			if (indices.is_empty()) {
+				for (int i = 0; i < state->nodes.size(); i++) {
+					const NodePath key = state->get_node_path(i).simplified();
+					indices.insert(key, indices.has(key) ? -1 : i);
+				}
+			}
+			if (const int *index = indices.getptr(target)) {
+				if (*index < 0) {
+					return false; // Ambiguous node path.
+				}
+				const NodeData &match = state->nodes[*index];
+				layers.push_back({ state, &match });
+				if (!needs_base(*state, *index)) {
+					return true;
+				}
+			}
+
+			int source = state->base_scene_idx;
+			for (int length = target.get_name_count(); length > 0; length--) {
+				const int *index = indices.getptr(target.slice(0, length));
+				if (!index) {
+					continue;
+				}
+				if (*index < 0) {
+					return false;
+				}
+				const int instance = state->nodes[*index].instance;
+				if (instance >= 0) {
+					if (instance & FLAG_INSTANCE_IS_PLACEHOLDER) {
+						return false;
+					}
+					source = instance & FLAG_MASK;
+					target = length == target.get_name_count() ? NodePath(".") : target.slice(length);
+					break;
+				}
+			}
+			if (source < 0 || source >= state->variants.size()) {
+				return false;
+			}
+			// The referenced resource can be the editor's original. Read the
+			// customized result once per dependency, even on a cache hit.
+			const Ref<PackedScene> scene = state->variants[source];
+			const String *output = scene.is_valid() ? p_exported_scenes.getptr(scene->get_path()) : nullptr;
+			if (!output || output->is_empty()) {
+				return false;
+			}
+			if (!child_states.has(*output)) {
+				Ref<PackedScene> child = ResourceLoader::load(*output, "PackedScene", ResourceLoader::CACHE_MODE_IGNORE);
+				child_states.insert(*output, child.is_valid() ? child->get_state() : Ref<SceneState>());
+				source_by_output.insert(*output, scene->get_path());
+			}
+			state = child_states[*output].ptr();
+			if (!state) {
+				return false;
+			}
+		}
+		return false; // Cyclic dependency.
+	};
+
+	const auto add_mesh = [&](int p_node, const Variant &p_value, const Ref<Material> &p_override, const Ref<Material> &p_overlay, const HashMap<int, Ref<Material>> &p_overrides, bool p_particles) {
+		RenderingServerTypes::PipelineSurface primitive;
+		const Ref<Mesh> mesh = get_pipeline_mesh(p_value, primitive);
+		if (mesh.is_null()) {
+			// An empty MultiMesh has no geometry. Other unsupported generators
+			// cannot be queried safely without building the mesh or running scripts.
+			const MultiMesh *multimesh = Object::cast_to<MultiMesh>(p_value.get_validated_object());
+			if (!multimesh || multimesh->get_mesh().is_valid()) {
+				const Object *source = multimesh ? multimesh->get_mesh().ptr() : p_value.get_validated_object();
+				uninspected(p_node, vformat(TTR("Unsupported mesh layout or generator (%s)."), source ? String(source->get_class_name()) : String("null")));
+			}
+			return;
+		}
+
+		// Match MeshStorage::mesh_needs_instance(mesh, true) across the whole
+		// mesh. Particles always use the original buffers.
+		const int count = primitive.format ? 1 : mesh->get_surface_count();
+		const bool has_blend_shapes = !p_particles && mesh->get_blend_shape_count() > 0;
+		bool instanced = has_blend_shapes;
+		for (int i = 0; !p_particles && !instanced && i < count; i++) {
+			instanced = mesh->surface_get_format(i).has_flag(Mesh::ARRAY_FORMAT_BONES);
+		}
+		const int64_t flags = p_particles ? 2 : int64_t(instanced);
+		const ArrayMesh *array_mesh = Object::cast_to<ArrayMesh>(mesh.ptr());
+		const Ref<ArrayMesh> shadow = array_mesh ? array_mesh->get_shadow_mesh() : Ref<ArrayMesh>();
+		for (int i = 0; i < count; i++) {
+			const Mesh *shadow_mesh = shadow.is_valid() ? shadow.ptr() : mesh.ptr();
+			if (shadow.is_valid() && i >= shadow->get_surface_count()) {
+				uninspected(p_node, vformat(TTR("The shadow mesh has no surface %d."), i));
+				continue;
+			}
+			const uint64_t format = primitive.format ? primitive.format : uint64_t(mesh->surface_get_format(i));
+			const uint64_t shadow_format = shadow.is_valid() ? uint64_t(shadow->surface_get_format(i)) : format;
+			// Bone weights alone require a deformed buffer only if a Skeleton3D
+			// resolves at runtime. With compressed attributes the two layouts differ.
+			if (instanced && !has_blend_shapes && ((format | shadow_format) & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES)) {
+				uninspected(p_node, TTR("The compressed vertex layout depends on a runtime skeleton."));
+			}
+			// Store the possible shared shadow layout. The renderer decides
+			// whether the shader needs the full surface for its shadow pass.
+			const auto add_surface = [&](int p_shader) {
+				const Entry entry{ { p_shader, int64_t(format), int64_t(shadow_format),
+						mesh->surface_get_primitive_type(i), shadow_mesh->surface_get_primitive_type(i), flags } };
+				if (!seen.has(entry)) {
+					seen.insert(entry);
+					for (int64_t field : entry.fields) {
+						surfaces.push_back(field);
+					}
+				}
+			};
+			const auto add_shader = [&](const Variant &p_description) {
+				if (const int *index = shader_indices.getptr(p_description)) {
+					add_surface(*index);
+				} else {
+					const int shader_index = shaders.size();
+					shader_indices.insert(p_description, shader_index);
+					shaders.push_back(p_description);
+					add_surface(shader_index);
+				}
+			};
+			const auto add_chain = [&](Ref<Material> p_material) {
+				for (; p_material.is_valid(); p_material = p_material->get_next_pass()) {
+					if (unsupported_materials.has(p_material.ptr())) {
+						continue;
+					}
+					if (const BaseMaterial3D *base = Object::cast_to<BaseMaterial3D>(p_material.ptr())) {
+						const PackedByteArray description = base->get_pipeline_shader_description();
+						if (description.is_empty()) {
+							unsupported_materials.insert(p_material.ptr());
+							report(p_node, vformat(TTR("No native shader description for %s."), base->get_class_name()));
+						} else {
+							add_shader(description);
+						}
+						continue;
+					}
+					const ShaderMaterial *material = Object::cast_to<ShaderMaterial>(p_material.ptr());
+					if (!material || material->get_script_instance()) {
+						unsupported_materials.insert(p_material.ptr());
+						report(p_node, vformat(TTR("Unsupported or scripted material (%s)."), p_material->get_class_name()));
+						continue;
+					}
+					const Ref<Shader> shader = material->get_shader();
+					if (shader.is_null() || shader->get_class_name() != SNAME("Shader") || shader->get_script_instance() || shader->is_local_to_scene() || shader->get_mode() != Shader::MODE_SPATIAL) {
+						unsupported_materials.insert(p_material.ptr());
+						report(p_node, TTR("The shader is missing, non-spatial, scripted, generated or local to the scene."));
+						continue;
+					}
+					const String path = shader->get_path();
+					if (path.is_resource_file() && path.has_extension("gdshader")) {
+						add_shader(path);
+						continue;
+					}
+					// A pack can encrypt the scene without encrypting project.binary.
+					if (!p_allow_embedded_shader_source) {
+						unsupported_materials.insert(p_material.ptr());
+						if (r_diagnostics.first_encrypted_shader.is_empty()) {
+							r_diagnostics.first_encrypted_shader = location(p_node);
+						}
+						continue;
+					}
+					// Subresource IDs are local to the file. Use the public path, not
+					// the exporter's temporary, possibly converted, scene filename.
+					const String *owner = source_by_output.getptr(path.get_slice("::", 0));
+					const String id = shader->get_scene_unique_id();
+					List<StringName> textures;
+					shader->get_default_texture_parameter_list(&textures);
+					const String code = shader->get_code();
+					if (!owner || id.is_empty() || !path.ends_with("::" + id) || !textures.is_empty() || code.is_empty()) {
+						unsupported_materials.insert(p_material.ptr());
+						report(p_node, TTR("The embedded shader lacks a stable scene ID or source, or uses default textures."));
+						continue;
+					}
+					add_shader(PackedStringArray{ *owner + "::" + id, code });
+				}
+			};
+
+			Ref<Material> active = p_override;
+			if (active.is_null()) {
+				const Ref<Material> *override_material = p_overrides.getptr(i);
+				active = override_material ? *override_material : mesh->surface_get_material(i);
+			}
+			if (active.is_valid()) {
+				add_chain(active);
+			} else {
+				add_surface(-1); // The renderer's default material.
+			}
+			add_chain(p_overlay);
+		}
+	};
+
+	for (int n = 0; n < nodes.size(); n++) {
+		const NodeData &node = nodes[n];
+		if (node.instance >= 0) {
+			if (node.instance & FLAG_INSTANCE_IS_PLACEHOLDER) {
+				uninspected_scenes++;
+				report(n, TTR("Instance placeholders are loaded at runtime."));
+				continue;
+			}
+			add_instance(node.instance & FLAG_MASK, n);
+		}
+		layers.clear();
+		if (needs_base(*this, n)) {
+			// Unmodified instances and transform-only changes are already
+			// covered by the child description.
+			bool changed = false;
+			for (const NodeData::Property &prop : node.properties) {
+				const int index = prop.name & FLAG_PROP_NAME_MASK;
+				if (index >= names.size()) {
+					uninspected(n, TTR("The inherited property name is invalid."));
+					break;
+				}
+				const StringName &name = names[index];
+				if (name == SNAME("mesh") || name == SNAME("multimesh") || name == SNAME("skeleton") ||
+						name == SNAME("material_overlay") || name == SNAME("material_override") ||
+						name.string().begins_with("surface_material_override/") || name.string().begins_with("draw_pass")) {
+					changed = true;
+					break;
+				}
+			}
+			if (!changed) {
+				continue;
+			}
+			if (!resolve_layers(n)) {
+				uninspected(n, TTR("Could not resolve the original node and its inherited overrides."));
+				continue;
+			}
+		} else {
+			layers.push_back({ this, &node });
+		}
+
+		const Layer &original = layers[layers.size() - 1];
+		const int type = original.node->type;
+		if (type < 0 || type >= original.state->names.size()) {
+			uninspected(n, TTR("The node has no valid type."));
+			continue;
+		}
+		const StringName &node_type = original.state->names[type];
+		const bool multimesh = node_type == SNAME("MultiMeshInstance3D");
+		const bool particles = node_type == SNAME("GPUParticles3D");
+		if (!multimesh && !particles && node_type != SNAME("MeshInstance3D")) {
+			// An extension may submit geometry directly even when its base is
+			// Node3D. Inspect only the class metadata, never instantiate the node.
+			if (node_type == SNAME("MissingNode") || !ClassDB::class_exists(node_type) || ClassDB::is_gdextension(node_type)) {
+				uninspected(n, vformat(TTR("Unknown or extension node type (%s)."), node_type));
+			} else if (ClassDB::is_parent_class(node_type, SNAME("GeometryInstance3D")) || layers.size() > 1) {
+				uninspected(n, vformat(TTR("No pipeline description for geometry or overrides on %s."), node_type));
+			}
+			continue;
+		}
+
+		const Variant *meshes[GPUParticles3D::MAX_DRAW_PASSES] = {};
+		int pass_count = 1;
+		Ref<Material> material_override;
+		Ref<Material> overlay;
+		HashMap<int, Ref<Material>> overrides;
+		// Replay stored properties from the original node outwards. A null
+		// override removes a previous value and exposes the material below.
+		for (int layer = int(layers.size()) - 1; layer >= 0; layer--) {
+			const SceneState &state = *layers[layer].state;
+			for (const NodeData::Property &prop : layers[layer].node->properties) {
+				const int name_index = prop.name & FLAG_PROP_NAME_MASK;
+				if (name_index >= state.names.size() || prop.value < 0 || prop.value >= state.variants.size()) {
+					uninspected(n, TTR("The saved mesh or material property is invalid."));
+					continue;
+				}
+				const StringName &name = state.names[name_index];
+				const Variant &value = state.variants[prop.value];
+				if (particles && name == SNAME("draw_passes") && value.get_type() == Variant::INT) {
+					const int count = int(CLAMP(int64_t(value), 1, GPUParticles3D::MAX_DRAW_PASSES));
+					for (int i = count; i < pass_count; i++) {
+						meshes[i] = nullptr;
+					}
+					pass_count = count;
+				} else if (particles && name.string().begins_with("draw_pass_")) {
+					const String index = name.string().trim_prefix("draw_pass_");
+					const int64_t pass = index.to_int();
+					if (index.is_valid_int() && pass > 0 && pass <= GPUParticles3D::MAX_DRAW_PASSES) {
+						meshes[pass - 1] = Object::cast_to<Mesh>(value.get_validated_object()) ? &value : nullptr;
+					}
+				} else if (!particles && name == (multimesh ? SNAME("multimesh") : SNAME("mesh"))) {
+					Object *resource = value.get_validated_object();
+					const bool valid = multimesh ? Object::cast_to<MultiMesh>(resource) != nullptr : Object::cast_to<Mesh>(resource) != nullptr;
+					meshes[0] = valid ? &value : nullptr;
+					if (!multimesh && valid && !overrides.is_empty()) {
+						// MeshInstance3D::_mesh_changed() resizes the override
+						// array, retaining only surfaces shared with the new mesh.
+						RenderingServerTypes::PipelineSurface primitive;
+						const Ref<Mesh> mesh = get_pipeline_mesh(value, primitive);
+						if (mesh.is_null()) {
+							uninspected(n, TTR("Cannot reconcile inherited material overrides with the replacement mesh."));
+							continue;
+						}
+						const int count = primitive.format ? 1 : mesh->get_surface_count();
+						for (auto it = overrides.begin(); it;) {
+							const int surface = it->key;
+							++it;
+							if (surface >= count) {
+								overrides.erase(surface);
+							}
+						}
+					}
+				} else if (name == SNAME("material_override")) {
+					material_override = Object::cast_to<Material>(value.get_validated_object());
+				} else if (name == SNAME("material_overlay")) {
+					overlay = Object::cast_to<Material>(value.get_validated_object());
+				} else if (!multimesh && !particles && name.string().begins_with("surface_material_override/")) {
+					const String index = name.string().trim_prefix("surface_material_override/");
+					const int64_t surface = index.to_int();
+					if (index.is_valid_int() && surface >= 0 && surface <= INT32_MAX) {
+						if (Material *material = Object::cast_to<Material>(value.get_validated_object())) {
+							overrides.insert(int(surface), material);
+						} else {
+							overrides.erase(int(surface));
+						}
+					}
+				}
+			}
+		}
+		for (int i = 0; i < pass_count; i++) {
+			if (meshes[i]) {
+				add_mesh(n, *meshes[i], material_override, overlay, overrides, particles);
+			}
+		}
+	}
+	// Keep empty descriptions, distinguishing a scene with no geometry from
+	// one whose materials or child scenes could not be covered.
+	data["version"] = 3;
+	data["shaders"] = shaders;
+	data["surfaces"] = surfaces;
+	data["unsupported_materials"] = unsupported_materials.size();
+	data["uninspected_scenes"] = uninspected_scenes + int(incomplete_inspection);
+	data["unavailable_scenes"] = 0;
+#endif
+	return data;
 }
 #endif
 

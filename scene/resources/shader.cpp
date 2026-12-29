@@ -29,6 +29,10 @@
 /**************************************************************************/
 
 #include "shader.h"
+
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+#include "scene/main/scene_pipeline_preload.h"
+#endif
 #include "shader.compat.inc"
 
 #include "core/config/engine.h"
@@ -52,8 +56,16 @@ Shader::Mode Shader::get_mode() const {
 void Shader::_check_shader_rid() const {
 	MutexLock lock(shader_rid_mutex);
 	if (shader_rid.is_null() && !preprocessed_code.is_empty()) {
-		shader_rid = RenderingServer::get_singleton()->shader_create_from_code(preprocessed_code, get_path());
-		RenderingServer::get_singleton()->shader_set_code_rt(shader_rid, preprocessed_code_rt);
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+		preload_owner = ScenePipelinePreload::_take_embedded_shader(this);
+		if (preload_owner.is_valid()) {
+			shader_rid = preload_owner->shader_rid;
+		}
+#endif
+		if (shader_rid.is_null()) {
+			shader_rid = RenderingServer::get_singleton()->shader_create_from_code(preprocessed_code, get_path());
+			RenderingServer::get_singleton()->shader_set_code_rt(shader_rid, preprocessed_code_rt);
+		}
 		preprocessed_code = String();
 		preprocessed_code_rt = String();
 	}
@@ -311,6 +323,11 @@ Shader::Shader() {
 }
 
 Shader::~Shader() {
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (preload_owner.is_valid()) {
+		return; // The private owner releases the RID.
+	}
+#endif
 	if (shader_rid.is_valid()) {
 		ERR_FAIL_NULL(RenderingServer::get_singleton());
 		RenderingServer::get_singleton()->free_rid(shader_rid);

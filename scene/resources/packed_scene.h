@@ -254,6 +254,13 @@ public:
 
 #ifdef TOOLS_ENABLED
 	PackedInt32Array get_pipeline_surfaces() const;
+	// Shared across groups for one export. Keep diagnostics out of project.binary.
+	struct PipelinePreloadDiagnostics {
+		Vector<String> omissions;
+		String first_encrypted_shader;
+		bool truncated = false;
+	};
+	Dictionary get_pipeline_preload_data(PackedStringArray &r_instances, const HashMap<String, String> &p_exported_scenes, const String &p_source_path, bool p_allow_embedded_shader_source, PipelinePreloadDiagnostics &r_diagnostics) const;
 	static void set_instantiation_warning_notify_func(InstantiationWarningNotify p_warn_notify) { instantiation_warn_notify = p_warn_notify; }
 #endif
 

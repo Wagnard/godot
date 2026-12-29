@@ -222,6 +222,14 @@ void ResourceFormatLoader::_bind_methods() {
 	GDVIRTUAL_BIND(_load, "path", "original_path", "use_sub_threads", "cache_mode");
 }
 
+ResourceLoader::ThreadLoadStatus ResourceLoader::LoadToken::get_status() const {
+	// Internal requests have no entry in user_load_tokens. Poll the exact
+	// task instead of sharing a script's public request for the same path.
+	MutexLock lock(thread_load_mutex);
+	const ThreadLoadTask *task = task_if_unregistered ? task_if_unregistered : thread_load_tasks.getptr(local_path);
+	return task && task->load_token == this ? task->status : THREAD_LOAD_INVALID_RESOURCE;
+}
+
 // This should be robust enough to be called redundantly without issues.
 void ResourceLoader::LoadToken::clear() {
 	MutexLock thread_load_lock(thread_load_mutex);

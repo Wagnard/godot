@@ -33,6 +33,7 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/error/error_macros.h"
+#include "core/io/marshalls.h"
 #include "core/io/resource_loader.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
@@ -45,6 +46,8 @@
 #include "servers/rendering/rendering_server.h"
 
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For texture_streaming.
+
+#include <type_traits>
 
 void Material::set_next_pass(const Ref<Material> &p_pass) {
 	for (Ref<Material> pass_child = p_pass; pass_child.is_valid(); pass_child = pass_child->get_next_pass()) {
@@ -3316,6 +3319,89 @@ float BaseMaterial3D::get_stencil_effect_outline_thickness() const {
 RID BaseMaterial3D::get_shader_rid() const {
 	const_cast<BaseMaterial3D *>(this)->_update_shader();
 	return shader_rid;
+}
+
+// MaterialKey uses compiler-specific bitfields. Store the individual modes
+// followed by the two little-endian masks, without textures or uniform values.
+static constexpr uint8_t PIPELINE_MATERIAL_VERSION = 1;
+static constexpr int PIPELINE_MATERIAL_MODE_BYTES = 25;
+
+PackedByteArray BaseMaterial3D::get_pipeline_shader_description() const {
+	if (get_script_instance() || get_class_name() != (orm ? SNAME("ORMMaterial3D") : SNAME("StandardMaterial3D"))) {
+		return {};
+	}
+	const MaterialKey key = _compute_key();
+	const uint8_t modes[] = {
+		PIPELINE_MATERIAL_VERSION, uint8_t(key.orm),
+		uint8_t(key.texture_filter), uint8_t(key.detail_uv), uint8_t(key.transparency), uint8_t(key.alpha_antialiasing_mode),
+		uint8_t(key.shading_mode), uint8_t(key.blend_mode), uint8_t(key.depth_draw_mode), uint8_t(key.depth_test),
+		uint8_t(key.cull_mode), uint8_t(key.diffuse_mode), uint8_t(key.specular_mode), uint8_t(key.billboard_mode),
+		uint8_t(key.detail_blend_mode), uint8_t(key.roughness_channel), uint8_t(key.emission_op), uint8_t(key.distance_fade),
+		uint8_t(key.stencil_mode), uint8_t(key.stencil_flags), uint8_t(key.stencil_compare), uint8_t(key.stencil_reference),
+		uint8_t(key.deep_parallax), uint8_t(key.grow), uint8_t(key.proximity_fade),
+	};
+	static_assert(sizeof(modes) == PIPELINE_MATERIAL_MODE_BYTES);
+	PackedByteArray data;
+	data.resize(sizeof(modes) + 8);
+	uint8_t *dst = data.ptrw();
+	memcpy(dst, modes, sizeof(modes));
+	encode_uint32(key.feature_mask, dst + sizeof(modes));
+	encode_uint32(key.flags, dst + sizeof(modes) + 4);
+	return data;
+}
+
+Ref<BaseMaterial3D> BaseMaterial3D::from_pipeline_shader_description(const PackedByteArray &p_data) {
+	if (p_data.size() != PIPELINE_MATERIAL_MODE_BYTES + 8 || p_data[0] != PIPELINE_MATERIAL_VERSION || p_data[1] > 1) {
+		return {};
+	}
+	const uint32_t feature_mask = decode_uint32(p_data.ptr() + PIPELINE_MATERIAL_MODE_BYTES);
+	const uint32_t flag_mask = decode_uint32(p_data.ptr() + PIPELINE_MATERIAL_MODE_BYTES + 4);
+	if ((uint64_t(feature_mask) >> FEATURE_MAX) || (uint64_t(flag_mask) >> FLAG_MAX)) {
+		return {};
+	}
+
+	// A shader-only owner shares shader_map with the eventual scene material.
+	// The inventory already visits each next pass, including stencil effects.
+	Ref<BaseMaterial3D> material;
+	if (p_data[1]) {
+		material = memnew(ORMMaterial3D);
+	} else {
+		material = memnew(StandardMaterial3D);
+	}
+	const uint8_t *src = p_data.ptr() + 2;
+	const auto read_mode = [&src](auto &r_mode, int p_max) {
+		const uint8_t mode = *src++;
+		if (mode >= p_max) {
+			return false;
+		}
+		r_mode = static_cast<std::decay_t<decltype(r_mode)>>(mode);
+		return true;
+	};
+	if (!read_mode(material->texture_filter, TEXTURE_FILTER_MAX) || !read_mode(material->detail_uv, DETAIL_UV_MAX) ||
+			!read_mode(material->transparency, TRANSPARENCY_MAX) || !read_mode(material->alpha_antialiasing_mode, ALPHA_ANTIALIASING_MAX) ||
+			!read_mode(material->shading_mode, SHADING_MODE_MAX) || !read_mode(material->blend_mode, BLEND_MODE_MAX) ||
+			!read_mode(material->depth_draw_mode, DEPTH_DRAW_MAX) || !read_mode(material->depth_test, DEPTH_TEST_MAX) ||
+			!read_mode(material->cull_mode, CULL_MAX) || !read_mode(material->diffuse_mode, DIFFUSE_MAX) ||
+			!read_mode(material->specular_mode, SPECULAR_MAX) || !read_mode(material->billboard_mode, BILLBOARD_MAX) ||
+			!read_mode(material->detail_blend_mode, BLEND_MODE_MAX) || !read_mode(material->roughness_texture_channel, TEXTURE_CHANNEL_MAX) ||
+			!read_mode(material->emission_op, EMISSION_OP_MAX) || !read_mode(material->distance_fade, DISTANCE_FADE_MAX) ||
+			!read_mode(material->stencil_mode, STENCIL_MODE_MAX) || !read_mode(material->stencil_flags, 1 << STENCIL_FLAG_NUM_BITS) ||
+			!read_mode(material->stencil_compare, STENCIL_COMPARE_MAX) || !read_mode(material->stencil_reference, 256) ||
+			!read_mode(material->deep_parallax, 2) || !read_mode(material->grow_enabled, 2) || !read_mode(material->proximity_fade_enabled, 2)) {
+		return {};
+	}
+	for (int i = 0; i < FEATURE_MAX; i++) {
+		material->features[i] = (feature_mask & (1U << i)) != 0;
+	}
+	for (int i = 0; i < FLAG_MAX; i++) {
+		material->flags[i] = (flag_mask & (1U << i)) != 0;
+	}
+	// Recompute the key to reject noncanonical combinations, e.g. a feature
+	// that is ignored by the selected shading mode.
+	if (material->get_pipeline_shader_description() != p_data) {
+		return {};
+	}
+	return material;
 }
 
 Shader::Mode BaseMaterial3D::get_shader_mode() const {

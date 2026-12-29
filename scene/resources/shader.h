@@ -53,6 +53,12 @@ public:
 	};
 
 private:
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	friend class ScenePipelinePreload;
+	// A prepared RID belongs to this resource alone once claimed. Keep the
+	// original owner alive also during a concurrent preload submission.
+	mutable Ref<Shader> preload_owner;
+#endif
 	mutable RID shader_rid;
 	mutable String preprocessed_code;
 	// Same source preprocessed with `RT=1`; consumed by ray-tracing pipelines.
