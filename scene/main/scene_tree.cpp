@@ -48,6 +48,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "scene/gui/control.h"
 #include "scene/main/multiplayer_api.h"
 #include "scene/main/node.h"
+#include "scene/main/scene_pipeline_preload.h"
 #include "scene/main/viewport.h"
 #include "scene/main/window.h"
 #include "scene/resources/environment.h"
@@ -588,6 +589,18 @@ void SceneTree::initialize() {
 	GodotProfileZone("SceneTree::initialize");
 	ERR_FAIL_NULL(root);
 	MainLoop::initialize();
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (!Engine::get_singleton()->is_editor_hint() && RenderingServer::get_singleton()->get_rendering_device()) {
+		const Variant inventory = ProjectSettings::get_singleton()->get_setting("rendering/pipeline_compilation/_scene_inventory");
+		if (inventory.get_type() == Variant::DICTIONARY && !Dictionary(inventory).is_empty()) {
+			pipeline_preload = memnew(ScenePipelinePreload(inventory));
+			const PackedStringArray startup = GLOBAL_GET("rendering/pipeline_compilation/startup_groups");
+			for (const String &group : startup) {
+				pipeline_preload->request_group(group);
+			}
+		}
+	}
+#endif
 	root->_set_tree(this);
 }
 
@@ -734,6 +747,11 @@ void SceneTree::iteration_end() {
 }
 
 bool SceneTree::process(double p_time) {
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (pipeline_preload) {
+		pipeline_preload->update(RenderingServer::get_singleton());
+	}
+#endif
 	// First pass of scene tree fixed timestep interpolation.
 	if (get_scene_tree_fti().is_enabled()) {
 		NodeTimingStageScope stage_scope(this, false, NODE_TIMING_STAGE_TRANSFORMS);
@@ -937,6 +955,12 @@ void SceneTree::process_tweens(double p_delta, bool p_physics) {
 }
 
 void SceneTree::finalize() {
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (pipeline_preload) {
+		memdelete(pipeline_preload);
+		pipeline_preload = nullptr;
+	}
+#endif
 	_flush_delete_queue();
 
 	_flush_ugc();
@@ -1977,6 +2001,25 @@ void SceneTree::remove_tween(const Ref<Tween> &p_tween) {
 	}
 }
 
+bool SceneTree::preload_pipeline_group(const String &p_group) {
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), false, "Pipeline preload groups can only be requested on the main thread.");
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	return pipeline_preload && pipeline_preload->request_group(p_group);
+#else
+	return false;
+#endif
+}
+
+Dictionary SceneTree::get_pipeline_preload_status() const {
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), Dictionary(), "Pipeline preload status can only be read on the main thread.");
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (pipeline_preload) {
+		return pipeline_preload->get_status(RenderingServer::get_singleton());
+	}
+#endif
+	return Dictionary();
+}
+
 TypedArray<Tween> SceneTree::get_processed_tweens() {
 	_THREAD_SAFE_METHOD_
 	TypedArray<Tween> ret;
@@ -2108,6 +2151,8 @@ void SceneTree::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("create_timer", "time_sec", "process_always", "process_in_physics", "ignore_time_scale"), &SceneTree::create_timer, DEFVAL(true), DEFVAL(false), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("create_tween"), &SceneTree::create_tween);
 	ClassDB::bind_method(D_METHOD("get_processed_tweens"), &SceneTree::get_processed_tweens);
+	ClassDB::bind_method(D_METHOD("get_pipeline_preload_status"), &SceneTree::get_pipeline_preload_status);
+	ClassDB::bind_method(D_METHOD("preload_pipeline_group", "group"), &SceneTree::preload_pipeline_group);
 
 	ClassDB::bind_method(D_METHOD("get_node_count"), &SceneTree::get_node_count);
 	ClassDB::bind_method(D_METHOD("get_frame"), &SceneTree::get_frame);
@@ -2253,6 +2298,10 @@ SceneTree::SceneTree() {
 	gui_theme_bus = GLOBAL_GET("audio/buses/gui_theme_bus");
 
 	GLOBAL_DEF("debug/shapes/collision/draw_2d_outlines", true);
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	GLOBAL_DEF("rendering/pipeline_compilation/scene_groups", Dictionary());
+	GLOBAL_DEF("rendering/pipeline_compilation/startup_groups", PackedStringArray());
+#endif
 
 	process_group_call_queue_allocator = memnew(CallQueue::Allocator(64));
 	Math::randomize();

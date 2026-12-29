@@ -1553,6 +1553,12 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 	EditorExportPlatform::SaveFileInfo save_info;
 	save_info.file_count = paths.size();
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	// The preload list is an intersection with the actual export. It never
+	// adds scenes or their dependencies to a preset that excludes them.
+	const Dictionary pipeline_groups = get_project_setting(p_preset, "rendering/pipeline_compilation/scene_groups");
+	HashMap<String, String> exported_scenes;
+#endif
 	// We initialize index to -1 to allow us to increment the index at the beginning of the loop instead.
 	save_info.file_index = save_info.file_count > 0 ? -1 : 0;
 
@@ -1745,6 +1751,22 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				}
 			}
 
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+			if (!pipeline_groups.is_empty() && type == "PackedScene") {
+				// A feature-dependent remap can select a different scene on the
+				// player. Only inspect an unambiguous imported output.
+				bool multiple = false;
+				for (const String &key : config->get_section_keys("remap")) {
+					if (key.begins_with("path.")) {
+						multiple = true;
+						break;
+					}
+				}
+				if (!multiple && config->has_section_key("remap", "path")) {
+					exported_scenes.insert(path, config->get_value("remap", "path"));
+				}
+			}
+#endif
 		} else {
 			// Just store it as it comes.
 
@@ -1768,6 +1790,11 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			if (err != OK) {
 				return err;
 			}
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+			if (!pipeline_groups.is_empty() && type == "PackedScene") {
+				exported_scenes.insert(path, export_path);
+			}
+#endif
 		}
 	}
 
@@ -1890,6 +1917,95 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	String config_file = "project.binary";
 	String engine_cfb = EditorPaths::get_singleton()->get_temp_dir().path_join("tmp" + config_file);
 	ProjectSettings::CustomMap custom_map = get_custom_project_settings(p_preset);
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (!pipeline_groups.is_empty()) {
+		Dictionary unavailable;
+		unavailable["version"] = 2;
+		unavailable["shaders"] = Array();
+		unavailable["surfaces"] = PackedInt64Array();
+		unavailable["unsupported_materials"] = 0;
+		unavailable["uninspected_scenes"] = 0;
+		unavailable["unavailable_scenes"] = 1;
+		// The child may precede or follow the parent in the pack. Inspect only
+		// reachable outputs, once per export, including customization cache hits.
+		HashMap<String, Dictionary> descriptions;
+		HashMap<String, PackedStringArray> instances;
+		SceneState::PipelinePreloadDiagnostics diagnostics;
+		const bool allow_embedded_shader_source = !p_preset->get_enc_pck();
+		Dictionary catalog;
+		for (const KeyValue<Variant, Variant> &group : pipeline_groups) {
+			if (group.key.get_type() != Variant::STRING) {
+				add_message(EXPORT_MESSAGE_WARNING, TTR("Pipeline Compilation"), TTR("Group names in rendering/pipeline_compilation/scene_groups must be strings."));
+				continue;
+			}
+			const bool valid_list = group.value.get_type() == Variant::PACKED_STRING_ARRAY || group.value.get_type() == Variant::ARRAY;
+			const Array scenes = valid_list ? Array(group.value) : Array();
+			bool invalid_config = !valid_list;
+			HashSet<String> seen;
+			LocalVector<String> queue;
+			Array entries;
+			for (const Variant &value : scenes) {
+				if (value.get_type() != Variant::STRING) {
+					invalid_config = true;
+					continue;
+				}
+				queue.push_back(value);
+			}
+			for (uint32_t i = 0; i < queue.size(); i++) {
+				const String scene = queue[i];
+				if (seen.has(scene)) {
+					continue;
+				}
+				seen.insert(scene);
+				if (!descriptions.has(scene)) {
+					const String *output = exported_scenes.getptr(scene);
+					if (output && !output->is_empty()) {
+						Ref<PackedScene> packed = ResourceLoader::load(*output, "PackedScene", ResourceLoader::CACHE_MODE_IGNORE);
+						if (packed.is_valid()) {
+							descriptions.insert(scene, packed->get_state()->get_pipeline_preload_data(instances[scene], exported_scenes, scene, allow_embedded_shader_source, diagnostics));
+						}
+					}
+				}
+				if (!descriptions.has(scene)) {
+					// Record the failure once per path, even if several groups use it.
+					String warning;
+					if (!scene.is_resource_file() || scene.simplify_path() != scene || !FileAccess::exists(scene)) {
+						warning = vformat(TTR("Scene path \"%s\" in rendering/pipeline_compilation/scene_groups is invalid or does not exist."), scene);
+					} else if (ResourceLoader::get_resource_type(scene) != "PackedScene") {
+						warning = vformat(TTR("Resource \"%s\" in rendering/pipeline_compilation/scene_groups is not a PackedScene."), scene);
+					} else if (!paths.has(scene)) {
+						warning = vformat(TTR("Scene \"%s\" in rendering/pipeline_compilation/scene_groups is excluded by this export preset."), scene);
+					} else {
+						warning = vformat(TTR("Could not inspect exported scene \"%s\" in rendering/pipeline_compilation/scene_groups."), scene);
+					}
+					add_message(EXPORT_MESSAGE_WARNING, TTR("Pipeline Compilation"), warning);
+					descriptions[scene] = unavailable;
+				}
+				entries.push_back(descriptions[scene]);
+				if (const PackedStringArray *children = instances.getptr(scene)) {
+					for (const String &child : *children) {
+						queue.push_back(child);
+					}
+				}
+			}
+			if (invalid_config) {
+				add_message(EXPORT_MESSAGE_WARNING, TTR("Pipeline Compilation"), vformat(TTR("Group \"%s\" in rendering/pipeline_compilation/scene_groups must contain an array of scene paths."), group.key));
+				entries.push_back(unavailable);
+			}
+			catalog[group.key] = entries;
+		}
+		for (const String &issue : diagnostics.omissions) {
+			add_message(EXPORT_MESSAGE_INFO, TTR("Pipeline Compilation"), issue);
+		}
+		if (diagnostics.truncated) {
+			add_message(EXPORT_MESSAGE_INFO, TTR("Pipeline Compilation"), TTR("Additional pipeline coverage diagnostics were omitted."));
+		}
+		if (!diagnostics.first_encrypted_shader.is_empty()) {
+			add_message(EXPORT_MESSAGE_WARNING, TTR("Pipeline Compilation"), vformat(TTR("Pipeline groups have partial coverage. Pack encryption is enabled, so embedded shader sources were omitted from project.binary. First occurrence at %s."), diagnostics.first_encrypted_shader));
+		}
+		custom_map["rendering/pipeline_compilation/_scene_inventory"] = catalog;
+	}
+#endif
 	ProjectSettings::get_singleton()->save_custom(engine_cfb, custom_map, custom_list);
 	Vector<uint8_t> data = FileAccess::get_file_as_bytes(engine_cfb);
 	DirAccess::remove_file_or_error(engine_cfb);

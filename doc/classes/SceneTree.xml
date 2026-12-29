@@ -149,6 +149,16 @@
 				Returns an [Array] containing all nodes inside this tree, that have been added to the given [param group], in scene hierarchy order.
 			</description>
 		</method>
+		<method name="get_pipeline_preload_status" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns a snapshot of graphics pipeline preparation for each group in [member ProjectSettings.rendering/pipeline_compilation/scene_groups]. Call on the main thread. Returns an empty dictionary if the export has no supported groups. Reading this information is optional and never starts or waits for compilation.
+				Each key is a group name. Its value is a dictionary with [code]requested[/code], [code]generation[/code], [code]layouts_total[/code], [code]layouts_processed[/code], [code]layouts_skipped[/code], [code]pipelines_total[/code], [code]pipelines_created[/code], [code]pipelines_failed[/code], [code]pipelines_cancelled[/code], [code]finished[/code] and [code]ready[/code]. Before a group is requested, [code]requested[/code], [code]finished[/code] and [code]ready[/code] are all [code]false[/code].
+				[code]coverage_complete[/code] is false if the exporter found unsupported materials ([code]unsupported_materials[/code]), content it could not inspect such as placeholders and unresolved inherited nodes ([code]uninspected_scenes[/code]), or missing or excluded paths ([code]unavailable_scenes[/code]). The supported parts of a partial group can still be prepared.
+				The number of pipelines can grow until all layouts are processed. When rendering requirements change, [code]generation[/code] changes and counters restart. Both [code]finished[/code] and [code]ready[/code] apply only to the reported generation. A loading screen should check [code]finished[/code] for every requested group and recheck the generation after changing scenes or graphics settings.
+				[code]finished[/code] includes failure or partial coverage. [code]ready[/code] additionally requires complete export coverage, successful creation of all requested pipelines and no skipped layouts. These flags cover only the selected graphics pipelines. A scene can still require other resources, first-use specializations, compute pipelines, ray tracing hit groups and upscaler initialization.
+			</description>
+		</method>
 		<method name="get_processed_tweens">
 			<return type="Tween[]" />
 			<description>
@@ -197,6 +207,14 @@
 			<param index="0" name="obj" type="Object" />
 			<description>
 				Queues the given [param obj] to be deleted, calling its [method Object.free] at the end of the current frame. This method is similar to [method Node.queue_free].
+			</description>
+		</method>
+		<method name="preload_pipeline_group">
+			<return type="bool" />
+			<param index="0" name="group" type="String" />
+			<description>
+				Queues the graphics pipeline group named [param group] for background preparation. Returns [code]true[/code] if the group exists, including if it was already requested. Returns [code]false[/code] if it is unavailable. Call this method on the main thread.
+				Groups come from [member ProjectSettings.rendering/pipeline_compilation/scene_groups]. Groups in [member ProjectSettings.rendering/pipeline_compilation/startup_groups] are queued automatically. Use [method get_pipeline_preload_status] to check progress. The request does not switch scenes, pause the game or display a loading screen.
 			</description>
 		</method>
 		<method name="quit">

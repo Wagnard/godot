@@ -49,6 +49,7 @@ class Material;
 class MultiplayerAPI;
 class Node;
 class PackedScene;
+class ScenePipelinePreload;
 class Tween;
 class Viewport;
 class Window;
@@ -136,6 +137,9 @@ public:
 
 private:
 	CallQueue::Allocator *process_group_call_queue_allocator = nullptr;
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	ScenePipelinePreload *pipeline_preload = nullptr;
+#endif
 
 	struct ProcessGroup {
 		CallQueue call_queue;
@@ -494,6 +498,8 @@ public:
 	RequiredResult<Tween> create_tween();
 	void remove_tween(const Ref<Tween> &p_tween);
 	TypedArray<Tween> get_processed_tweens();
+	Dictionary get_pipeline_preload_status() const;
+	bool preload_pipeline_group(const String &p_group);
 
 	void play_theme_sound(const Ref<AudioStream> &p_stream);
 
