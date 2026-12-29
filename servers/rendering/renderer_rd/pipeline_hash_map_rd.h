@@ -43,6 +43,7 @@
 #include "servers/rendering/rendering_compilation_pool.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
+#include "servers/rendering/rendering_server_types.h"
 
 #define PRINT_PIPELINE_COMPILATION_KEYS 0
 
@@ -77,6 +78,27 @@ private:
 	ConditionVariable compilations_condition; // With local_mutex: running_compilations or unfinished_tasks shrank.
 	BinaryMutex local_mutex;
 
+	// Under local_mutex. Only preloads add observers. A batch owns no shader, map or worker task.
+	using PreloadObservers = LocalVector<Ref<RenderingServerTypes::PipelinePreload>>;
+	HashMap<uint32_t, PreloadObservers> preload_observers;
+
+	// The creation callback returns void and can fail without publishing anything.
+	// Hold the queue lock across both lookups so a concurrent transfer into hash_map
+	// cannot hide a result. _add_new_pipelines_to_map() drops both locks before taking local_mutex.
+	bool _pipeline_published(uint32_t p_hash) {
+		MutexLock queue_lock(compiled_queue_mutex);
+		RID pipeline;
+		if (_find_pipeline(p_hash, pipeline)) {
+			return pipeline.is_valid();
+		}
+		for (uint32_t i = compiled_queue.size(); i > 0; i--) {
+			if (compiled_queue[i - 1].first == p_hash) {
+				return compiled_queue[i - 1].second.is_valid();
+			}
+		}
+		return false;
+	}
+
 	void _compile_task(Key p_key) {
 		const uint32_t key_hash = p_key.hash();
 		bool compile = false;
@@ -105,6 +127,16 @@ private:
 
 		MutexLock local_lock(local_mutex);
 		running_compilations.erase(p_key_hash);
+		if (unlikely(!preload_observers.is_empty())) {
+			PreloadObservers *observers = preload_observers.getptr(p_key_hash);
+			if (observers) {
+				const bool published = _pipeline_published(p_key_hash);
+				for (const Ref<RenderingServerTypes::PipelinePreload> &batch : *observers) {
+					batch->finish_pipeline(published);
+				}
+				preload_observers.erase(p_key_hash);
+			}
+		}
 		compilations_condition.notify_all();
 	}
 
@@ -243,6 +275,16 @@ private:
 	void _begin_invalidation() {
 		MutexLock local_lock(local_mutex);
 		invalidations++;
+		// Both queued and running results will be discarded. Detach before cancellation
+		// or an inline takeover can finish, including when the shader is being destroyed.
+		if (!preload_observers.is_empty()) {
+			for (const KeyValue<uint32_t, PreloadObservers> &entry : preload_observers) {
+				for (const Ref<RenderingServerTypes::PipelinePreload> &batch : entry.value) {
+					batch->cancel_pipeline();
+				}
+			}
+			preload_observers.clear();
+		}
 	}
 
 	void _end_invalidation() {
@@ -270,6 +312,22 @@ public:
 		Invalidation(const Invalidation &) = delete;
 		Invalidation &operator=(const Invalidation &) = delete;
 	};
+
+	// Called on the render thread after compile_pipeline(), including cache hits and
+	// requests made earlier by another source. Never run or wait for a task here.
+	void observe_preload(RID p_version, uint32_t p_hash, const Ref<RenderingServerTypes::PipelinePreload> &p_batch) {
+		if (!p_batch->register_pipeline(p_version, p_hash)) {
+			return;
+		}
+		MutexLock local_lock(local_mutex);
+		if (invalidations > 0 || !compilation_set.has(p_hash)) {
+			p_batch->cancel_pipeline();
+		} else if (started_compilations.has(p_hash) && !running_compilations.has(p_hash)) {
+			p_batch->finish_pipeline(_pipeline_published(p_hash));
+		} else {
+			preload_observers[p_hash].push_back(p_batch);
+		}
+	}
 
 	void add_compiled_pipeline(uint32_t p_hash, RID p_pipeline) {
 		compiled_queue_mutex.lock();

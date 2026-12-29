@@ -1322,6 +1322,7 @@ protected:
 		SceneShaderForwardClustered::ShaderData *shader = nullptr;
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
 		bool instanced = false;
+		bool particles = false;
 		bool uses_opaque = false;
 		bool uses_transparent = false;
 		bool uses_depth = false;
@@ -1379,6 +1380,10 @@ protected:
 	SafeNumeric<uint32_t> global_pipeline_data_published;
 
 	typedef Pair<SceneShaderForwardClustered::ShaderData *, SceneShaderForwardClustered::ShaderData::PipelineKey> ShaderPipelinePair;
+	struct PipelineBatch {
+		Vector<ShaderPipelinePair> entries;
+		bool preload_group = false;
+	};
 
 	void _update_global_pipeline_data_requirements_from_project();
 	void _update_global_pipeline_data_requirements_from_light_storage();
@@ -1386,9 +1391,10 @@ protected:
 	void _geometry_instance_add_surface_with_material_chain(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, SceneShaderForwardClustered::MaterialData *p_material, RID p_mat_src, RID p_mesh, bool p_rt_base_pass);
 	void _geometry_instance_add_surface(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, RID p_material, RID p_mesh);
 	void _geometry_instance_update(RenderGeometryInstance *p_geometry_instance);
-	void _mesh_compile_pipeline_for_surface(SceneShaderForwardClustered::ShaderData *p_shader, uint64_t p_surface_format, bool p_ubershader, bool p_instanced_surface, RSE::PipelineSource p_source, SceneShaderForwardClustered::ShaderData::PipelineKey &r_pipeline_key, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr);
+	PreloadResult _submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record = true);
+	void _mesh_compile_pipeline_for_surface(SceneShaderForwardClustered::ShaderData *p_shader, uint64_t p_surface_format, bool p_ubershader, bool p_instanced_surface, RSE::PipelineSource p_source, SceneShaderForwardClustered::ShaderData::PipelineKey &r_pipeline_key, PipelineBatch *r_pipeline_pairs = nullptr);
 	// p_record: the surface joins its shader's precompiled surfaces (false when they are compiled again from there).
-	void _mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr, bool p_record = true);
+	void _mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, PipelineBatch *r_pipeline_pairs = nullptr, bool p_record = true);
 	// The on-demand advanced groups (SceneShaderForwardClustered::AdvancedFeature) a surface's precompiled pipelines need.
 	void _request_advanced_groups_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global);
 	// The material pass' on-demand group for every material of a filled list (the bakes).

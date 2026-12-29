@@ -2265,6 +2265,16 @@ MaterialStorage::ShaderData *MaterialStorage::_material_begin_shader_data_use(RI
 	return material->shader->data;
 }
 
+MaterialStorage::ShaderData *MaterialStorage::_begin_shader_data_use(RID p_shader, ShaderType p_shader_type) {
+	MutexLock lock(shader_data_users_mutex);
+	const Shader *shader = shader_owner.get_or_null(p_shader);
+	if (shader == nullptr || shader->data == nullptr || shader->type != p_shader_type) {
+		return nullptr;
+	}
+	shader->data->users++;
+	return shader->data;
+}
+
 void MaterialStorage::_end_shader_data_use(ShaderData *p_data) {
 	MutexLock lock(shader_data_users_mutex);
 	p_data->users--; // Never freed here: what it holds is freed in the render thread only.
@@ -2304,6 +2314,14 @@ void MaterialStorage::free_released_shader_data() {
 
 MaterialStorage::ShaderData *MaterialStorage::ShaderDataUsers::add(RID p_material, ShaderType p_shader_type) {
 	ShaderData *data = MaterialStorage::get_singleton()->_material_begin_shader_data_use(p_material, p_shader_type);
+	if (data != nullptr) {
+		used.push_back(data);
+	}
+	return data;
+}
+
+MaterialStorage::ShaderData *MaterialStorage::ShaderDataUsers::add_shader(RID p_shader, ShaderType p_shader_type) {
+	ShaderData *data = MaterialStorage::get_singleton()->_begin_shader_data_use(p_shader, p_shader_type);
 	if (data != nullptr) {
 		used.push_back(data);
 	}

@@ -61,6 +61,11 @@ class RendererSceneRenderRD : public RendererSceneRender, public RenderingShader
 	friend RendererRD::GI;
 
 protected:
+	enum class PreloadResult {
+		RETRY,
+		SKIPPED,
+		SUBMITTED,
+	};
 	const RendererViewport::Viewport *_get_pipeline_window() const;
 	RD::TextureSamples _get_pipeline_texture_samples(const RendererViewport::Viewport *p_window);
 

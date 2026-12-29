@@ -7798,7 +7798,7 @@ bool RenderForwardClustered::_rr_transparency_layer_shader(const SceneShaderForw
 			p_shader->blend_mode == RendererRD::MaterialStorage::ShaderData::BLEND_MODE_ADD;
 }
 
-void RenderForwardClustered::_mesh_compile_pipeline_for_surface(SceneShaderForwardClustered::ShaderData *p_shader, uint64_t p_surface_format, bool p_ubershader, bool p_instanced_surface, RSE::PipelineSource p_source, SceneShaderForwardClustered::ShaderData::PipelineKey &r_pipeline_key, Vector<ShaderPipelinePair> *r_pipeline_pairs) {
+void RenderForwardClustered::_mesh_compile_pipeline_for_surface(SceneShaderForwardClustered::ShaderData *p_shader, uint64_t p_surface_format, bool p_ubershader, bool p_instanced_surface, RSE::PipelineSource p_source, SceneShaderForwardClustered::ShaderData::PipelineKey &r_pipeline_key, PipelineBatch *r_pipeline_pairs) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t input_mask = p_shader->get_vertex_input_mask(r_pipeline_key.version, r_pipeline_key.color_pass_flags, p_ubershader);
 	bool pipeline_motion_vectors = r_pipeline_key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS;
@@ -7806,10 +7806,12 @@ void RenderForwardClustered::_mesh_compile_pipeline_for_surface(SceneShaderForwa
 	r_pipeline_key.vertex_format_id = mesh_storage->mesh_surface_format_get_vertex_format(p_surface_format, input_mask, p_instanced_surface, pipeline_motion_vectors, emulate_point_size);
 	r_pipeline_key.ubershader = p_ubershader;
 
-	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, p_ubershader);
+	// Only speculative groups yield to normal requests. A draw can still take over a queued task.
+	const bool high_priority = p_ubershader && !(r_pipeline_pairs && r_pipeline_pairs->preload_group);
+	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, high_priority);
 
 	if (r_pipeline_pairs != nullptr) {
-		r_pipeline_pairs->push_back({ p_shader, r_pipeline_key });
+		r_pipeline_pairs->entries.push_back({ p_shader, r_pipeline_key });
 	}
 }
 
@@ -7835,7 +7837,7 @@ void RenderForwardClustered::_request_material_pass_groups(RenderListType p_rend
 	}
 }
 
-void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, Vector<ShaderPipelinePair> *r_pipeline_pairs, bool p_record) {
+void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, PipelineBatch *r_pipeline_pairs, bool p_record) {
 	if (p_record) {
 		const SceneShaderForwardClustered::ShaderData::PrecompiledSurface precompiled = _precompiled_surface_from_data(p_surface);
 		MutexLock lock(p_surface.shader->precompiled_surfaces_mutex);
@@ -8615,6 +8617,46 @@ uint32_t RenderForwardClustered::geometry_instance_get_pair_mask() {
 	return (1 << RSE::INSTANCE_VOXEL_GI);
 }
 
+RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record) {
+	SceneShaderForwardClustered::ShaderData *shader = p_surface.shader;
+	SceneShaderForwardClustered::ShaderData *shader_shadow = p_surface.shader_shadow;
+	if (p_hint && (shader->version.is_null() || !shader_shadow || shader_shadow->version.is_null())) {
+		return PreloadResult::SKIPPED;
+	}
+	p_surface.uses_opaque = !shader->uses_alpha_pass() || (material_alpha_antialiasing != MATERIAL_ALPHA_ANTIALIASING_ALWAYS && shader->uses_alpha_pass_for_alpha_antialiasing_only());
+	p_surface.uses_transparent = shader->uses_alpha_pass();
+	p_surface.uses_depth = p_surface.uses_opaque || (p_surface.uses_transparent && shader->uses_depth_in_alpha_pass());
+	// Particle draw meshes do not receive a baked lightmap from their UV2 layout.
+	p_surface.can_use_lightmap = !p_surface.particles && (p_surface.surface_format & RSE::ARRAY_FORMAT_TEX_UV2);
+	// Match the particle cards in _geometry_instance_add_surface_with_material().
+	bool rt_alpha = false;
+	{
+		MutexLock rt_lock(shader->rt_mutex);
+		rt_alpha = rt_uses_alpha_pass(shader);
+	}
+	p_surface.pt_rasterized = (p_surface.particles || shader->pathtracing_rasterized) && !rt_alpha;
+	p_surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
+	p_surface.pt_transparent = rt_alpha || p_surface.pt_rasterized;
+	if (p_surface.pt_transparent || (raster_rt_shadows_enabled && p_surface.uses_transparent && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT)) {
+		shader->request_rt_shadows_groups(); // As _geometry_instance_add_surface_with_material() will.
+	}
+	if (p_hint) {
+		_request_advanced_groups_for_surface(p_surface, p_global);
+		// Read validity while polling the groups. A separate is_valid() could wait on a newly requested group.
+		bool valid = false;
+		bool shadow_valid = shader_shadow == shader;
+		if (!scene_shader.shader.version_is_compiled(shader->version, &valid) ||
+				(shader_shadow != shader && !scene_shader.shader.version_is_compiled(shader_shadow->version, &shadow_valid))) {
+			return PreloadResult::RETRY;
+		}
+		if (!valid || !shadow_valid) {
+			return PreloadResult::SKIPPED;
+		}
+	}
+	_mesh_compile_pipelines_for_surface(p_surface, p_global, RSE::PIPELINE_SOURCE_MESH, r_pipeline_pairs, p_record);
+	return PreloadResult::SUBMITTED;
+}
+
 void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
@@ -8622,7 +8664,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
 	GlobalPipelineData global_pipeline_data = {};
 	global_pipeline_data.key = global_pipeline_data_published.get();
-	Vector<ShaderPipelinePair> pipeline_pairs;
+	PipelineBatch pipeline_pairs;
 	RendererRD::MaterialStorage::ShaderDataUsers shader_users; // Keeps the shaders through the wait at the end.
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
@@ -8662,29 +8704,12 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.shader = shader;
 		surface.shader_shadow = shader_shadow;
 		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
-		surface.uses_opaque = !shader->uses_alpha_pass() || (material_alpha_antialiasing != MATERIAL_ALPHA_ANTIALIASING_ALWAYS && shader->uses_alpha_pass_for_alpha_antialiasing_only());
-		surface.uses_transparent = shader->uses_alpha_pass();
-		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && shader->uses_depth_in_alpha_pass());
-		surface.can_use_lightmap = mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_TEX_UV2;
-		// As _geometry_instance_add_surface_with_material() classifies the surface for the path tracer, from its material
-		// alone (an instance's own pathtracing_rasterized is known only with the instance).
-		bool rt_alpha = false;
-		{
-			MutexLock rt_lock(shader->rt_mutex);
-			rt_alpha = rt_uses_alpha_pass(shader);
-		}
-		surface.pt_rasterized = shader->pathtracing_rasterized && !rt_alpha;
-		surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
-		surface.pt_transparent = rt_alpha || surface.pt_rasterized;
-		if (surface.pt_transparent || (raster_rt_shadows_enabled && surface.uses_transparent && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT)) {
-			shader->request_rt_shadows_groups(); // As _geometry_instance_add_surface_with_material() will.
-		}
-		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);
+		_submit_mesh_surface(surface, global_pipeline_data, false, p_background_compilation ? nullptr : &pipeline_pairs);
 	}
 
 	// Wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.
-	if (!p_background_compilation && !pipeline_pairs.is_empty()) {
-		for (ShaderPipelinePair pair : pipeline_pairs) {
+	if (!p_background_compilation && !pipeline_pairs.entries.is_empty()) {
+		for (const ShaderPipelinePair &pair : pipeline_pairs.entries) {
 			pair.first->pipeline_hash_map.wait_for_pipeline(pair.second, pair.second.hash());
 		}
 	}

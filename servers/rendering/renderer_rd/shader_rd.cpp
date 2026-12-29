@@ -991,7 +991,7 @@ bool ShaderRD::version_is_group_compiled(RID p_version, int p_group) {
 	return version->valid;
 }
 
-bool ShaderRD::version_is_compiled(RID p_version) {
+bool ShaderRD::version_is_compiled(RID p_version, bool *r_valid) {
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, true);
 
@@ -1014,6 +1014,9 @@ bool ShaderRD::version_is_compiled(RID p_version) {
 		}
 	}
 	_compile_ensure_finished(version); // All completed: does not wait.
+	if (r_valid) {
+		*r_valid = version->valid;
+	}
 	return true;
 }
 

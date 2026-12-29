@@ -37,8 +37,11 @@
 #include "core/math/transform_3d.h"
 #include "core/math/vector2.h"
 #include "core/math/vector4.h"
+#include "core/object/ref_counted.h"
 #include "core/string/ustring.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/rid.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/vector.h"
 #include "servers/rendering/rendering_server_enums.h"
 
@@ -79,6 +82,41 @@ struct ShaderNativeSourceCode {
 };
 
 /* MESH API */
+
+// One batch per group and render configuration. The render thread registers keys before
+// acknowledging their descriptions. Compilation workers only touch the result counters.
+struct PipelinePreload : public RefCounted {
+	SafeNumeric<uint32_t> pending;
+	SafeNumeric<uint32_t> skipped;
+	SafeNumeric<uint32_t> pipelines;
+	SafeNumeric<uint32_t> pending_pipelines;
+	SafeNumeric<uint32_t> published;
+	SafeNumeric<uint32_t> failed;
+	SafeNumeric<uint32_t> cancelled;
+
+	// Only accessed on the render thread. A shared shadow shader can serve many materials.
+	HashSet<Pair<RID, uint32_t>> observed;
+	bool register_pipeline(RID p_version, uint32_t p_hash) {
+		const Pair<RID, uint32_t> key(p_version, p_hash);
+		if (observed.has(key)) {
+			return false;
+		}
+		observed.insert(key);
+		pipelines.increment();
+		pending_pipelines.increment();
+		return true;
+	}
+
+	void finish_pipeline(bool p_published) {
+		(p_published ? published : failed).increment();
+		pending_pipelines.decrement();
+	}
+
+	void cancel_pipeline() {
+		cancelled.increment();
+		pending_pipelines.decrement();
+	}
+};
 
 struct SurfaceData {
 	RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;

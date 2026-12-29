@@ -47,6 +47,22 @@ namespace RendererRD {
 
 class MaterialStorage : public RendererMaterialStorage {
 public:
+	// One successful incremental submission per spatial shader. Trails can
+	// rebuild their vertex data or replace the mesh every frame without
+	// changing any pipeline inputs. Never retain a mesh or material here.
+	struct IncrementalPipelineLayout {
+		uint64_t format = 0;
+		uint64_t shadow_format = 0;
+		uint64_t generation = 0;
+		uint32_t requirements = 0;
+		uint32_t flags = 0;
+
+		bool operator==(const IncrementalPipelineLayout &p_other) const {
+			return format == p_other.format && shadow_format == p_other.shadow_format &&
+					generation == p_other.generation && requirements == p_other.requirements && flags == p_other.flags;
+		}
+	};
+
 	// Writes one regular material uniform as material uniform buffers lay it out (std140, arrays padded to 16 bytes per
 	// element): p_value if given, else the shader's default, else zero (identity for matrices, opaque black for colors).
 	static void fill_std140_uniform(const ShaderLanguage::ShaderNode::Uniform &p_uniform, const Variant *p_value, uint8_t *r_data, bool p_use_linear_color);
@@ -321,6 +337,7 @@ private:
 	Mutex shader_data_users_mutex;
 	LocalVector<ShaderData *> released_shader_data;
 	ShaderData *_material_begin_shader_data_use(RID p_material, ShaderType p_shader_type);
+	ShaderData *_begin_shader_data_use(RID p_shader, ShaderType p_shader_type);
 	void _end_shader_data_use(ShaderData *p_data);
 	void _release_shader_data(ShaderData *p_data);
 
@@ -540,6 +557,8 @@ public:
 	public:
 		// The data of the material's shader, null if it has none of that type.
 		ShaderData *add(RID p_material, ShaderType p_shader_type);
+		// Render thread only. Scene loading can request a shader before its material exists.
+		ShaderData *add_shader(RID p_shader, ShaderType p_shader_type);
 
 		ShaderDataUsers() {}
 		~ShaderDataUsers();
