@@ -30,6 +30,7 @@
 
 #include "renderer_scene_render_rd.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
@@ -1682,6 +1683,31 @@ bool RendererSceneRenderRD::free(RID p_rid) {
 
 void RendererSceneRenderRD::set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) {
 	debug_draw = p_debug_draw;
+}
+
+const RendererViewport::Viewport *RendererSceneRenderRD::_get_pipeline_window() const {
+	// In the editor the main window is the editor UI, not the game's target.
+	if (RSG::viewport && !Engine::get_singleton()->is_editor_hint()) {
+		for (const RendererViewport::Viewport *view : RSG::viewport->active_viewports) {
+			if (view->viewport_to_screen == DisplayServerEnums::MAIN_WINDOW_ID && view->view_count == 1) {
+				return view;
+			}
+		}
+	}
+	return nullptr;
+}
+
+RD::TextureSamples RendererSceneRenderRD::_get_pipeline_texture_samples(const RendererViewport::Viewport *p_window) {
+	// Use one framebuffer sample count for live surfaces, mesh loads and preloads.
+	// The first 3D draw may still be pending on a 2D loading screen.
+	if (p_window && p_window->render_buffers.is_valid()) {
+		const Ref<RenderSceneBuffersRD> buffers = p_window->render_buffers;
+		if (buffers.is_valid()) {
+			return buffers->get_texture_samples();
+		}
+	}
+	const RSE::ViewportMSAA msaa = p_window ? p_window->msaa_3d : RSE::ViewportMSAA(GLOBAL_GET_CACHED(int, "rendering/anti_aliasing/quality/msaa_3d"));
+	return RenderSceneBuffersRD::msaa_to_samples(RenderSceneBuffersRD::get_nearest_supported_msaa_3d(msaa, _render_buffers_can_be_storage()));
 }
 
 void RendererSceneRenderRD::update() {
