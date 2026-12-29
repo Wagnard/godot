@@ -36,6 +36,7 @@
 #include "core/io/resource_loader.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/message_queue.h"
 #include "core/object/script_language.h"
 #include "core/templates/local_vector.h"
 #include "core/variant/callable_bind.h"
@@ -2546,6 +2547,12 @@ SceneState::SceneState() {
 ////////////////
 
 #if !defined(_3D_DISABLED) && (defined(TOOLS_ENABLED) || defined(RD_ENABLED))
+// In a pipeline triple, -1 in the surface slot applies to the entire mesh.
+// In the material slot it starts at the mesh material's next pass instead.
+static constexpr int PIPELINE_MESH_NEXT_PASS = -1;
+// A primitive has no bulk mesh load. Include its first pass, even the default.
+static constexpr int PIPELINE_PRIMITIVE_MATERIAL = -2;
+
 bool SceneState::get_primitive_pipeline_surface(const Mesh *p_mesh, RenderingServerTypes::PipelineSurface &r_surface) {
 	if (!Object::cast_to<PrimitiveMesh>(p_mesh) || p_mesh->get_script_instance()) {
 		return false;
@@ -2612,12 +2619,208 @@ bool SceneState::is_pipeline_material(const Material *p_material) {
 }
 #endif
 
+#ifdef TOOLS_ENABLED
+PackedInt32Array SceneState::get_pipeline_surfaces() const {
+	PackedInt32Array surfaces;
+#ifndef _3D_DISABLED
+	// The mesh loader already requests the first pass of its surface materials.
+	// Reference the final scene's own variants so this never adds a resource dependency.
+	HashSet<Vector3i> seen;
+	for (const NodeData &node : nodes) {
+		if (node.type < 0 || node.type >= names.size()) {
+			continue;
+		}
+		const bool multimesh = names[node.type] == SNAME("MultiMeshInstance3D");
+		if (!multimesh && names[node.type] != SNAME("MeshInstance3D")) {
+			continue;
+		}
+		int mesh = -1;
+		int material = -1;
+		int overlay = -1;
+		for (const NodeData::Property &prop : node.properties) {
+			if ((prop.name & FLAG_PROP_NAME_MASK) >= names.size() || prop.value < 0 || prop.value >= variants.size()) {
+				continue;
+			}
+			const StringName &name = names[prop.name & FLAG_PROP_NAME_MASK];
+			if (name == (multimesh ? SNAME("multimesh") : SNAME("mesh"))) {
+				Object *resource = variants[prop.value].get_validated_object();
+				if (multimesh ? Object::cast_to<MultiMesh>(resource) != nullptr : Object::cast_to<Mesh>(resource) != nullptr) {
+					mesh = prop.value;
+				}
+			} else if (name == SNAME("material_override") && Object::cast_to<Material>(variants[prop.value].get_validated_object())) {
+				material = prop.value;
+			} else if (name == SNAME("material_overlay") && Object::cast_to<Material>(variants[prop.value].get_validated_object())) {
+				overlay = prop.value;
+			}
+		}
+		RenderingServerTypes::PipelineSurface primitive;
+		const Ref<Mesh> source = mesh >= 0 ? get_pipeline_mesh(variants[mesh], primitive) : Ref<Mesh>();
+		if (source.is_null()) {
+			continue;
+		}
+		auto add_surface = [&](int p_surface, int p_material) {
+			if (p_material >= 0 && !is_pipeline_material(Object::cast_to<Material>(variants[p_material].get_validated_object()))) {
+				return;
+			}
+			const Vector3i entry(mesh, p_surface, p_material);
+			if (!seen.has(entry)) {
+				seen.insert(entry);
+				surfaces.push_back(mesh);
+				surfaces.push_back(p_surface);
+				surfaces.push_back(p_material);
+			}
+		};
+		// The overlay is a separate material chain even with a global override.
+		if (overlay >= 0) {
+			add_surface(-1, overlay);
+		}
+		if (material >= 0) {
+			add_surface(-1, material);
+			continue;
+		}
+		HashSet<int> overridden;
+		for (const NodeData::Property &prop : node.properties) {
+			if ((prop.name & FLAG_PROP_NAME_MASK) >= names.size() || prop.value < 0 || prop.value >= variants.size()) {
+				continue;
+			}
+			const String &name = names[prop.name & FLAG_PROP_NAME_MASK].string();
+			if (!multimesh && name.begins_with("surface_material_override/") && Object::cast_to<Material>(variants[prop.value].get_validated_object())) {
+				const String index = name.trim_prefix("surface_material_override/");
+				const int64_t surface = index.to_int();
+				if (index.is_valid_int() && surface >= 0 && surface <= INT32_MAX) {
+					overridden.insert(int(surface));
+					add_surface(int(surface), prop.value);
+				}
+			}
+		}
+		const int count = primitive.format ? 1 : source->get_surface_count();
+		for (int i = 0; i < count; i++) {
+			if (overridden.has(i)) {
+				continue;
+			}
+			const Ref<Material> base = source->surface_get_material(i);
+			if (primitive.format && (base.is_null() || is_pipeline_material(base.ptr()))) {
+				add_surface(i, PIPELINE_PRIMITIVE_MATERIAL);
+			} else if (is_pipeline_material(base.ptr()) && is_pipeline_material(base->get_next_pass().ptr())) {
+				add_surface(i, PIPELINE_MESH_NEXT_PASS);
+			}
+		}
+	}
+#endif
+	return surfaces;
+}
+#endif
+
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+static void _precompile_scene_surfaces(const Array &p_values, const PackedInt32Array &p_entries) {
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (!rs || !rs->get_rendering_device()) {
+		return;
+	}
+	// Different material chains can share a shader or an entire tail.
+	HashSet<Pair<Pair<RID, RID>, int>> requested;
+	HashSet<Pair<RID, uint64_t>> primitive_requests;
+	for (int i = 0; i < p_entries.size(); i += 3) {
+		const int mesh_index = p_entries[i];
+		const int surface = p_entries[i + 1];
+		const int material_index = p_entries[i + 2];
+		if (mesh_index < 0 || mesh_index >= p_values.size() || material_index < PIPELINE_PRIMITIVE_MATERIAL || material_index >= p_values.size() || surface < -1) {
+			continue;
+		}
+		RenderingServerTypes::PipelineSurface primitive;
+		const Ref<Mesh> mesh = SceneState::get_pipeline_mesh(p_values[mesh_index], primitive);
+		if (mesh.is_null() || (primitive.format ? surface > 0 : (mesh->get_surface_count() == 0 || surface >= mesh->get_surface_count()))) {
+			continue;
+		}
+		const auto submit_primitive = [&](RID p_shader) {
+			// All supported primitives are unskinned triangles without a shadow mesh.
+			const Pair<RID, uint64_t> key(p_shader, primitive.format);
+			if (!primitive_requests.has(key)) {
+				primitive_requests.insert(key);
+				rs->mesh_precompile_surface(p_shader, primitive);
+			}
+		};
+		Ref<Material> material;
+		if (material_index < 0) {
+			if (surface < 0 || (material_index == PIPELINE_PRIMITIVE_MATERIAL) != bool(primitive.format)) {
+				continue;
+			}
+			material = mesh->surface_get_material(surface);
+			if (material_index == PIPELINE_MESH_NEXT_PASS) {
+				if (!SceneState::is_pipeline_material(material.ptr())) {
+					continue;
+				}
+				material = material->get_next_pass();
+			} else if (material.is_null()) {
+				submit_primitive(RID());
+			}
+		} else {
+			material = Object::cast_to<Material>(p_values[material_index].get_validated_object());
+		}
+		// Resolve the current chain, including changes to external resources.
+		// Asking only for the shader avoids creating a material and its uniform set.
+		const RID mesh_rid = primitive.format ? RID() : mesh->get_rid();
+		for (; SceneState::is_pipeline_material(material.ptr()); material = material->get_next_pass()) {
+			const RID shader_rid = material->get_shader_rid();
+			if (shader_rid.is_null()) {
+				break;
+			}
+			if (primitive.format) {
+				submit_primitive(shader_rid);
+				continue;
+			}
+			if (mesh_rid.is_null()) {
+				break;
+			}
+			const Pair<RID, RID> key(mesh_rid, shader_rid);
+			if (!requested.has({ key, -1 }) && !requested.has({ key, surface })) {
+				requested.insert({ key, surface });
+				rs->mesh_precompile_shader(mesh_rid, shader_rid, surface);
+			}
+		}
+	}
+}
+
+static void _queue_scene_surfaces(const Array &p_values, const PackedInt32Array &p_entries) {
+	MessageQueue::get_main_singleton()->push_callable(callable_mp_static(_precompile_scene_surfaces), p_values, p_entries);
+}
+#endif
+
 void PackedScene::_set_bundled_scene(const Dictionary &p_scene) {
 	state->set_bundled_scene(p_scene);
+#if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (Engine::get_singleton()->is_editor_hint() || !p_scene.has("pipeline_surfaces")) {
+		return;
+	}
+	const Variant &inventory = p_scene["pipeline_surfaces"];
+	if (inventory.get_type() != Variant::PACKED_INT32_ARRAY || !p_scene.has("variants") || p_scene["variants"].get_type() != Variant::ARRAY) {
+		return;
+	}
+	const PackedInt32Array entries = inventory;
+	if (entries.is_empty() || entries.size() % 3 != 0) {
+		return;
+	}
+	// The loader's local queue may still hold BaseMaterial3D::_update_shader().
+	// Forward to the main thread only after those initializers have run.
+	const Array values = p_scene["variants"];
+	if (Thread::is_main_thread()) {
+		_precompile_scene_surfaces(values, entries);
+	} else if (MessageQueue::get_singleton() != MessageQueue::get_main_singleton()) {
+		MessageQueue::get_singleton()->push_callable(callable_mp_static(_queue_scene_surfaces), values, entries);
+	} else {
+		_queue_scene_surfaces(values, entries);
+	}
+#endif
 }
 
 Dictionary PackedScene::_get_bundled_scene() const {
-	return state->get_bundled_scene();
+	Dictionary bundle = state->get_bundled_scene();
+#ifdef TOOLS_ENABLED
+	if (!pipeline_surfaces.is_empty()) {
+		bundle["pipeline_surfaces"] = pipeline_surfaces;
+	}
+#endif
+	return bundle;
 }
 
 Error PackedScene::pack(Node *p_scene) {

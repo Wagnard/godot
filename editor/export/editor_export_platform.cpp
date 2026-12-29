@@ -1126,16 +1126,27 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 			}
 		}
 
+		Ref<PackedScene> export_scene;
+		PackedInt32Array pipeline_surfaces;
 		if (modified || p_force_save) {
-			// If modified, save it again. This is also used for TSCN -> SCN conversion on export.
+			// Repacking for customization or text conversion can change the variant indices.
+			export_scene.instantiate();
+			export_scene->pack(node);
+			pipeline_surfaces = export_scene->get_state()->get_pipeline_surfaces();
+		} else if (p_path.has_extension("scn")) {
+			// Keep the original binary scene's state and attach the inventory only to an export copy.
+			pipeline_surfaces = ps->get_state()->get_pipeline_surfaces();
+			if (!pipeline_surfaces.is_empty()) {
+				export_scene = ps->duplicate();
+			}
+		}
 
-			String base_file = p_path.get_file().get_basename() + ".scn"; // use SCN for saving (binary) and repack (If conversting, TSCN PackedScene representation is inefficient, so repacking is also desired).
+		if (export_scene.is_valid()) {
+			export_scene->set_pipeline_surfaces(pipeline_surfaces);
+			String base_file = p_path.get_file().get_basename() + ".scn";
 			save_path = export_base_path.path_join("export-" + p_path.md5_text() + "-" + base_file);
 
-			Ref<PackedScene> s;
-			s.instantiate();
-			s->pack(node);
-			Error err = ResourceSaver::save(s, save_path);
+			Error err = ResourceSaver::save(export_scene, save_path);
 			ERR_FAIL_COND_V_MSG(err != OK, p_path, "Unable to save export scene file to: " + save_path);
 		}
 
@@ -1501,10 +1512,14 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		return err;
 	}
 
+	// A cache hit skips scene packing, including generation of the pipeline inventory.
+	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 3;
+	const bool convert_text_to_binary = get_project_setting(p_preset, "editor/export/convert_text_resources_to_binary");
+	custom_resources_hash = hash_murmur3_one_32(SCENE_PIPELINE_SURFACES_VERSION, custom_resources_hash);
+	custom_resources_hash = hash_murmur3_one_32(convert_text_to_binary, custom_resources_hash);
+
 	HashMap<String, FileExportCache> export_cache;
 	String export_base_path = ProjectSettings::get_singleton()->get_project_data_path().path_join("exported/") + itos(custom_resources_hash);
-
-	bool convert_text_to_binary = get_project_setting(p_preset, "editor/export/convert_text_resources_to_binary");
 
 	if (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty()) {
 		// See if we have something to open

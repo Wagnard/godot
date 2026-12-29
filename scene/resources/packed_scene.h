@@ -253,6 +253,7 @@ public:
 #endif
 
 #ifdef TOOLS_ENABLED
+	PackedInt32Array get_pipeline_surfaces() const;
 	static void set_instantiation_warning_notify_func(InstantiationWarningNotify p_warn_notify) { instantiation_warn_notify = p_warn_notify; }
 #endif
 
@@ -267,6 +268,9 @@ class PackedScene : public Resource {
 	friend class SceneState;
 
 	Ref<SceneState> state;
+#ifdef TOOLS_ENABLED
+	PackedInt32Array pipeline_surfaces;
+#endif
 
 	void _set_bundled_scene(const Dictionary &p_scene);
 	Dictionary _get_bundled_scene() const;
@@ -277,6 +281,9 @@ protected:
 	virtual void reset_state() override;
 
 public:
+#ifdef TOOLS_ENABLED
+	void set_pipeline_surfaces(const PackedInt32Array &p_surfaces) { pipeline_surfaces = p_surfaces; }
+#endif
 	enum GenEditState {
 		GEN_EDIT_STATE_DISABLED,
 		GEN_EDIT_STATE_INSTANCE,
