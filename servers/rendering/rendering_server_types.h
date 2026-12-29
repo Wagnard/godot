@@ -118,6 +118,25 @@ struct PipelinePreload : public RefCounted {
 	}
 };
 
+struct PipelineSurface {
+	uint64_t format = 0;
+	uint64_t shadow_format = 0;
+	RSE::PrimitiveType primitive = RSE::PRIMITIVE_TRIANGLES;
+	RSE::PrimitiveType shadow_primitive = RSE::PRIMITIVE_TRIANGLES;
+	bool instanced = false; // A deformed vertex buffer, as in mesh_needs_instance().
+	bool particles = false; // Draw pass of a particle system, using the original mesh buffers.
+	Ref<PipelinePreload> progress;
+
+	void finish(bool p_submitted) const {
+		if (progress.is_valid()) {
+			if (!p_submitted) {
+				progress->skipped.increment();
+			}
+			progress->pending.decrement();
+		}
+	}
+};
+
 struct SurfaceData {
 	RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 

@@ -133,6 +133,11 @@ private:
 	RTBlasUpdate rt_blas_update = RT_BLAS_UPDATE_AUTO;
 	Ref<Material> material_override;
 	Ref<Material> material_overlay;
+#ifdef RD_ENABLED
+	bool material_preload_queued = false;
+	bool material_preload_on_enter = false;
+	void _precompile_materials();
+#endif
 
 	float visibility_range_begin = 0.0;
 	float visibility_range_end = 0.0;
@@ -156,6 +161,13 @@ private:
 	const StringName *_instance_uniform_get_remap(const StringName &p_name) const;
 
 protected:
+#ifdef RD_ENABLED
+	virtual void _materials_changed();
+	void _notification(int p_what);
+#else
+	void _materials_changed() {}
+#endif
+
 	bool _set(const StringName &p_name, const Variant &p_value);
 	bool _get(const StringName &p_name, Variant &r_ret) const;
 	void _get_property_list(List<PropertyInfo> *p_list) const;

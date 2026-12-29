@@ -34,11 +34,13 @@
 #include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/message_queue.h"
 #include "core/os/os.h"
 #include "scene/3d/cpu_particles_3d.h"
 #include "scene/resources/curve_texture.h"
 #include "scene/resources/gradient_texture.h"
 #include "scene/resources/mesh.h"
+#include "scene/resources/packed_scene.h"
 #include "scene/resources/particle_process_material.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -281,6 +283,80 @@ int GPUParticles3D::get_draw_passes() const {
 	return draw_passes.size();
 }
 
+#ifdef RD_ENABLED
+void GPUParticles3D::_materials_changed() {
+	if (Engine::get_singleton()->is_editor_hint()) {
+		return;
+	}
+	// A detached node being built on a worker still belongs to that worker.
+	// Wait for it to enter the tree before reading its resources on the main thread.
+	if (!Thread::is_main_thread() && !is_inside_tree()) {
+		draw_pass_preload_on_enter = true;
+		return;
+	}
+	draw_pass_preload_on_enter = false;
+	if (!draw_pass_preload_queued && RS::get_singleton()->get_rendering_device()) {
+		// Resolve the final mesh and material assignments together. The queue
+		// drops the call if the emitter is freed before the next flush.
+		draw_pass_preload_queued = MessageQueue::get_main_singleton()->push_callable(callable_mp(this, &GPUParticles3D::_precompile_draw_passes)) == OK;
+	}
+}
+
+void GPUParticles3D::_precompile_draw_passes() {
+	draw_pass_preload_queued = false;
+	RenderingServer *rs = RS::get_singleton();
+	if (is_queued_for_deletion() || !rs || !rs->get_rendering_device()) {
+		return;
+	}
+
+	const Ref<Material> override_material = get_material_override();
+	const Ref<Material> overlay = get_material_overlay();
+	for (const Ref<Mesh> &mesh : draw_passes) {
+		if (mesh.is_null() || mesh->get_script_instance()) {
+			continue;
+		}
+		RenderingServerTypes::PipelineSurface surface;
+		const ArrayMesh *array_mesh = Object::cast_to<ArrayMesh>(mesh.ptr());
+		if (array_mesh ? mesh->get_class_name() != SNAME("ArrayMesh") : !SceneState::get_primitive_pipeline_surface(mesh.ptr(), surface)) {
+			continue;
+		}
+		// Even skinned particle trails use the original vertex buffers.
+		// The particle transforms come from the particle system itself.
+		surface.particles = true;
+		const Ref<ArrayMesh> shadow = array_mesh ? array_mesh->get_shadow_mesh() : Ref<ArrayMesh>();
+		const int count = array_mesh ? array_mesh->get_surface_count() : 1;
+		for (int i = 0; i < count; i++) {
+			if (array_mesh) {
+				if (shadow.is_valid() && i >= shadow->get_surface_count()) {
+					continue;
+				}
+				const ArrayMesh *shadow_mesh = shadow.is_valid() ? shadow.ptr() : array_mesh;
+				surface.format = array_mesh->surface_get_format(i);
+				surface.primitive = RSE::PrimitiveType(array_mesh->surface_get_primitive_type(i));
+				surface.shadow_format = shadow_mesh->surface_get_format(i);
+				surface.shadow_primitive = RSE::PrimitiveType(shadow_mesh->surface_get_primitive_type(i));
+			}
+			const auto submit_chain = [&](Ref<Material> p_material) {
+				for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
+					const RID shader = p_material->get_shader_rid();
+					if (shader.is_null()) {
+						break;
+					}
+					rs->mesh_precompile_surface(shader, surface);
+				}
+			};
+			const Ref<Material> active_material = override_material.is_valid() ? override_material : mesh->surface_get_material(i);
+			if (active_material.is_valid()) {
+				submit_chain(active_material);
+			} else {
+				rs->mesh_precompile_surface(RID(), surface);
+			}
+			submit_chain(overlay);
+		}
+	}
+}
+#endif
+
 void GPUParticles3D::set_draw_pass_mesh(int p_pass, const Ref<Mesh> &p_mesh) {
 	ERR_FAIL_INDEX(p_pass, draw_passes.size());
 
@@ -301,6 +377,9 @@ void GPUParticles3D::set_draw_pass_mesh(int p_pass, const Ref<Mesh> &p_mesh) {
 
 	RS::get_singleton()->particles_set_draw_pass_mesh(particles, p_pass, mesh_rid);
 
+#ifdef RD_ENABLED
+	_materials_changed();
+#endif
 	_skinning_changed();
 	update_configuration_warnings();
 }
@@ -575,6 +654,11 @@ void GPUParticles3D::_notification(int p_what) {
 		} break;
 
 		case NOTIFICATION_ENTER_TREE: {
+#ifdef RD_ENABLED
+			if (draw_pass_preload_on_enter) {
+				_materials_changed();
+			}
+#endif
 			set_process_internal(false);
 			set_physics_process_internal(false);
 			if (sub_emitter != NodePath()) {

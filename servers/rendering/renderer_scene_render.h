@@ -66,6 +66,8 @@ public:
 	/* PIPELINES */
 
 	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation, RID p_override_shader, int p_surface) = 0;
+	virtual void mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) { p_surface.finish(false); }
+	virtual uint64_t mesh_get_pipeline_preload_generation() const { return 0; }
 	virtual uint32_t get_pipeline_compilations(RSE::PipelineSource p_source) = 0;
 	// The path tracer's hit groups still compiling (RenderingServer::pathtracing_get_pending_hit_group_count()), read from
 	// any thread.

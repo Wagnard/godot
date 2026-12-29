@@ -33,7 +33,12 @@
 #include "core/io/resource.h"
 #include "scene/main/node.h"
 
+class Material;
+class Mesh;
 class PackedScene;
+namespace RenderingServerTypes {
+struct PipelineSurface;
+}
 
 class SceneState : public RefCounted {
 	GDCLASS(SceneState, RefCounted);
@@ -240,6 +245,12 @@ public:
 
 	// Used when saving pointers (saves a path property instead).
 	static String get_meta_pointer_property(const String &p_property);
+
+#if !defined(_3D_DISABLED) && (defined(TOOLS_ENABLED) || defined(RD_ENABLED))
+	static bool get_primitive_pipeline_surface(const Mesh *p_mesh, RenderingServerTypes::PipelineSurface &r_surface);
+	static Ref<Mesh> get_pipeline_mesh(const Variant &p_value, RenderingServerTypes::PipelineSurface &r_primitive);
+	static bool is_pipeline_material(const Material *p_material);
+#endif
 
 #ifdef TOOLS_ENABLED
 	static void set_instantiation_warning_notify_func(InstantiationWarningNotify p_warn_notify) { instantiation_warn_notify = p_warn_notify; }

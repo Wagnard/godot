@@ -459,6 +459,34 @@ public:
 		return mesh;
 	}
 
+	virtual void mesh_precompile_shader(RID p_mesh, RID p_shader, int p_surface) override {
+		// Unlike a mesh under construction, a loaded mesh may already be shared.
+		// Read its current layout on the render thread, in order with mesh changes.
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending();
+			RSG::scene->mesh_generate_pipelines(p_mesh, true, p_shader, p_surface);
+		} else {
+			command_queue.push(RSG::scene, &RenderingMethod::mesh_generate_pipelines, p_mesh, true, p_shader, p_surface);
+		}
+	}
+
+	virtual void mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) override {
+		// Count before dispatch, including time spent in the render command queue.
+		if (p_surface.progress.is_valid()) {
+			p_surface.progress->pending.increment();
+		}
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending();
+			RSG::scene->mesh_precompile_surface(p_shader, p_surface);
+		} else {
+			command_queue.push(RSG::scene, &RenderingMethod::mesh_precompile_surface, p_shader, p_surface);
+		}
+	}
+
+	virtual uint64_t mesh_get_pipeline_preload_generation() const override {
+		return RSG::scene->mesh_get_pipeline_preload_generation();
+	}
+
 	FUNC2(mesh_set_blend_shape_count, RID, int)
 
 	FUNCRIDSPLIT(mesh)

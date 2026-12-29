@@ -51,6 +51,11 @@
 
 #ifndef _3D_DISABLED
 #include "scene/3d/node_3d.h"
+#include "scene/resources/3d/primitive_meshes.h"
+#include "scene/resources/material.h"
+#include "scene/resources/mesh.h"
+#include "scene/resources/multimesh.h"
+#include "servers/rendering/rendering_server.h"
 #endif // _3D_DISABLED
 
 #define PACKED_SCENE_VERSION 3
@@ -2539,6 +2544,73 @@ SceneState::SceneState() {
 }
 
 ////////////////
+
+#if !defined(_3D_DISABLED) && (defined(TOOLS_ENABLED) || defined(RD_ENABLED))
+bool SceneState::get_primitive_pipeline_surface(const Mesh *p_mesh, RenderingServerTypes::PipelineSurface &r_surface) {
+	if (!Object::cast_to<PrimitiveMesh>(p_mesh) || p_mesh->get_script_instance()) {
+		return false;
+	}
+	// Only these native generators have exactly the layout reported by
+	// PrimitiveMesh::surface_get_format(). Even get_surface_count() can build
+	// the geometry, call _create_mesh_array() and emit changed.
+	const StringName &type = p_mesh->get_class_name();
+	if (type != SNAME("BoxMesh") && type != SNAME("CapsuleMesh") && type != SNAME("CylinderMesh") &&
+			type != SNAME("PlaneMesh") && type != SNAME("QuadMesh") && type != SNAME("PrismMesh") &&
+			type != SNAME("SphereMesh") && type != SNAME("TorusMesh")) {
+		return false;
+	}
+	// mesh_create_surface_data_from_arrays() adds the current version.
+	r_surface.format = uint64_t(p_mesh->surface_get_format(0)) | RSE::ARRAY_FLAG_FORMAT_CURRENT_VERSION;
+	r_surface.primitive = RSE::PrimitiveType(p_mesh->surface_get_primitive_type(0));
+	r_surface.shadow_format = r_surface.format;
+	r_surface.shadow_primitive = r_surface.primitive;
+	r_surface.instanced = false;
+	return true;
+}
+
+Ref<Mesh> SceneState::get_pipeline_mesh(const Variant &p_value, RenderingServerTypes::PipelineSurface &r_primitive) {
+	r_primitive = {};
+	Object *resource = p_value.get_validated_object();
+	const MultiMesh *multimesh = Object::cast_to<MultiMesh>(resource);
+	if (multimesh && (multimesh->get_script_instance() || multimesh->get_class_name() != SNAME("MultiMesh"))) {
+		return Ref<Mesh>();
+	}
+	const Ref<Mesh> mesh = multimesh ? multimesh->get_mesh() : Ref<Mesh>(p_value);
+	if (mesh.is_null() || mesh->get_script_instance()) {
+		return Ref<Mesh>();
+	}
+	if (mesh->get_class_name() != SNAME("ArrayMesh")) {
+		return SceneState::get_primitive_pipeline_surface(mesh.ptr(), r_primitive) ? mesh : Ref<Mesh>();
+	}
+	if (!multimesh) {
+		return mesh;
+	}
+
+	// MultiMesh uses the original vertex buffers. The mesh pipeline path would
+	// choose the deformed vertex layout for bones or blend shapes.
+	if (mesh->get_blend_shape_count() != 0) {
+		return Ref<Mesh>();
+	}
+	for (int i = 0; i < mesh->get_surface_count(); i++) {
+		if (mesh->surface_get_format(i).has_flag(Mesh::ARRAY_FORMAT_BONES)) {
+			return Ref<Mesh>();
+		}
+	}
+	return mesh;
+}
+
+bool SceneState::is_pipeline_material(const Material *p_material) {
+	if (!p_material || p_material->get_script_instance()) {
+		return false;
+	}
+	if (const ShaderMaterial *material = Object::cast_to<ShaderMaterial>(p_material)) {
+		// Building a visual shader can invoke custom nodes in game scripts.
+		const Ref<Shader> shader = material->get_shader();
+		return shader.is_valid() && !shader->get_script_instance() && shader->get_class_name() == SNAME("Shader") && shader->get_mode() == Shader::MODE_SPATIAL;
+	}
+	return Object::cast_to<BaseMaterial3D>(p_material) != nullptr;
+}
+#endif
 
 void PackedScene::_set_bundled_scene(const Dictionary &p_scene) {
 	state->set_bundled_scene(p_scene);

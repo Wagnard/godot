@@ -202,6 +202,11 @@ public:
 	/* MESH API */
 
 	virtual RID mesh_create_from_surfaces(const Vector<RenderingServerTypes::SurfaceData> &p_surfaces, int p_blend_shape_count = 0) = 0;
+	// Native scene loading only. An override can apply to one surface or the whole mesh (-1).
+	virtual void mesh_precompile_shader(RID p_mesh, RID p_shader, int p_surface) = 0;
+	// Native preload only. No mesh or material is created. A null shader selects the default material.
+	virtual void mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) = 0;
+	virtual uint64_t mesh_get_pipeline_preload_generation() const = 0;
 	virtual RID mesh_create() = 0;
 
 	virtual void mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count) = 0;

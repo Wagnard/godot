@@ -1713,6 +1713,14 @@ void RendererSceneCull::mesh_generate_pipelines(RID p_mesh, bool p_background_co
 	scene_render->mesh_generate_pipelines(p_mesh, p_background_compilation, p_override_shader, p_surface);
 }
 
+void RendererSceneCull::mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) {
+	scene_render->mesh_precompile_surface(p_shader, p_surface);
+}
+
+uint64_t RendererSceneCull::mesh_get_pipeline_preload_generation() const {
+	return scene_render->mesh_get_pipeline_preload_generation();
+}
+
 uint32_t RendererSceneCull::get_pipeline_compilations(RSE::PipelineSource p_source) {
 	return scene_render->get_pipeline_compilations(p_source);
 }

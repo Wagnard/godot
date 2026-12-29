@@ -69,12 +69,22 @@ protected:
 	};
 	LocalVector<PendingSceneSurface> pending_scene_surfaces;
 
+	// Preloads have a vertex layout instead of a live mesh. Resolve the shader RID anew on every retry.
+	struct PendingPipelineSurface {
+		RID shader;
+		RenderingServerTypes::PipelineSurface surface;
+	};
+	LocalVector<PendingPipelineSurface> pending_pipeline_surfaces;
 	SafeNumeric<uint64_t> pipeline_preload_generation;
+	uint32_t pipeline_preload_key = 0;
+	bool has_pipeline_preload_groups = false;
 	enum class PreloadResult {
 		RETRY,
 		SKIPPED,
 		SUBMITTED,
 	};
+	virtual PreloadResult _preload_pipeline_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) = 0;
+	void _update_pipeline_preloads(uint32_t p_key);
 	const RendererViewport::Viewport *_get_pipeline_window() const;
 	RD::TextureSamples _get_pipeline_texture_samples(const RendererViewport::Viewport *p_window);
 
@@ -384,6 +394,8 @@ public:
 	virtual bool free(RID p_rid) override;
 
 	virtual void update() override;
+	virtual void mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) override;
+	virtual uint64_t mesh_get_pipeline_preload_generation() const override { return pipeline_preload_generation.get(); }
 
 	virtual void set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) override;
 	_FORCE_INLINE_ RSE::ViewportDebugDraw get_debug_draw_mode() const {

@@ -377,6 +377,42 @@ void RenderForwardMobile::setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_r
 	p_render_buffers->set_custom_data(RB_SCOPE_MOBILE, data);
 }
 
+RendererSceneRenderRD::PreloadResult RenderForwardMobile::_preload_pipeline_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) {
+	if (disable_ubershaders) {
+		return PreloadResult::SKIPPED;
+	}
+	RendererRD::MaterialStorage::ShaderDataUsers users;
+	SceneShaderForwardMobile::ShaderData *shader = p_shader.is_valid() ?
+			static_cast<SceneShaderForwardMobile::ShaderData *>(users.add_shader(p_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D)) :
+			scene_shader.default_material_shader_ptr;
+	if (!shader) {
+		return PreloadResult::SKIPPED; // An expired RID must never select a different shader.
+	}
+	// A concurrent mesh loader can be waiting for compilation while holding
+	// a read lock and the version mutex. Defer speculative work in that case.
+	if (!shader->code_lock.write_try_lock()) {
+		return PreloadResult::RETRY;
+	}
+	const bool shared_shadow = shader->uses_shared_shadow_material();
+	SurfacePipelineData surface;
+	surface.surface_format = p_surface.format;
+	surface.surface_shadow_format = shared_shadow ? p_surface.shadow_format : p_surface.format;
+	surface.primitive = p_surface.primitive;
+	surface.particles = p_surface.particles;
+	surface.instanced = p_surface.instanced && !p_surface.particles;
+	surface.shader = shader;
+	surface.shader_shadow = shared_shadow ? scene_shader.default_material_shader_ptr : shader;
+	PipelineBatch batch;
+	batch.preload_group = p_surface.progress.is_valid();
+	const PreloadResult result = _submit_mesh_surface(surface, preload_pipeline_data, true, batch.preload_group ? &batch : nullptr);
+	// Include the actual shadow shader. The pairs are only valid during this shader use.
+	for (const ShaderPipelinePair &pair : batch.entries) {
+		pair.first->pipeline_hash_map.observe_preload(pair.first->version, pair.second.hash(), p_surface.progress);
+	}
+	shader->code_lock.write_unlock();
+	return result;
+}
+
 RendererSceneRenderRD::PreloadResult RenderForwardMobile::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_incremental) {
 	SceneShaderForwardMobile::ShaderData *shader = p_surface.shader;
 	SceneShaderForwardMobile::ShaderData *shader_shadow = p_surface.shader_shadow;
@@ -555,6 +591,15 @@ void RenderForwardMobile::update() {
 	global_pipeline_data_published.set(global_pipeline_data_required.key);
 	preload_cache = PreloadCache::EMPTY;
 	RendererSceneRenderRD::update();
+	if (has_pipeline_preload_groups || !pending_pipeline_surfaces.is_empty()) {
+		_update_preload_requirements();
+		if (has_pipeline_preload_groups && !preload_group_key_initialized) {
+			// The first group starts under this key. Only a subsequent change requires replay.
+			pipeline_preload_key = preload_pipeline_data.key;
+			preload_group_key_initialized = true;
+		}
+		_update_pipeline_preloads(preload_pipeline_data.key);
+	}
 	preload_cache = PreloadCache::OUTSIDE_UPDATE;
 }
 

@@ -109,6 +109,14 @@ private:
 
 	void _skinning_changed();
 
+#ifdef RD_ENABLED
+	bool draw_pass_preload_queued = false;
+	bool draw_pass_preload_on_enter = false;
+
+	void _materials_changed() override;
+	void _precompile_draw_passes();
+#endif
+
 protected:
 	static void _bind_methods();
 	void _notification(int p_what);

@@ -71,6 +71,9 @@ void MultiMeshInstance3D::set_multimesh(const Ref<MultiMesh> &p_multimesh) {
 	if (multimesh.is_valid()) {
 		set_base(multimesh->get_rid());
 		_refresh_interpolated();
+		if (get_material_override().is_valid() || get_material_overlay().is_valid()) {
+			_materials_changed();
+		}
 	} else {
 		set_base(RID());
 	}

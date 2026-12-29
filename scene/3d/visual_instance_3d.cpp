@@ -35,9 +35,13 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/message_queue.h"
 #include "core/os/os.h"
+#include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/multimesh_instance_3d.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/material.h"
+#include "scene/resources/packed_scene.h"
 #include "servers/rendering/rendering_server.h"
 
 AABB VisualInstance3D::get_aabb() const {
@@ -221,6 +225,62 @@ VisualInstance3D::~VisualInstance3D() {
 	RenderingServer::get_singleton()->free_rid(instance);
 }
 
+#ifdef RD_ENABLED
+void GeometryInstance3D::_notification(int p_what) {
+	if (p_what == NOTIFICATION_ENTER_TREE && material_preload_on_enter) {
+		_materials_changed();
+	}
+}
+
+void GeometryInstance3D::_materials_changed() {
+	if (material_preload_queued || get_base().is_null() || Engine::get_singleton()->is_editor_hint() ||
+			(!Object::cast_to<MeshInstance3D>(this) && !Object::cast_to<MultiMeshInstance3D>(this))) {
+		return;
+	}
+	// A detached instance under construction on a worker is private to it.
+	if (!Thread::is_main_thread() && !is_inside_tree()) {
+		material_preload_on_enter = true;
+		return;
+	}
+	material_preload_on_enter = false;
+	if (RS::get_singleton()->get_rendering_device()) {
+		// Coalesce setters, including changes made while instantiating a scene.
+		material_preload_queued = MessageQueue::get_main_singleton()->push_callable(callable_mp(this, &GeometryInstance3D::_precompile_materials)) == OK;
+	}
+}
+
+void GeometryInstance3D::_precompile_materials() {
+	material_preload_queued = false;
+	if (is_queued_for_deletion() || get_base().is_null()) {
+		return;
+	}
+	const MeshInstance3D *mesh_instance = Object::cast_to<MeshInstance3D>(this);
+	const Variant mesh_resource = mesh_instance ? Variant(mesh_instance->get_mesh()) : Variant(Object::cast_to<MultiMeshInstance3D>(this)->get_multimesh());
+	RenderingServerTypes::PipelineSurface primitive;
+	const Ref<Mesh> source = SceneState::get_pipeline_mesh(mesh_resource, primitive);
+	if (source.is_null() || (mesh_instance && source->get_rid() != get_base())) {
+		return;
+	}
+	const auto submit = [mesh = source->get_rid()](Ref<Material> p_material, int p_surface) {
+		for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
+			const RID shader = p_material->get_shader_rid();
+			if (shader.is_null()) {
+				break;
+			}
+			RS::get_singleton()->mesh_precompile_shader(mesh, shader, p_surface);
+		}
+	};
+	if (material_override.is_valid()) {
+		submit(material_override, -1);
+	} else if (mesh_instance) {
+		for (int i = 0; i < mesh_instance->get_surface_override_material_count(); i++) {
+			submit(mesh_instance->get_surface_override_material(i), i);
+		}
+	}
+	submit(material_overlay, -1);
+}
+#endif
+
 void GeometryInstance3D::set_material_override(const Ref<Material> &p_material) {
 	if (material_override.is_valid()) {
 		material_override->disconnect(CoreStringName(property_list_changed), callable_mp((Object *)this, &Object::notify_property_list_changed));
@@ -230,6 +290,7 @@ void GeometryInstance3D::set_material_override(const Ref<Material> &p_material) 
 		material_override->connect(CoreStringName(property_list_changed), callable_mp((Object *)this, &Object::notify_property_list_changed));
 	}
 	RS::get_singleton()->instance_geometry_set_material_override(get_instance(), p_material.is_valid() ? p_material->get_rid() : RID());
+	_materials_changed();
 }
 
 Ref<Material> GeometryInstance3D::get_material_override() const {
@@ -239,6 +300,7 @@ Ref<Material> GeometryInstance3D::get_material_override() const {
 void GeometryInstance3D::set_material_overlay(const Ref<Material> &p_material) {
 	material_overlay = p_material;
 	RS::get_singleton()->instance_geometry_set_material_overlay(get_instance(), p_material.is_valid() ? p_material->get_rid() : RID());
+	_materials_changed();
 }
 
 Ref<Material> GeometryInstance3D::get_material_overlay() const {

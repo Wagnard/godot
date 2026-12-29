@@ -134,6 +134,18 @@ void MeshInstance3D::set_mesh(const Ref<Mesh> &p_mesh) {
 		set_base(mesh->get_rid());
 		mesh->connect_changed(callable_mp(this, &MeshInstance3D::_mesh_changed));
 		_mesh_changed();
+		if (get_material_override().is_valid() || get_material_overlay().is_valid()) {
+			_materials_changed();
+		} else {
+			// A replacement mesh can keep per-surface overrides while
+			// changing vertex formats. Avoid rechecking on in-place edits.
+			for (const Ref<Material> &material : surface_override_materials) {
+				if (material.is_valid()) {
+					_materials_changed();
+					break;
+				}
+			}
+		}
 	} else {
 		blend_shape_tracks.clear();
 		blend_shape_properties.clear();
@@ -382,6 +394,7 @@ void MeshInstance3D::set_surface_override_material(int p_surface, const Ref<Mate
 	} else {
 		RS::get_singleton()->instance_set_surface_override_material(get_instance(), p_surface, RID());
 	}
+	_materials_changed();
 }
 
 Ref<Material> MeshInstance3D::get_surface_override_material(int p_surface) const {

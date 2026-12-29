@@ -1686,6 +1686,16 @@ void RendererSceneRenderRD::set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_d
 	debug_draw = p_debug_draw;
 }
 
+void RendererSceneRenderRD::mesh_precompile_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) {
+	if (uint32_t(p_surface.primitive) >= RSE::PRIMITIVE_MAX || uint32_t(p_surface.shadow_primitive) >= RSE::PRIMITIVE_MAX ||
+			!p_surface.format || !p_surface.shadow_format) {
+		p_surface.finish(false);
+		return;
+	}
+	has_pipeline_preload_groups |= p_surface.progress.is_valid();
+	pending_pipeline_surfaces.push_back({ p_shader, p_surface });
+}
+
 const RendererViewport::Viewport *RendererSceneRenderRD::_get_pipeline_window() const {
 	// In the editor the main window is the editor UI, not the game's target.
 	if (RSG::viewport && !Engine::get_singleton()->is_editor_hint()) {
@@ -1709,6 +1719,31 @@ RD::TextureSamples RendererSceneRenderRD::_get_pipeline_texture_samples(const Re
 	}
 	const RSE::ViewportMSAA msaa = p_window ? p_window->msaa_3d : RSE::ViewportMSAA(GLOBAL_GET_CACHED(int, "rendering/anti_aliasing/quality/msaa_3d"));
 	return RenderSceneBuffersRD::msaa_to_samples(RenderSceneBuffersRD::get_nearest_supported_msaa_3d(msaa, _render_buffers_can_be_storage()));
+}
+
+void RendererSceneRenderRD::_update_pipeline_preloads(uint32_t p_key) {
+	// Observe requirements even on a 2D loading screen. Do not mark any live surface cache as updated.
+	if (pipeline_preload_key != p_key) {
+		pipeline_preload_key = p_key;
+		pipeline_preload_generation.increment();
+	}
+	if (pending_pipeline_surfaces.is_empty()) {
+		return;
+	}
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < pending_pipeline_surfaces.size(); i++) {
+		PendingPipelineSurface &request = pending_pipeline_surfaces[i];
+		const PreloadResult result = _preload_pipeline_surface(request.shader, request.surface);
+		if (result == PreloadResult::RETRY) {
+			if (kept != i) {
+				pending_pipeline_surfaces[kept] = std::move(request);
+			}
+			kept++;
+		} else {
+			request.surface.finish(result == PreloadResult::SUBMITTED);
+		}
+	}
+	pending_pipeline_surfaces.resize(kept);
 }
 
 void RendererSceneRenderRD::update() {
@@ -2110,6 +2145,9 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
+	for (const PendingPipelineSurface &request : pending_pipeline_surfaces) {
+		request.surface.finish(false);
+	}
 	memdelete(forward_id_storage);
 
 	memdelete(bokeh_dof);
