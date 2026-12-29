@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/local_vector.h"
+#include "core/templates/pair.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_compositor.h"
@@ -195,6 +196,10 @@ private:
 	};
 
 	mutable RID_Owner<Mesh, true> mesh_owner;
+	// Only incremental edits reach this set, on the render thread. A bulk
+	// loader may build its own mesh on another thread.
+	HashSet<Pair<RID, uint32_t>> pending_pipeline_surfaces;
+	void _mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface, bool p_bulk);
 
 	uint64_t rt_invalidation_version = 0;
 	uint32_t _next_rt_invalidation_counter() { return uint32_t(++rt_invalidation_version); }
@@ -429,8 +434,10 @@ public:
 
 	virtual void mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count) override;
 
-	/// Return stride
-	virtual void mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) override;
+	virtual void mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) override { _mesh_add_surface(p_mesh, p_surface, false); }
+	virtual void mesh_add_surface_bulk(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) override { _mesh_add_surface(p_mesh, p_surface, true); }
+	void queue_pipeline_surface(RID p_mesh, uint32_t p_surface) { pending_pipeline_surfaces.insert({ p_mesh, p_surface }); }
+	HashSet<Pair<RID, uint32_t>> take_pending_pipeline_surfaces() { return std::move(pending_pipeline_surfaces); }
 
 	virtual int mesh_get_blend_shape_count(RID p_mesh) const override;
 

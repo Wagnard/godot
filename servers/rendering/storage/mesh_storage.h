@@ -49,8 +49,9 @@ public:
 
 	virtual void mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count) = 0;
 
-	/// Returns stride
 	virtual void mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) = 0;
+	// A bulk load requests pipelines for the complete mesh once it has all surfaces.
+	virtual void mesh_add_surface_bulk(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) { mesh_add_surface(p_mesh, p_surface); }
 
 	virtual int mesh_get_blend_shape_count(RID p_mesh) const = 0;
 

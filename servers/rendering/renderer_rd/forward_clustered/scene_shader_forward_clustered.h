@@ -343,6 +343,7 @@ public:
 		// set_code() holds it for writing. A mesh load reads the members below, the version and the vertex input masks from its
 		// own thread with a read lock, so it never keeps a mask of the previous code for the new one.
 		RWLock code_lock;
+		RendererRD::MaterialStorage::IncrementalPipelineLayout last_incremental_layout;
 
 		RID version;
 

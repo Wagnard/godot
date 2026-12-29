@@ -1328,6 +1328,40 @@ bool RenderForwardClusteredPT::_transparent_pass_traces_shadows() {
 	return RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && !off;
 }
 
+void RenderForwardClusteredPT::_add_rt_preload_requirements(RID p_environment, RID p_viewport, const Ref<RenderSceneBuffersRD> &p_buffers, bool p_dlss, GlobalPipelineData &r_requirements) {
+	// Only the graphics passes used alongside ray tracing. Do not start a
+	// tracer, allocate denoiser buffers or evaluate DLSS on a loading screen.
+	const bool path_tracing = _pathtracing_is_wanted(p_environment, p_viewport) && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) &&
+			(!raytracing || (raytracing->get_shader() && raytracing->get_shader()->is_usable()));
+	const bool rr = path_tracing && (_view_rt_flags(p_environment, p_buffers, p_dlss) & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED);
+	const bool guides = rr && _rr_rasterized_guides_enabled();
+	bool shadows = _raster_rt_shadows_wanted(p_environment, p_viewport, p_buffers);
+	if (shadows) {
+		r_requirements.use_normal_and_roughness = true;
+	} else if (path_tracing) {
+		// _render_scene() forces single-sample color and depth for the
+		// traced view. Leave the live raster requirements at viewport MSAA.
+		r_requirements.texture_samples = RD::TEXTURE_SAMPLES_1;
+		if (!r_requirements.use_pt_rasterized_cards) {
+			scene_shader.enable_advanced_shader_groups(SceneShaderForwardClustered::ADVANCED_FEATURE_LIGHTMAP);
+		}
+		shadows = _transparent_pass_traces_shadows();
+		if (guides && !r_requirements.use_pt_rr_guides) {
+			scene_shader.enable_advanced_shader_groups(SceneShaderForwardClustered::ADVANCED_FEATURE_MATERIAL);
+		}
+	}
+	r_requirements.use_pt_rasterized_cards = path_tracing;
+	r_requirements.use_pt_rr_guides = guides;
+	r_requirements.use_pt_rr_transparency_layer = rr && _rr_transparency_layer_enabled();
+	if (shadows && !r_requirements.use_rt_shadows) {
+		scene_shader.enable_rt_shadows_shader_group();
+		if (r_requirements.use_separate_specular) {
+			scene_shader.enable_rt_shadows_separate_specular_shader_group();
+		}
+	}
+	r_requirements.use_rt_shadows = shadows;
+}
+
 bool RenderForwardClusteredPT::_pathtracing_is_wanted(RID p_env, RID p_viewport) const {
 	// Viewport.use_pathtracing = false: that viewport rasterizes even when its environment path traces. The scene cull asks
 	// for every view (pathtracing_is_used(), raster_rt_shadows_is_used()), with whatever environment it found, which may
@@ -1462,12 +1496,12 @@ bool RenderForwardClusteredPT::_view_draws_background_only(RID p_env, const Ref<
 	return !(raytracing && raytracing->get_shader() && raytracing->get_shader()->is_pipeline_bundle_failed(_view_rt_flags(p_env, p_render_buffers)));
 }
 
-uint32_t RenderForwardClusteredPT::_view_rt_flags(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+uint32_t RenderForwardClusteredPT::_view_rt_flags(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_preload_dlss) const {
 	uint32_t rt_flags = SceneShaderRaytracing::compute_rt_flags(p_env);
 	// DLSS Ray Reconstruction where it cannot denoise (a GPU it does not support, or a view not scaled with DLSS, which
 	// carries it): NRD instead, where the engine was built with it, rather than no denoiser.
 	if ((rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED) && RendererRD::NRDDenoiser::is_available()) {
-		bool rr_runs = _resolve_scale_3d_mode(p_render_buffers) == SCALE_3D_DLSS;
+		bool rr_runs = p_render_buffers.is_valid() ? _resolve_scale_3d_mode(p_render_buffers) == SCALE_3D_DLSS : p_preload_dlss;
 #ifdef STREAMLINE_ENABLED
 		rr_runs = rr_runs && StreamlineContext::get().streamline_capabilities.dlss_rr_available;
 #else

@@ -61,6 +61,15 @@ class RendererSceneRenderRD : public RendererSceneRender, public RenderingShader
 	friend RendererRD::GI;
 
 protected:
+	// Render-thread only. A scene can disappear before its shaders finish compiling.
+	struct PendingSceneSurface {
+		RID mesh;
+		RID shader;
+		int surface;
+	};
+	LocalVector<PendingSceneSurface> pending_scene_surfaces;
+
+	SafeNumeric<uint64_t> pipeline_preload_generation;
 	enum class PreloadResult {
 		RETRY,
 		SKIPPED,

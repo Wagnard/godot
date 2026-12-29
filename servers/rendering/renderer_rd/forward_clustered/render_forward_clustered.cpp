@@ -419,10 +419,58 @@ bool RenderForwardClustered::free(RID p_rid) {
 }
 
 void RenderForwardClustered::update() {
-	RendererSceneRenderRD::update();
-	_sort_reuse_begin_frame();
 	_update_global_pipeline_data_requirements_from_project();
 	_update_global_pipeline_data_requirements_from_light_storage();
+	preload_cache = PreloadCache::EMPTY;
+	RendererSceneRenderRD::update();
+	_sort_reuse_begin_frame();
+	preload_cache = PreloadCache::OUTSIDE_UPDATE;
+}
+
+void RenderForwardClustered::_update_preload_requirements() {
+	if (preload_cache == PreloadCache::READY) {
+		return;
+	}
+	// Direct mesh hints may be interleaved with viewport commands outside update().
+	if (preload_cache == PreloadCache::EMPTY) {
+		preload_cache = PreloadCache::READY;
+	}
+	preload_pipeline_data = global_pipeline_data_required;
+	// RendererViewport creates render buffers lazily on the first 3D draw.
+	// Until then use the window's requested settings. Once configured, prefer
+	// the resolved mode, which includes driver and resolution fallbacks.
+	if (const RendererViewport::Viewport *view = _get_pipeline_window()) {
+		preload_pipeline_data.texture_samples = _get_pipeline_texture_samples(view);
+		const Ref<RenderSceneBuffersRD> rb = view->render_buffers;
+		bool upscaling;
+		bool dlss;
+		bool using_taa;
+		if (rb.is_valid()) {
+			const Scale3DMode mode = _resolve_scale_3d_mode(rb);
+			upscaling = mode != SCALE_3D_NONE;
+			dlss = mode == SCALE_3D_DLSS;
+			using_taa = rb->get_use_taa();
+		} else {
+			upscaling = RSE::scaling_3d_mode_type(view->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
+					(view->fsr_enabled || view->dlss_enabled) && view->scaling_3d_scale < 1.0001f;
+			dlss = upscaling && view->scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS;
+			using_taa = view->use_taa && !upscaling;
+		}
+
+		// Live geometry accumulates requirements across views. Preload the
+		// current window again when switching back from DLSS or path tracing.
+		const bool feeds_fsr_frame_generation = view->frame_generation && RendererRD::FSRFrameGenerationEffect::is_source(view->render_target);
+		const bool motion = upscaling || using_taa || view->force_motion_vectors || feeds_fsr_frame_generation || view->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
+		if (motion && !preload_pipeline_data.use_motion_vectors) {
+			scene_shader.enable_advanced_shader_groups(SceneShaderForwardClustered::ADVANCED_FEATURE_MOTION_VECTORS);
+		}
+		preload_pipeline_data.use_motion_vectors = motion;
+		preload_pipeline_data.use_after_upscaler = upscaling;
+		preload_pipeline_data.use_no_reactive_alpha = upscaling && !dlss;
+		preload_pipeline_data.use_after_taa = using_taa && !upscaling;
+		const RID environment = RSG::scene->camera_get_effective_environment(view->camera, view->scenario);
+		_add_rt_preload_requirements(environment, view->self, rb, dlss, preload_pipeline_data);
+	}
 }
 
 /// RENDERING ///
@@ -8617,7 +8665,7 @@ uint32_t RenderForwardClustered::geometry_instance_get_pair_mask() {
 	return (1 << RSE::INSTANCE_VOXEL_GI);
 }
 
-RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record) {
+RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record, bool p_incremental) {
 	SceneShaderForwardClustered::ShaderData *shader = p_surface.shader;
 	SceneShaderForwardClustered::ShaderData *shader_shadow = p_surface.shader_shadow;
 	if (p_hint && (shader->version.is_null() || !shader_shadow || shader_shadow->version.is_null())) {
@@ -8637,6 +8685,17 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surfac
 	p_surface.pt_rasterized = (p_surface.particles || shader->pathtracing_rasterized) && !rt_alpha;
 	p_surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
 	p_surface.pt_transparent = rt_alpha || p_surface.pt_rasterized;
+	RendererRD::MaterialStorage::IncrementalPipelineLayout layout;
+	if (p_incremental) {
+		// Render thread only, under code_lock. Include the current RT
+		// classification, which can be updated separately from raster code.
+		DEV_ASSERT(!r_pipeline_pairs && p_hint && p_record);
+		const auto surface = _precompiled_surface_from_data(p_surface);
+		layout = { surface.format, surface.shadow_format, pipeline_preload_generation.get(), p_global.key, surface.flags };
+		if (shader->last_incremental_layout == layout) {
+			return PreloadResult::SUBMITTED;
+		}
+	}
 	if (p_surface.pt_transparent || (raster_rt_shadows_enabled && p_surface.uses_transparent && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_OIT)) {
 		shader->request_rt_shadows_groups(); // As _geometry_instance_add_surface_with_material() will.
 	}
@@ -8654,26 +8713,60 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surfac
 		}
 	}
 	_mesh_compile_pipelines_for_surface(p_surface, p_global, RSE::PIPELINE_SOURCE_MESH, r_pipeline_pairs, p_record);
+	if (p_incremental) {
+		shader->last_incremental_layout = layout;
+	}
 	return PreloadResult::SUBMITTED;
 }
 
-void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) {
+void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation, RID p_override_shader, int p_surface) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
-	uint32_t surface_count = 0;
-	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
+	uint32_t first_surface = 0;
+	uint32_t surface_end = 0;
+	const RID *materials = nullptr;
+	// A single surface without an override is an incremental material edit.
+	// Only the bulk loader may wait for compilation or populate the material cache.
+	const bool incremental = p_override_shader.is_null() && p_surface >= 0;
+	const bool hint = incremental || p_override_shader.is_valid();
+	if (hint) {
+		// The mesh may have changed since the request was queued. Leave its material cache untouched.
+		surface_end = mesh_storage->mesh_get_surface_count(p_mesh);
+		if (p_surface != -1) {
+			if (p_surface < 0 || uint32_t(p_surface) >= surface_end) {
+				return;
+			}
+			first_surface = p_surface;
+			surface_end = first_surface + 1;
+		}
+	} else {
+		materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_end);
+	}
 	GlobalPipelineData global_pipeline_data = {};
-	global_pipeline_data.key = global_pipeline_data_published.get();
+	if (hint) {
+		// Scene overrides and incremental edits run on the render thread.
+		// Use the same window settings as the optional preload groups.
+		_update_preload_requirements();
+		global_pipeline_data = preload_pipeline_data;
+	} else {
+		global_pipeline_data.key = global_pipeline_data_published.get();
+	}
 	PipelineBatch pipeline_pairs;
 	RendererRD::MaterialStorage::ShaderDataUsers shader_users; // Keeps the shaders through the wait at the end.
-	for (uint32_t i = 0; i < surface_count; i++) {
-		if (materials[i].is_null()) {
+	for (uint32_t i = first_surface; i < surface_end; i++) {
+		RID material;
+		if (p_override_shader.is_null()) {
+			material = incremental ? mesh_storage->mesh_surface_get_material(p_mesh, i) : materials[i];
+		}
+		if (p_override_shader.is_null() && material.is_null()) {
 			continue;
 		}
 
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
-		SceneShaderForwardClustered::ShaderData *shader = static_cast<SceneShaderForwardClustered::ShaderData *>(shader_users.add(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
+		SceneShaderForwardClustered::ShaderData *shader = static_cast<SceneShaderForwardClustered::ShaderData *>(
+				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) :
+											   shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (shader == nullptr) {
 			continue;
 		}
@@ -8681,7 +8774,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		// The shader keeps its code until the surface's pipelines are submitted, not while they are waited for below: set_code()
 		// waits for them itself. The shared shadow material needs no lock, its code is set once, before any mesh.
 		RWLockRead code_read_lock(shader->code_lock);
-		if (!shader->is_valid()) {
+		if (hint ? shader->version.is_null() : !shader->is_valid()) {
 			continue;
 		}
 
@@ -8691,6 +8784,9 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 			if (default_shader != nullptr) {
 				shader_shadow = default_shader;
 				if (shadow_mesh.is_valid()) {
+					if (hint && i >= uint32_t(mesh_storage->mesh_get_surface_count(shadow_mesh))) {
+						continue; // The shared shadow mesh no longer has a matching surface.
+					}
 					mesh_surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, i);
 				}
 			}
@@ -8704,7 +8800,15 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.shader = shader;
 		surface.shader_shadow = shader_shadow;
 		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
-		_submit_mesh_surface(surface, global_pipeline_data, false, p_background_compilation ? nullptr : &pipeline_pairs);
+		// Both incremental edits and overrides are render-thread hints. Avoid
+		// revisiting an identical layout on repeated material assignments.
+		if (_submit_mesh_surface(surface, global_pipeline_data, hint, p_background_compilation ? nullptr : &pipeline_pairs, true, hint && p_background_compilation) == PreloadResult::RETRY) {
+			if (incremental) {
+				mesh_storage->queue_pipeline_surface(p_mesh, i);
+			} else {
+				pending_scene_surfaces.push_back({ p_mesh, p_override_shader, int(i) });
+			}
+		}
 	}
 
 	// Wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.
@@ -8787,6 +8891,7 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 	specialization.fog_use_legacy_blending = fog_use_legacy_blending_get();
 	specialization.volumetric_fog_sampling = volumetric_fog_sampling_get();
 	scene_shader.set_default_specialization(specialization);
+	pipeline_preload_generation.increment(); // set_default_specialization() cleared every shader's pipelines.
 
 	base_uniforms_changed(); //also need this
 }

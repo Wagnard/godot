@@ -261,7 +261,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 	mesh->blend_shape_count = p_blend_shape_count;
 }
 
-void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
+void MeshStorage::_mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface, bool p_bulk) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 
@@ -553,6 +553,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->surfaces = (Mesh::Surface **)memrealloc(mesh->surfaces, sizeof(Mesh::Surface *) * (mesh->surface_count + 1));
 	mesh->surfaces[mesh->surface_count] = s;
 	mesh->surface_count++;
+	if (!p_bulk && s->material.is_valid()) {
+		queue_pipeline_surface(p_mesh, mesh->surface_count - 1);
+	}
 
 	for (MeshInstance *mi : mesh->instances) {
 		_mesh_instance_add_surface(mi, mesh, mesh->surface_count - 1);
@@ -788,6 +791,9 @@ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_mat
 		return; // SpriteBase3D sets it at each redraw: every instance of the mesh would make its surfaces again.
 	}
 	mesh->surfaces[p_surface]->material = p_material;
+	if (p_material.is_valid()) {
+		queue_pipeline_surface(p_mesh, p_surface);
+	}
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 	mesh->material_cache.clear();
@@ -1055,6 +1061,16 @@ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+
+	// Pending indices follow their surfaces when the array is compacted.
+	if (!pending_pipeline_surfaces.is_empty()) {
+		pending_pipeline_surfaces.erase({ p_mesh, uint32_t(p_surface) });
+		for (uint32_t i = p_surface + 1; i < mesh->surface_count; i++) {
+			if (pending_pipeline_surfaces.erase({ p_mesh, i })) {
+				queue_pipeline_surface(p_mesh, i - 1);
+			}
+		}
+	}
 
 	// Clear instance data before mesh data.
 	for (MeshInstance *mi : mesh->instances) {

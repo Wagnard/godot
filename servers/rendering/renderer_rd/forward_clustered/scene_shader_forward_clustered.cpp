@@ -94,6 +94,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	decltype(pipeline_hash_map)::Invalidation pipelines_invalidation(pipeline_hash_map);
 	// So do the meshes loading in other threads.
 	RWLockWrite code_write_lock(code_lock);
+	last_incremental_layout = {};
 
 	//compile
 

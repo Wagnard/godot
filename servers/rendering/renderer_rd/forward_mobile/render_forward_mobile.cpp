@@ -377,7 +377,7 @@ void RenderForwardMobile::setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_r
 	p_render_buffers->set_custom_data(RB_SCOPE_MOBILE, data);
 }
 
-RendererSceneRenderRD::PreloadResult RenderForwardMobile::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs) {
+RendererSceneRenderRD::PreloadResult RenderForwardMobile::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_incremental) {
 	SceneShaderForwardMobile::ShaderData *shader = p_surface.shader;
 	SceneShaderForwardMobile::ShaderData *shader_shadow = p_surface.shader_shadow;
 	if (p_hint && (shader->version.is_null() || !shader_shadow || shader_shadow->version.is_null())) {
@@ -387,6 +387,15 @@ RendererSceneRenderRD::PreloadResult RenderForwardMobile::_submit_mesh_surface(S
 	p_surface.uses_transparent = shader->uses_alpha_pass();
 	p_surface.uses_depth = p_surface.uses_opaque || (p_surface.uses_transparent && shader->uses_depth_in_alpha_pass());
 	p_surface.can_use_lightmap = !p_surface.particles && (p_surface.surface_format & RSE::ARRAY_FORMAT_TEX_UV2);
+	RendererRD::MaterialStorage::IncrementalPipelineLayout layout;
+	if (p_incremental) {
+		DEV_ASSERT(!r_pipeline_pairs && p_hint);
+		const uint32_t flags = uint32_t(p_surface.primitive) | (uint32_t(p_surface.instanced) << 8);
+		layout = { p_surface.surface_format, p_surface.surface_shadow_format, pipeline_preload_generation.get(), p_global.key, flags };
+		if (shader->last_incremental_layout == layout) {
+			return PreloadResult::SUBMITTED;
+		}
+	}
 	if (p_hint) {
 		// Read validity while polling the groups. A separate is_valid() could wait on a newly requested group.
 		bool valid = false;
@@ -400,26 +409,60 @@ RendererSceneRenderRD::PreloadResult RenderForwardMobile::_submit_mesh_surface(S
 		}
 	}
 	_mesh_compile_pipelines_for_surface(p_surface, p_global, RSE::PIPELINE_SOURCE_MESH, r_pipeline_pairs);
+	if (p_incremental) {
+		shader->last_incremental_layout = layout;
+	}
 	return PreloadResult::SUBMITTED;
 }
 
-void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) {
+void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_compilation, RID p_override_shader, int p_surface) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
-	uint32_t surface_count = 0;
-	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
+	uint32_t first_surface = 0;
+	uint32_t surface_end = 0;
+	const RID *materials = nullptr;
+	// A single surface without an override is an incremental material edit.
+	// Only the bulk loader may wait for compilation or populate the material cache.
+	const bool incremental = p_override_shader.is_null() && p_surface >= 0;
+	const bool hint = incremental || p_override_shader.is_valid();
+	if (hint) {
+		// The mesh may have changed since the request was queued. Leave its material cache untouched.
+		surface_end = mesh_storage->mesh_get_surface_count(p_mesh);
+		if (p_surface != -1) {
+			if (p_surface < 0 || uint32_t(p_surface) >= surface_end) {
+				return;
+			}
+			first_surface = p_surface;
+			surface_end = first_surface + 1;
+		}
+	} else {
+		materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_end);
+	}
 	GlobalPipelineData global_pipeline_data = {};
-	global_pipeline_data.key = global_pipeline_data_published.get();
+	if (hint) {
+		// Only render-thread hints can inspect the window. Bulk loading
+		// on other threads keeps using the published project requirements.
+		_update_preload_requirements();
+		global_pipeline_data = preload_pipeline_data;
+	} else {
+		global_pipeline_data.key = global_pipeline_data_published.get();
+	}
 	PipelineBatch pipeline_pairs;
 	RendererRD::MaterialStorage::ShaderDataUsers shader_users; // Keeps the shaders through the wait at the end.
-	for (uint32_t i = 0; i < surface_count; i++) {
-		if (materials[i].is_null()) {
+	for (uint32_t i = first_surface; i < surface_end; i++) {
+		RID material;
+		if (p_override_shader.is_null()) {
+			material = incremental ? mesh_storage->mesh_surface_get_material(p_mesh, i) : materials[i];
+		}
+		if (p_override_shader.is_null() && material.is_null()) {
 			continue;
 		}
 
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
-		SceneShaderForwardMobile::ShaderData *shader = static_cast<SceneShaderForwardMobile::ShaderData *>(shader_users.add(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
+		SceneShaderForwardMobile::ShaderData *shader = static_cast<SceneShaderForwardMobile::ShaderData *>(
+				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) :
+											   shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (shader == nullptr) {
 			continue;
 		}
@@ -427,7 +470,7 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 		// The shader keeps its code until the surface's pipelines are submitted, not while they are waited for below: set_code()
 		// waits for them itself. The shared shadow material needs no lock, its code is set once, before any mesh.
 		RWLockRead code_read_lock(shader->code_lock);
-		if (!shader->is_valid()) {
+		if (hint ? shader->version.is_null() : !shader->is_valid()) {
 			continue;
 		}
 
@@ -437,6 +480,9 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 			if (default_shader != nullptr) {
 				shader_shadow = default_shader;
 				if (shadow_mesh.is_valid()) {
+					if (hint && i >= uint32_t(mesh_storage->mesh_get_surface_count(shadow_mesh))) {
+						continue; // The shared shadow mesh no longer has a matching surface.
+					}
 					mesh_surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, i);
 				}
 			}
@@ -449,7 +495,13 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 		surface.shader = shader;
 		surface.shader_shadow = shader_shadow;
 		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
-		_submit_mesh_surface(surface, global_pipeline_data, false, p_background_compilation ? nullptr : &pipeline_pairs);
+		if (_submit_mesh_surface(surface, global_pipeline_data, hint, p_background_compilation ? nullptr : &pipeline_pairs, hint && p_background_compilation) == PreloadResult::RETRY) {
+			if (incremental) {
+				mesh_storage->queue_pipeline_surface(p_mesh, i);
+			} else {
+				pending_scene_surfaces.push_back({ p_mesh, p_override_shader, int(i) });
+			}
+		}
 	}
 
 	// Try to wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.
@@ -497,11 +549,28 @@ bool RenderForwardMobile::free(RID p_rid) {
 }
 
 void RenderForwardMobile::update() {
-	RendererSceneRenderRD::update();
 	_update_global_pipeline_data_requirements_from_project();
 	_update_global_pipeline_data_requirements_from_light_storage();
 	// A 2D loading screen can change the target before any 3D draw.
 	global_pipeline_data_published.set(global_pipeline_data_required.key);
+	preload_cache = PreloadCache::EMPTY;
+	RendererSceneRenderRD::update();
+	preload_cache = PreloadCache::OUTSIDE_UPDATE;
+}
+
+void RenderForwardMobile::_update_preload_requirements() {
+	if (preload_cache == PreloadCache::READY) {
+		return;
+	}
+	// Direct mesh hints may be interleaved with viewport commands outside update().
+	if (preload_cache == PreloadCache::EMPTY) {
+		preload_cache = PreloadCache::READY;
+	}
+	preload_pipeline_data = global_pipeline_data_required;
+	if (const RendererViewport::Viewport *view = _get_pipeline_window()) {
+		preload_pipeline_data.texture_samples = _get_pipeline_texture_samples(view);
+		preload_pipeline_data.target_samples = RenderSceneBuffersRD::msaa_to_samples(RendererRD::TextureStorage::get_singleton()->render_target_get_msaa(view->render_target));
+	}
 }
 
 /* Render functions */
@@ -3636,6 +3705,7 @@ void RenderForwardMobile::_update_shader_quality_settings() {
 	specialization.use_material_debanding = material_use_debanding_get();
 	specialization.luminance_multiplier = true; // `true` is treated as a 2.0 multiplier.
 	scene_shader.set_default_specialization(specialization);
+	pipeline_preload_generation.increment(); // set_default_specialization() cleared every shader's pipelines.
 
 	base_uniforms_changed(); //also need this
 }

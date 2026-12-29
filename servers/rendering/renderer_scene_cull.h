@@ -1169,7 +1169,7 @@ public:
 	virtual Variant instance_geometry_get_shader_parameter(RID p_instance, const StringName &p_parameter) const;
 	virtual Variant instance_geometry_get_shader_parameter_default_value(RID p_instance, const StringName &p_parameter) const;
 
-	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation);
+	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation, RID p_override_shader, int p_surface);
 	virtual uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	virtual uint32_t pathtracing_get_pending_hit_group_count() const;
 	virtual BitField<RSE::RenderingNotReadyReason> get_not_ready_reasons();

@@ -54,7 +54,7 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	void _age_out_motion_vectors(const RenderDataRD *p_render_data);
 	// The variant the view asks for this frame: its environment's (SceneShaderRaytracing::compute_rt_flags()), with NRD
 	// where DLSS Ray Reconstruction cannot denoise it.
-	uint32_t _view_rt_flags(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	uint32_t _view_rt_flags(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_preload_dlss = false) const;
 	// The variant the view traces with this frame, false when it is rasterized: the one it asks for once its base is built;
 	// until then the one it traced with last, when the two differ only by what the view shows (the debug views). Never
 	// waits: Unreal's non-blocking ray tracing pipeline lookups keep the last complete pipeline meanwhile.
@@ -118,6 +118,7 @@ protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) override;
 	virtual bool _pathtracing_is_wanted(RID p_env, RID p_viewport) const override;
+	virtual void _add_rt_preload_requirements(RID p_environment, RID p_viewport, const Ref<RenderSceneBuffersRD> &p_buffers, bool p_dlss, GlobalPipelineData &r_requirements) override;
 	virtual RID _render_raster_rt_shadow_mask(RenderDataRD *p_render_data, RID p_normal_roughness) override;
 	virtual RID _raster_rt_transparent_shadows_setup(const LocalVector<RID> *&r_buffer_dependencies) override;
 	virtual bool _raster_rt_fog_shadows(const RenderDataRD *p_render_data, RendererRD::Fog::VolumetricFogRayQueryShadows &r_shadows) override;

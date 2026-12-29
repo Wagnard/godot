@@ -905,7 +905,7 @@ public:
 
 	/* PIPELINES */
 
-	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation) override {}
+	virtual void mesh_generate_pipelines(RID p_mesh, bool p_background_compilation, RID p_override_shader, int p_surface) override {}
 	virtual uint32_t get_pipeline_compilations(RSE::PipelineSource p_source) override { return 0; }
 
 	/* SDFGI UPDATE */

@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/light_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -1713,6 +1714,25 @@ RD::TextureSamples RendererSceneRenderRD::_get_pipeline_texture_samples(const Re
 void RendererSceneRenderRD::update() {
 	sky.update_dirty_skys();
 	_sync_volumetric_fog_sampling_setting();
+
+	// Keep preparing loaded scenes during a 2D loading screen. Retry each surface
+	// at most once per update, even if the shader is still compiling.
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	// Resolve the current material after all edits in the batch. A mesh may have
+	// been cleared, freed or reassigned before this update.
+	for (const Pair<RID, uint32_t> &surface : mesh_storage->take_pending_pipeline_surfaces()) {
+		if (mesh_storage->owns_mesh(surface.first)) {
+			mesh_generate_pipelines(surface.first, true, RID(), surface.second);
+		}
+	}
+	if (!pending_scene_surfaces.is_empty()) {
+		LocalVector<PendingSceneSurface> retry = std::move(pending_scene_surfaces);
+		for (const PendingSceneSurface &request : retry) {
+			if (mesh_storage->owns_mesh(request.mesh)) {
+				mesh_generate_pipelines(request.mesh, true, request.shader, request.surface);
+			}
+		}
+	}
 }
 
 // The project setting wins whenever it changes; environment_set_volumetric_fog_sampling() overrides it until then.
