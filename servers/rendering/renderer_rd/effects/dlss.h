@@ -85,10 +85,13 @@ public:
 		RID dlss_rr_responsivity;
 		RID dlss_rr_transparency_layer; // Unshaded transparent effects, premultiplied RGBA, upscaled but not denoised (optional)
 	};
-	// Set for good by the first frame that asks for each: Streamline keeps a feature's resources until slFreeResources(),
+	// Set by the first frame that asks for each: Streamline keeps a feature's resources until slFreeResources(),
 	// whichever feature the last frame used (path tracing switched off goes from Ray Reconstruction to Super Resolution).
+	// Ray Reconstruction's go back earlier, when no frame used it for a while (upscale()).
 	bool rr_used = false;
 	bool sharpening_used = false;
+	uint64_t rr_last_frame = 0; // The last frame that used Ray Reconstruction, or waited to (keep_ray_reconstruction()).
+	uint64_t rr_last_usec = 0;
 	DLSSEffect *last_effect = nullptr;
 	bool is_d3d12 = false;
 	int delay = 4; // Warmup frames before DLSS evaluates (Vulkan stability workaround).
@@ -108,6 +111,9 @@ public:
 	// Whether Ray Reconstruction gets DLSSContext::Parameters::dlss_rr_responsivity: sl.dlss_d (Streamline 2.14) hands the
 	// responsivity mask to NGX on D3D12 only, its Vulkan path leaves it out.
 	static bool rr_reads_responsivity_mask();
+	// This context's view will use Ray Reconstruction again soon (rasterized while its ray tracing pipeline builds): its memory
+	// is not freed meanwhile. Render thread.
+	static void keep_ray_reconstruction(DLSSContext *p_context);
 	// A frame of this context's view that shows its last image again: DLSS-G generates none from it, and goes on with the next
 	// upscale(). Render thread.
 	void pause_frame_generation(DLSSContext *p_context);
@@ -134,6 +140,7 @@ public:
 private:
 	void _upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPayload &p_payload);
 	static void _upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
+	static void _free_ray_reconstruction_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
 	static void _pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata);
 };
 

@@ -87,6 +87,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	}
 	if (waits_for_rt) {
 		raytracing->keep_caches_while_waiting();
+		if (rb_data.is_valid() && rb_data->get_dlss_context()) {
+			RendererRD::DLSSEffect::keep_ray_reconstruction(rb_data->get_dlss_context());
+		}
 		// The materials of the surfaces built while the base builds are queued too, as from the first traced frame: a
 		// surface drawn only then (godot3d's loading screen draws every spell effect for two frames, then frees them) would
 		// never reach the TLAS, and its hit group would be compiled at its first use in play, the surface left out

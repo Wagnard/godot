@@ -159,6 +159,9 @@ static bool dlss_evaluation_done(sl::Result p_result) {
 	return p_result == sl::Result::eOk;
 }
 
+// Ray Reconstruction not used for this long gives its memory back. Not at once: path tracing switched back on allocates it again.
+static constexpr uint64_t DLSS_RR_UNUSED_USEC = 5000000;
+
 // Texture layout/state constants (avoid including Vulkan/D3D12 headers here).
 static constexpr uint64_t DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY = 5;
 // Vulkan: NGX writes the DLSS output, so the render graph holds it as a storage image (GENERAL layout).
@@ -668,7 +671,16 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		StreamlineContext::get().get_new_frame_token();
 	}
 
-	context->rr_used = context->rr_used || p_params.dlss_rr;
+	if (p_params.dlss_rr) {
+		context->rr_used = true;
+		keep_ray_reconstruction(context);
+	} else if (context->rr_used && RSG::rasterizer->get_frame_number() - context->rr_last_frame > RD::get_singleton()->get_frame_delay() &&
+			OS::get_singleton()->get_ticks_usec() - context->rr_last_usec > DLSS_RR_UNUSED_USEC) {
+		// The GPU finished the last frame that evaluated it: no flush. In a driver callback, as slFreeResources() is not thread safe.
+		context->rr_used = false;
+		const uintptr_t viewport = (uint32_t)context->viewport;
+		RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_free_ray_reconstruction_graph_callback, (void *)viewport, VectorView<RD::CallbackResource>());
+	}
 	context->sharpening_used = context->sharpening_used || (StreamlineContext::get().dlss_sharpening && p_params.sharpness > 0.0f);
 	context->last_effect = this;
 
@@ -793,6 +805,47 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		}
 	}
 	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_upscale_internal_graph_callback, payload, VectorView<RD::CallbackResource>(res, num_resources));
+}
+
+void DLSSEffect::keep_ray_reconstruction(DLSSContext *p_context) {
+	p_context->rr_last_frame = RSG::rasterizer->get_frame_number();
+	p_context->rr_last_usec = OS::get_singleton()->get_ticks_usec();
+}
+
+void DLSSEffect::_free_ray_reconstruction_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	if (sl_ctx.slFreeResources == nullptr) {
+		return;
+	}
+	const sl::ViewportHandle viewport((uint32_t)(uintptr_t)p_userdata);
+	MutexLock config_lock(sl_ctx.configuration_mutex);
+	if (sl_ctx.slSetTag != nullptr) {
+		// The buffers only Ray Reconstruction reads, freed when path tracing went off.
+		const sl::BufferType tagged_types[] = {
+			sl::kBufferTypeAlbedo,
+			sl::kBufferTypeSpecularAlbedo,
+			sl::kBufferTypeNormalRoughness,
+			sl::kBufferTypeSpecularHitDistance,
+			sl::kBufferTypeSpecularMotionVectors,
+			sl::kBufferTypeColorBeforeTransparency,
+			sl::kBufferTypeTransparencyLayer,
+		};
+		constexpr uint32_t tagged_count = sizeof(tagged_types) / sizeof(tagged_types[0]);
+		sl::ResourceTag null_tags[tagged_count];
+		for (uint32_t i = 0; i < tagged_count; i++) {
+			null_tags[i] = sl::ResourceTag(nullptr, tagged_types[i], sl::ResourceLifecycle::eValidUntilPresent);
+		}
+		const sl::Result result = sl_ctx.slSetTag(viewport, null_tags, tagged_count, nullptr);
+		if (result != sl::Result::eOk) {
+			WARN_PRINT("Streamline: failed to release the Ray Reconstruction resource tags: " + String(StreamlineContext::result_to_string(result)));
+		}
+	}
+	const sl::Result result = sl_ctx.slFreeResources(sl::kFeatureDLSS_RR, viewport);
+	if (result != sl::Result::eOk) {
+		WARN_PRINT("Streamline: failed to free Ray Reconstruction: " + String(StreamlineContext::result_to_string(result)));
+		return;
+	}
+	print_verbose("DLSS RR: unused, its memory was freed.");
 }
 
 void DLSSEffect::pause_frame_generation(DLSSContext *p_context) {
@@ -1391,6 +1444,8 @@ DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_
 	return nullptr;
 }
 void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {}
+void DLSSEffect::keep_ray_reconstruction(DLSSContext *p_context) {}
+void DLSSEffect::_free_ray_reconstruction_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
 void DLSSEffect::pause_frame_generation(DLSSContext *p_context) {}
 void DLSSEffect::_pause_frame_generation_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {}
 bool DLSSEffect::is_ready(DLSSContext *p_context) {
