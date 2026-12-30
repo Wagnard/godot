@@ -1084,6 +1084,10 @@ class RenderRaytracing {
 	Vector<RTCacheEntry *> surface_chunks;
 	Vector<RTMaterialCacheEntry *> material_chunks;
 
+	struct ComputePreparation;
+	ComputePreparation *compute_preparation = nullptr;
+	void _create_compute_pipelines();
+
 	// Merged MultiMesh BLAS cache and compute shader.
 	struct MergeShader {
 		enum Mode {
@@ -1653,6 +1657,7 @@ private:
 	void prepare_frame();
 
 public:
+	void prepare_compute_pipelines();
 	void initialize(RenderForwardClustered *p_owner);
 
 	void cleanup_caches();

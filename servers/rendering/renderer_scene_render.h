@@ -289,6 +289,7 @@ public:
 	// The view of p_render_buffers is rasterized and traces its lights' shadows through an acceleration structure (ray
 	// traced shadows): the scene cull collects the instances of that structure, as for a path traced view. Its opaque and
 	// transparent passes then read no shadow map of the lights it traces: only the volumetric fog may.
+	virtual void prepare_raster_rt_shadows() {}
 	virtual bool raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const { return false; }
 	// Such a view's volumetric fog traces its lights' shadows too (rendering/pathtracing/volumetric_fog_shadows).
 	virtual bool raster_rt_fog_traces_shadows() const { return false; }

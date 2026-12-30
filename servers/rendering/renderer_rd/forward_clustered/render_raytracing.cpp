@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -66,11 +67,56 @@ using namespace RendererSceneRenderImplementation;
 
 RenderRaytracing *RenderRaytracing::displace_guard_target = nullptr;
 
+// The viewport option can precede the first RT view. Prepare only the program
+// objects here. The renderer, bindless state and per-view resources stay lazy.
+struct RenderRaytracing::ComputePreparation {
+	struct Job {
+		PipelineDeferredRD pipeline;
+		RID *destination = nullptr;
+	};
+	LocalVector<Job *> jobs;
+
+	~ComputePreparation() {
+		for (Job *job : jobs) {
+			job->pipeline.free();
+			memdelete(job);
+		}
+	}
+};
+
+void RenderRaytracing::prepare_compute_pipelines() {
+	ERR_FAIL_COND(compute_preparation);
+	compute_preparation = memnew(ComputePreparation);
+	_create_compute_pipelines();
+}
+
 void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	owner = p_owner;
 	displace_guard_target = this;
 	bindless_block = memnew(BindlessBlock);
 	bindless_array_block = memnew(BindlessBlock);
+	if (!compute_preparation) {
+		_create_compute_pipelines();
+	} else {
+		for (ComputePreparation::Job *job : compute_preparation->jobs) {
+			*job->destination = job->pipeline.get_rid();
+		}
+	}
+	lod_view_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
+	displace_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
+}
+
+void RenderRaytracing::_create_compute_pipelines() {
+	auto create = [this](RID &r_pipeline, RID p_shader) {
+		if (!compute_preparation) {
+			r_pipeline = RD::get_singleton()->compute_pipeline_create(p_shader);
+			return;
+		}
+		ComputePreparation::Job *job = memnew(ComputePreparation::Job);
+		compute_preparation->jobs.push_back(job);
+		job->destination = &r_pipeline;
+		job->pipeline.create_compute_pipeline(p_shader);
+	};
 
 	// Initialize merged MultiMesh BLAS compute shader.
 	Vector<String> merge_modes;
@@ -80,7 +126,7 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	mm_merge_shader.version = mm_merge_shader.shader.version_create();
 	for (int i = 0; i < MergeShader::MODE_MAX; i++) {
 		mm_merge_shader.version_shader[i] = mm_merge_shader.shader.version_get_shader(mm_merge_shader.version, i);
-		mm_merge_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(mm_merge_shader.version_shader[i]);
+		create(mm_merge_shader.pipeline[i], mm_merge_shader.version_shader[i]);
 	}
 
 	Vector<String> compact_modes;
@@ -91,13 +137,11 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	lod_compact_shader.version = lod_compact_shader.shader.version_create();
 	for (int i = 0; i < LodCompactShader::MODE_MAX; i++) {
 		lod_compact_shader.version_shader[i] = lod_compact_shader.shader.version_get_shader(lod_compact_shader.version, i);
-		lod_compact_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(lod_compact_shader.version_shader[i]);
+		create(lod_compact_shader.pipeline[i], lod_compact_shader.version_shader[i]);
 	}
 	strip_list_shader.shader.initialize({ "\n" });
 	strip_list_shader.version = strip_list_shader.shader.version_create();
-	strip_list_shader.pipeline = RD::get_singleton()->compute_pipeline_create(strip_list_shader.shader.version_get_shader(strip_list_shader.version, 0));
-	lod_view_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
-	displace_dummy_buffer = RD::get_singleton()->storage_buffer_create(16);
+	create(strip_list_shader.pipeline, strip_list_shader.shader.version_get_shader(strip_list_shader.version, 0));
 
 	tlas_expand_supported = RD::get_singleton()->tlas_instance_layout_is_standard() && RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
 	if (tlas_expand_supported) {
@@ -107,9 +151,9 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 		tlas_expand_shader.shader.initialize(expand_modes);
 		tlas_expand_shader.version = tlas_expand_shader.shader.version_create();
 		tlas_expand_shader.version_shader = tlas_expand_shader.shader.version_get_shader(tlas_expand_shader.version, 0);
-		tlas_expand_shader.pipeline = RD::get_singleton()->compute_pipeline_create(tlas_expand_shader.version_shader);
+		create(tlas_expand_shader.pipeline, tlas_expand_shader.version_shader);
 		tlas_expand_shader.particles_version_shader = tlas_expand_shader.shader.version_get_shader(tlas_expand_shader.version, 1);
-		tlas_expand_shader.particles_pipeline = RD::get_singleton()->compute_pipeline_create(tlas_expand_shader.particles_version_shader);
+		create(tlas_expand_shader.particles_pipeline, tlas_expand_shader.particles_version_shader);
 	}
 
 	Vector<String> sky_guide_modes;
@@ -119,7 +163,7 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	sky_guide_shader.version = sky_guide_shader.shader.version_create();
 	for (int i = 0; i < SkyGuideShader::MODE_MAX; i++) {
 		sky_guide_shader.version_shader[i] = sky_guide_shader.shader.version_get_shader(sky_guide_shader.version, i);
-		sky_guide_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(sky_guide_shader.version_shader[i]);
+		create(sky_guide_shader.pipeline[i], sky_guide_shader.version_shader[i]);
 	}
 
 	Vector<String> sky_sampling_modes;
@@ -130,7 +174,7 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	sky_sampling_shader.version = sky_sampling_shader.shader.version_create();
 	for (int i = 0; i < SkySamplingShader::MODE_MAX; i++) {
 		sky_sampling_shader.version_shader[i] = sky_sampling_shader.shader.version_get_shader(sky_sampling_shader.version, i);
-		sky_sampling_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(sky_sampling_shader.version_shader[i]);
+		create(sky_sampling_shader.pipeline[i], sky_sampling_shader.version_shader[i]);
 	}
 
 	Vector<String> output_copy_modes;
@@ -141,7 +185,7 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	output_copy_shader.version = output_copy_shader.shader.version_create();
 	for (int i = 0; i < OutputCopyShader::MODE_MAX; i++) {
 		output_copy_shader.version_shader[i] = output_copy_shader.shader.version_get_shader(output_copy_shader.version, i);
-		output_copy_shader.pipeline[i] = RD::get_singleton()->compute_pipeline_create(output_copy_shader.version_shader[i]);
+		create(output_copy_shader.pipeline[i], output_copy_shader.version_shader[i]);
 	}
 
 	Vector<String> nrd_composite_modes;
@@ -149,7 +193,7 @@ void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	nrd_composite_shader.shader.initialize(nrd_composite_modes);
 	nrd_composite_shader.version = nrd_composite_shader.shader.version_create();
 	nrd_composite_shader.version_shader = nrd_composite_shader.shader.version_get_shader(nrd_composite_shader.version, 0);
-	nrd_composite_shader.pipeline = RD::get_singleton()->compute_pipeline_create(nrd_composite_shader.version_shader);
+	create(nrd_composite_shader.pipeline, nrd_composite_shader.version_shader);
 }
 
 RenderRaytracing::~RenderRaytracing() {
@@ -162,7 +206,9 @@ RenderRaytracing::~RenderRaytracing() {
 	}
 	viewport_states.clear();
 
-	cleanup_caches();
+	if (owner) {
+		cleanup_caches();
+	}
 
 	if (mat_ubo_pool_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(mat_ubo_pool_buffer);
@@ -188,6 +234,9 @@ RenderRaytracing::~RenderRaytracing() {
 		shader = nullptr;
 	}
 
+	if (compute_preparation) {
+		memdelete(compute_preparation);
+	}
 	mm_merge_shader.shader.version_free(mm_merge_shader.version);
 	lod_compact_shader.shader.version_free(lod_compact_shader.version);
 	strip_list_shader.shader.version_free(strip_list_shader.version);

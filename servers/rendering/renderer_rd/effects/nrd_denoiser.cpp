@@ -31,6 +31,7 @@
 #include "nrd_denoiser.h"
 
 #include "core/io/marshalls.h"
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 
 // A cache file: header, version, the binary's size, the binary (RenderingDevice::shader_compile_binary_from_spirv()).
 static const char *nrd_binary_cache_header = "GDNR";
@@ -274,6 +275,15 @@ public:
 struct NRDPipeline {
 	RID shader;
 	RID pipeline;
+	PipelineDeferredRD *deferred = nullptr; // Owned by State, including during hash map growth.
+
+	RID get() {
+		if (deferred) {
+			pipeline = deferred->get_rid();
+			deferred = nullptr;
+		}
+		return pipeline;
+	}
 };
 
 // The binaries of NRD's programs (NRDDenoiser::CACHE_FOLDER), as SceneShaderRaytracing keeps its own.
@@ -290,6 +300,7 @@ struct NRDBinaryCache {
 };
 
 struct NRDDenoiser::State {
+	LocalVector<PipelineDeferredRD *> jobs;
 	// NRD's pipelines, created at their first dispatch, by shader identifier (the same in every instance).
 	HashMap<String, NRDPipeline> pipelines;
 	NRDPipeline frontend;
@@ -523,7 +534,7 @@ void NRDBinaryCache::save(const String &p_key, const Vector<uint8_t> &p_binary) 
 	}
 }
 
-static NRDPipeline _create_pipeline(const NRDBinaryCache &p_cache, const uint8_t *p_spirv, uint64_t p_size, const String &p_name) {
+static NRDPipeline _create_pipeline(const NRDBinaryCache &p_cache, const uint8_t *p_spirv, uint64_t p_size, const String &p_name, LocalVector<PipelineDeferredRD *> *p_jobs = nullptr) {
 	RD *rd = RD::get_singleton();
 	const String key = _cache_key(p_name, p_spirv, p_size);
 	Vector<uint8_t> binary = p_cache.load(key);
@@ -541,7 +552,13 @@ static NRDPipeline _create_pipeline(const NRDBinaryCache &p_cache, const uint8_t
 	pipeline.shader = rd->shader_create_from_bytecode(binary);
 	ERR_FAIL_COND_V_MSG(pipeline.shader.is_null(), NRDPipeline(), "NRD: could not create " + p_name + ".");
 	rd->set_resource_name(pipeline.shader, p_name);
-	pipeline.pipeline = rd->compute_pipeline_create(pipeline.shader);
+	if (p_jobs) {
+		pipeline.deferred = memnew(PipelineDeferredRD);
+		p_jobs->push_back(pipeline.deferred);
+		pipeline.deferred->create_compute_pipeline(pipeline.shader);
+	} else {
+		pipeline.pipeline = rd->compute_pipeline_create(pipeline.shader);
+	}
 	return pipeline;
 }
 
@@ -597,8 +614,9 @@ void NRDDenoiser::get_bake_programs(LocalVector<BakeProgram> &r_programs) {
 	nrd::DestroyInstance(*instance);
 }
 
-NRDDenoiser::NRDDenoiser() {
+NRDDenoiser::NRDDenoiser(bool p_prepare_shadows) {
 	state = memnew(State);
+	auto *jobs = p_prepare_shadows ? &state->jobs : nullptr;
 	RD *rd = RD::get_singleton();
 	RD::SamplerState sampler_state;
 	sampler_state.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
@@ -608,28 +626,51 @@ NRDDenoiser::NRDDenoiser() {
 	sampler_state.min_filter = RD::SAMPLER_FILTER_LINEAR;
 	state->samplers[int(nrd::Sampler::LINEAR_CLAMP)] = rd->sampler_create(sampler_state);
 	state->cache.init();
-	state->frontend = _create_pipeline(state->cache, nrd_frontend_spirv, sizeof(nrd_frontend_spirv), NRD_FRONTEND_NAME);
-	state->backend = _create_pipeline(state->cache, nrd_backend_spirv, sizeof(nrd_backend_spirv), NRD_BACKEND_NAME);
+	state->frontend = _create_pipeline(state->cache, nrd_frontend_spirv, sizeof(nrd_frontend_spirv), NRD_FRONTEND_NAME, jobs);
+	state->backend = _create_pipeline(state->cache, nrd_backend_spirv, sizeof(nrd_backend_spirv), NRD_BACKEND_NAME, jobs);
 #ifdef NRD_GODOT_SHADERS_SIGMA
-	state->sigma_frontend = _create_pipeline(state->cache, nrd_sigma_frontend_spirv, sizeof(nrd_sigma_frontend_spirv), NRD_SIGMA_FRONTEND_NAME);
-	state->sigma_backend = _create_pipeline(state->cache, nrd_sigma_backend_spirv, sizeof(nrd_sigma_backend_spirv), NRD_SIGMA_BACKEND_NAME);
+	state->sigma_frontend = _create_pipeline(state->cache, nrd_sigma_frontend_spirv, sizeof(nrd_sigma_frontend_spirv), NRD_SIGMA_FRONTEND_NAME, jobs);
+	state->sigma_backend = _create_pipeline(state->cache, nrd_sigma_backend_spirv, sizeof(nrd_sigma_backend_spirv), NRD_SIGMA_BACKEND_NAME, jobs);
 #else
 	WARN_PRINT("NRD: this engine was built with an NRD install made before SIGMA's programs: the sun's shadow is denoised by ReBLUR (softer). Rerun misc/scripts/install_nrd.py and rebuild the engine.");
 #endif
 #ifdef NRD_GODOT_SHADERS_DIRECT
-	state->direct_frontend = _create_pipeline(state->cache, nrd_direct_frontend_spirv, sizeof(nrd_direct_frontend_spirv), NRD_DIRECT_FRONTEND_NAME);
-	state->direct_backend = _create_pipeline(state->cache, nrd_direct_backend_spirv, sizeof(nrd_direct_backend_spirv), NRD_DIRECT_BACKEND_NAME);
+	state->direct_frontend = _create_pipeline(state->cache, nrd_direct_frontend_spirv, sizeof(nrd_direct_frontend_spirv), NRD_DIRECT_FRONTEND_NAME, jobs);
+	state->direct_backend = _create_pipeline(state->cache, nrd_direct_backend_spirv, sizeof(nrd_direct_backend_spirv), NRD_DIRECT_BACKEND_NAME, jobs);
 #else
 	WARN_PRINT("NRD: this engine was built with an NRD install made before the direct light signal's programs: rendering/pathtracing/nrd_direct_light_denoising has no effect (local lights' shadows softer). Rerun misc/scripts/install_nrd.py and rebuild the engine.");
 #endif
 #ifdef NRD_GODOT_SHADERS_RASTER_SHADOWS
-	state->shadow_frontend = _create_pipeline(state->cache, nrd_shadow_frontend_spirv, sizeof(nrd_shadow_frontend_spirv), NRD_SHADOW_FRONTEND_NAME);
-	state->shadow_backend = _create_pipeline(state->cache, nrd_shadow_backend_spirv, sizeof(nrd_shadow_backend_spirv), NRD_SHADOW_BACKEND_NAME);
+	state->shadow_frontend = _create_pipeline(state->cache, nrd_shadow_frontend_spirv, sizeof(nrd_shadow_frontend_spirv), NRD_SHADOW_FRONTEND_NAME, jobs);
+	state->shadow_backend = _create_pipeline(state->cache, nrd_shadow_backend_spirv, sizeof(nrd_shadow_backend_spirv), NRD_SHADOW_BACKEND_NAME, jobs);
+	if (p_prepare_shadows) {
+		// As in the shader baker, enumerate the actual NRD shaders. The identifiers
+		// are shared by instances and do not depend on the render size or light count.
+		nrd::Instance *instance = nullptr;
+		if (_create_shadow_instance(1, instance) == nrd::Result::SUCCESS) {
+			const nrd::InstanceDesc &desc = *nrd::GetInstanceDesc(*instance);
+			for (uint32_t i = 0; i < desc.pipelinesNum; i++) {
+				const auto &pass = desc.pipelines[i];
+				const String id = String::utf8(pass.shaderIdentifier);
+				if (!state->pipelines.has(id)) {
+					NRDPipeline queued = _create_pipeline(state->cache, (const uint8_t *)pass.computeShaderSPIRV.bytecode, pass.computeShaderSPIRV.size, _pass_name(id), jobs);
+					if (queued.shader.is_valid()) {
+						state->pipelines.insert(id, queued);
+					}
+				}
+			}
+			nrd::DestroyInstance(*instance);
+		}
+	}
 #endif
 }
 
 NRDDenoiser::~NRDDenoiser() {
 	RD *rd = RD::get_singleton();
+	for (PipelineDeferredRD *job : state->jobs) {
+		job->free();
+		memdelete(job);
+	}
 	for (const KeyValue<String, NRDPipeline> &E : state->pipelines) {
 		rd->free_rid(E.value.shader); // Frees its pipeline too.
 	}
@@ -646,7 +687,7 @@ NRDDenoiser::~NRDDenoiser() {
 
 bool NRDDenoiser::denoise(RenderSceneBuffersRD *p_render_buffers, const Parameters &p_params) {
 	ERR_FAIL_NULL_V(p_render_buffers, false);
-	ERR_FAIL_COND_V(state->frontend.pipeline.is_null() || state->backend.pipeline.is_null(), false);
+	ERR_FAIL_COND_V(state->frontend.get().is_null() || state->backend.get().is_null(), false);
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 
@@ -660,10 +701,10 @@ bool NRDDenoiser::denoise(RenderSceneBuffersRD *p_render_buffers, const Paramete
 
 	// SIGMA runs when the view has a sun this frame. Its pools are only made then (~56 MB at 1440p, NRD's README): a view whose
 	// sun comes or goes makes its instance again, restarting both denoisers' history.
-	const bool sigma = NRD_SIGMA_BUILT && p_params.sun.is_valid() && state->sigma_frontend.pipeline.is_valid() && state->sigma_backend.pipeline.is_valid();
+	const bool sigma = NRD_SIGMA_BUILT && p_params.sun.is_valid() && state->sigma_frontend.get().is_valid() && state->sigma_backend.get().is_valid();
 	// The direct light signal's ReBLUR runs when the raygen wrote that signal (the setting can change at run time: the
 	// instance is made again then, as for SIGMA).
-	const bool direct = NRD_DIRECT_BUILT && p_params.direct.is_valid() && state->direct_frontend.pipeline.is_valid() && state->direct_backend.pipeline.is_valid();
+	const bool direct = NRD_DIRECT_BUILT && p_params.direct.is_valid() && state->direct_frontend.get().is_valid() && state->direct_backend.get().is_valid();
 	if (!context->instance || context->size != p_params.size || context->sigma != sigma || context->direct != direct) {
 		context->free_data();
 		ERR_FAIL_COND_V_MSG(_create_instance(sigma, context->instance, direct) != nrd::Result::SUCCESS, false, "NRD: could not create its instance.");
@@ -925,7 +966,7 @@ bool NRDDenoiser::denoise(RenderSceneBuffersRD *p_render_buffers, const Paramete
 		if (!pipeline) {
 			pipeline = &state->pipelines.insert(identifier, _create_pipeline(state->cache, (const uint8_t *)pipeline_desc.computeShaderSPIRV.bytecode, pipeline_desc.computeShaderSPIRV.size, _pass_name(identifier)))->value;
 		}
-		ERR_FAIL_COND_V(pipeline->pipeline.is_null(), false);
+		ERR_FAIL_COND_V(pipeline->get().is_null(), false);
 
 		// Set resourcesSpaceIndex: the textures, then the storage images, each range from the base register, at the
 		// SPIR-V binding offsets of their kind (LibraryDesc::spirvBindingOffsets).
@@ -1101,7 +1142,7 @@ static bool _record_nrd_dispatches(HashMap<String, NRDPipeline> &r_pipelines, co
 		if (!pipeline) {
 			pipeline = &r_pipelines.insert(identifier, _create_pipeline(p_cache, (const uint8_t *)pipeline_desc.computeShaderSPIRV.bytecode, pipeline_desc.computeShaderSPIRV.size, _pass_name(identifier)))->value;
 		}
-		ERR_FAIL_COND_V(pipeline->pipeline.is_null(), false);
+		ERR_FAIL_COND_V(pipeline->get().is_null(), false);
 
 		LocalVector<RD::Uniform> resources;
 		uint32_t resource_index = 0;
@@ -1144,7 +1185,7 @@ static bool _record_nrd_dispatches(HashMap<String, NRDPipeline> &r_pipelines, co
 
 bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const ShadowParameters &p_params) {
 	ERR_FAIL_NULL_V(p_render_buffers, false);
-	if (!NRD_SHADOW_BUILT || state->shadow_frontend.pipeline.is_null() || state->shadow_backend.pipeline.is_null()) {
+	if (!NRD_SHADOW_BUILT || state->shadow_frontend.get().is_null() || state->shadow_backend.get().is_null()) {
 		return false;
 	}
 	ERR_FAIL_COND_V(p_params.light_count == 0 || p_params.light_count > MAX_SHADOW_LIGHTS, false);
@@ -1360,7 +1401,7 @@ bool NRDDenoiser::denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const 
 	return false;
 }
 
-NRDDenoiser::NRDDenoiser() {}
+NRDDenoiser::NRDDenoiser(bool p_prepare_shadows) {}
 
 NRDDenoiser::~NRDDenoiser() {}
 

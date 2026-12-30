@@ -150,7 +150,7 @@ public:
 	// could not (the mask is then left as it was).
 	bool denoise_shadows(RenderSceneBuffersRD *p_render_buffers, const ShadowParameters &p_params);
 
-	NRDDenoiser();
+	explicit NRDDenoiser(bool p_prepare_shadows = false);
 	~NRDDenoiser();
 
 private:

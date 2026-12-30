@@ -1669,6 +1669,15 @@ bool RendererViewport::viewport_get_use_pathtracing(RID p_viewport) const {
 void RendererViewport::viewport_set_ray_traced_shadows(RID p_viewport, bool p_enabled) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
+	if (p_enabled && !viewport->ray_traced_shadows && RSG::rasterizer->get_scene()) {
+		// An environment may already select PT even though the raster shadow
+		// setting is on. Skip the speculative work for that view. A later
+		// switch back to raster still creates any missing programs on demand.
+		const RID env = viewport->use_pathtracing ? RSG::scene->camera_get_effective_environment(viewport->camera, viewport->scenario) : RID();
+		if (env.is_null() || !RSG::scene->environment_get_pathtracing_enabled(env)) {
+			RSG::rasterizer->get_scene()->prepare_raster_rt_shadows();
+		}
+	}
 	viewport->ray_traced_shadows = p_enabled;
 }
 

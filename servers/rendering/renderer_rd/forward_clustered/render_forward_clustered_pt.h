@@ -48,6 +48,7 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	/* Raytracing */
 
 	RenderRaytracing *raytracing = nullptr;
+	RenderRaytracing *prepared_raytracing = nullptr;
 
 	// p_path_tracing false: for the ray traced shadows of a rasterized view, which do not build the path tracer's probe.
 	bool _setup_rt(bool p_path_tracing = true);
@@ -77,6 +78,7 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	// rendering/pathtracing/volumetric_fog_shadows: the volumetric fog's density pass traces its lights' shadows through
 	// the TLAS, after its build, made at its first use.
 	RTFogShadows *fog_shadows = nullptr;
+	RTFogShadows *prepared_fog_shadows = nullptr;
 	bool _fog_traces_shadows();
 	void _update_light_shadow_groups(const RTViewportState *p_state);
 	// The ray traced shadows of the rasterized views (raster_rt_shadows_enabled): their mask's pass, made at its first use.
@@ -125,6 +127,7 @@ protected:
 
 public:
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
+	virtual void prepare_raster_rt_shadows() override;
 	virtual bool raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const override;
 	virtual bool raster_rt_fog_traces_shadows() const override;
 	virtual bool environment_pathtracing_replaces_shadow_maps(RID p_env) const override;

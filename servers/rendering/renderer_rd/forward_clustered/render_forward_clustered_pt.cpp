@@ -1389,6 +1389,30 @@ bool RenderForwardClusteredPT::_raster_rt_shadows_wanted(RID p_env, RID p_viewpo
 	return !_pathtracing_is_wanted(p_env, p_viewport);
 }
 
+void RenderForwardClusteredPT::prepare_raster_rt_shadows() {
+	if (!raster_rt_shadows_enabled) {
+		return;
+	}
+	// Both effects queue their actual compute pipelines on the compilation pool.
+	// No view, scene buffers, acceleration structure or draw is required yet.
+	if (!raster_shadows) {
+		raster_shadows = memnew(RTRasterShadows);
+		raster_shadows->initialize();
+	}
+	// Until its first use the fog must still request shadow maps from the culler.
+	if (!fog_shadows && !prepared_fog_shadows && RTFogShadows::is_enabled()) {
+		prepared_fog_shadows = memnew(RTFogShadows);
+		prepared_fog_shadows->initialize();
+	}
+	if (!nrd_denoiser && raster_shadows->is_supported() && RendererRD::NRDDenoiser::is_shadow_available()) {
+		nrd_denoiser = memnew(RendererRD::NRDDenoiser(true));
+	}
+	if (!raytracing && !prepared_raytracing && raster_shadows->is_supported() && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE)) {
+		prepared_raytracing = memnew(RenderRaytracing);
+		prepared_raytracing->prepare_compute_pipelines();
+	}
+}
+
 bool RenderForwardClusteredPT::raster_rt_shadows_is_used(RID p_env, RID p_viewport, const Ref<RenderSceneBuffers> &p_render_buffers) const {
 	return _raster_rt_shadows_wanted(p_env, p_viewport, p_render_buffers);
 }
@@ -1573,6 +1597,10 @@ bool RenderForwardClusteredPT::_fog_traces_shadows() {
 	if (!RTFogShadows::is_enabled()) {
 		return false;
 	}
+	if (!fog_shadows && prepared_fog_shadows) {
+		fog_shadows = prepared_fog_shadows;
+		prepared_fog_shadows = nullptr;
+	}
 	if (!fog_shadows) {
 		fog_shadows = memnew(RTFogShadows);
 		fog_shadows->initialize();
@@ -1592,7 +1620,8 @@ bool RenderForwardClusteredPT::_setup_rt(bool p_path_tracing) {
 	}
 
 	if (!raytracing) {
-		raytracing = memnew(RenderRaytracing);
+		raytracing = prepared_raytracing ? prepared_raytracing : memnew(RenderRaytracing);
+		prepared_raytracing = nullptr;
 		raytracing->initialize(this);
 		raytracing->shader = SceneShaderRaytracing::get_singleton();
 		String rt_defines;
@@ -1901,6 +1930,9 @@ RenderForwardClusteredPT::RenderForwardClusteredPT() {
 }
 
 RenderForwardClusteredPT::~RenderForwardClusteredPT() {
+	if (prepared_raytracing) {
+		memdelete(prepared_raytracing);
+	}
 	if (raytracing) {
 		memdelete(raytracing);
 	}
@@ -1915,6 +1947,9 @@ RenderForwardClusteredPT::~RenderForwardClusteredPT() {
 	}
 	if (fog_shadows) {
 		memdelete(fog_shadows);
+	}
+	if (prepared_fog_shadows) {
+		memdelete(prepared_fog_shadows);
 	}
 	if (raster_shadows) {
 		memdelete(raster_shadows);
