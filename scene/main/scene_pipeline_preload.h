@@ -40,8 +40,8 @@
 
 class RenderingServer;
 
-// Owned by the SceneTree. Keep one private loader request at a time and
-// collect its result on the main thread, including dependency connections.
+// Owned by the SceneTree. Collect private loader results on the main
+// thread, including dependency connections.
 class ScenePipelinePreload {
 	friend class Shader;
 	struct IncludeJob;
@@ -75,8 +75,12 @@ class ScenePipelinePreload {
 	LocalVector<Request> native_requests;
 	uint32_t native_next = 0;
 	void _update_native(RenderingServer *p_rs);
-	String loading;
-	Ref<ResourceLoader::LoadToken> load_token;
+	// Resource paths do not change when pipeline settings are invalidated.
+	HashMap<String, Ref<ResourceLoader::LoadToken>> pending_loads;
+	uint32_t load_group = 0;
+	uint32_t load_request = 0;
+	bool _collect_shader(const String &p_path, const Ref<ResourceLoader::LoadToken> &p_token);
+	void _update_shader_loads();
 	uint32_t group_index = 0;
 	uint64_t generation = 0;
 

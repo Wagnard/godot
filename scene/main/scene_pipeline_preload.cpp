@@ -412,6 +412,66 @@ void ScenePipelinePreload::_update_native(RenderingServer *p_rs) {
 	}
 }
 
+bool ScenePipelinePreload::_collect_shader(const String &p_path, const Ref<ResourceLoader::LoadToken> &p_token) {
+	Ref<Shader> shader;
+	if (p_token.is_valid()) {
+		const ResourceLoader::ThreadLoadStatus status = p_token->get_status();
+		if (status == ResourceLoader::THREAD_LOAD_IN_PROGRESS) {
+			return false;
+		}
+		if (status != ResourceLoader::THREAD_LOAD_INVALID_RESOURCE) {
+			shader = ResourceLoader::_load_complete(*p_token.ptr(), nullptr);
+		}
+		// A concurrent private load can have won the race on this path.
+		// Only the cached shader has a reusable pipeline map.
+		if (shader.is_valid() && ResourceCache::get_ref(p_path).ptr() != shader.ptr()) {
+			shader.unref();
+		}
+	}
+	// Remember failures too. Each layout that uses this path reports a skip.
+	shaders.insert(p_path, shader);
+	return true;
+}
+
+void ScenePipelinePreload::_update_shader_loads() {
+	for (auto it = pending_loads.begin(); it;) {
+		const auto current = it;
+		++it;
+		if (_collect_shader(current->key, current->value)) {
+			pending_loads.remove(current);
+		}
+	}
+
+	// Bound both the number of outstanding loads and the work per frame,
+	// even when every resource is cached or many layouts share one path.
+	constexpr uint32_t max_loads = 8;
+	uint32_t budget = max_loads;
+	uint32_t lookahead = 64;
+	while (load_group < request_order.size() && pending_loads.size() < max_loads && budget && lookahead) {
+		lookahead--;
+		const Group &group = groups[request_order[load_group]];
+		if (load_request == group.requests.size()) {
+			load_group++;
+			load_request = 0;
+			continue;
+		}
+		const Request &request = group.requests[load_request++];
+		if (request.shader.get_type() != Variant::STRING) {
+			continue;
+		}
+		const String path = request.shader;
+		if (shaders.has(path) || pending_loads.has(path)) {
+			continue;
+		}
+		// Private tokens do not consume a script's public load request.
+		budget--;
+		Ref<ResourceLoader::LoadToken> token = ResourceLoader::_load_start(path, "Shader", ResourceLoader::LOAD_THREAD_SPAWN_SINGLE, ResourceLoader::CACHE_MODE_REUSE);
+		if (!_collect_shader(path, token)) {
+			pending_loads.insert(path, token);
+		}
+	}
+}
+
 void ScenePipelinePreload::update(RenderingServer *p_rs) {
 	if (has_native_pending.is_set() || native_next < native_requests.size()) {
 		_update_native(p_rs);
@@ -419,24 +479,8 @@ void ScenePipelinePreload::update(RenderingServer *p_rs) {
 	if (request_order.is_empty()) {
 		return;
 	}
-	// Limit I/O to one new resource at a time. Never wait for it in a frame.
-	if (load_token.is_valid()) {
-		const ResourceLoader::ThreadLoadStatus status = load_token->get_status();
-		if (status == ResourceLoader::THREAD_LOAD_IN_PROGRESS) {
-			return;
-		}
-		Ref<Shader> loaded_shader;
-		if (status != ResourceLoader::THREAD_LOAD_INVALID_RESOURCE) {
-			loaded_shader = ResourceLoader::_load_complete(*load_token.ptr(), nullptr);
-		}
-		load_token.unref();
-		// A concurrent private load can have won the race on this path.
-		// Only the cached shader has a reusable pipeline map.
-		if (loaded_shader.is_valid() && ResourceCache::get_ref(loading).ptr() != loaded_shader.ptr()) {
-			loaded_shader.unref();
-		}
-		shaders.insert(loading, loaded_shader);
-		loading = String();
+	if (load_group < request_order.size() || !pending_loads.is_empty()) {
+		_update_shader_loads();
 	}
 
 	const uint64_t current = p_rs->mesh_get_pipeline_preload_generation();
@@ -471,6 +515,7 @@ void ScenePipelinePreload::update(RenderingServer *p_rs) {
 	// A cached shader can appear on many vertex layouts. Bound the number
 	// of render commands even when all the dependencies are already loaded.
 	constexpr uint32_t max_requests_per_frame = 32;
+	uint32_t new_external_shaders_left = 8;
 	for (uint32_t n = 0; n < max_requests_per_frame && request_index < group.requests.size(); n++) {
 		const Request &request = group.requests[request_index];
 		RID shader;
@@ -505,20 +550,23 @@ void ScenePipelinePreload::update(RenderingServer *p_rs) {
 			const String path = request.shader;
 			const Ref<Shader> *loaded = shaders.getptr(path);
 			if (!loaded) {
-				// A public token could interfere with a script's CACHE_MODE_IGNORE.
-				// The loader holds the task reference even if the tree exits early.
-				load_token = ResourceLoader::_load_start(path, "Shader", ResourceLoader::LOAD_THREAD_SPAWN_SINGLE, ResourceLoader::CACHE_MODE_REUSE);
-				if (load_token.is_valid()) {
-					loading = path;
-					return;
-				}
-				loading = String();
-				shaders.insert(path, Ref<Shader>());
+				return; // Only the reads run ahead. Submit layouts in request order.
 			}
-			if (!loaded || loaded->is_null() || !(*loaded)->is_text_shader() || (*loaded)->get_mode() != Shader::MODE_SPATIAL) {
+			if (loaded->is_null() || !(*loaded)->is_text_shader() || (*loaded)->get_mode() != Shader::MODE_SPATIAL) {
 				group.progress->skipped.increment();
 				request_index++;
 				continue;
+			}
+			// Reads can finish while an earlier group is still being submitted.
+			// Bound first-use shader creation separately from layouts sharing a RID.
+			{
+				MutexLock lock((*loaded)->shader_rid_mutex);
+				if ((*loaded)->shader_rid.is_null()) {
+					if (new_external_shaders_left == 0) {
+						return;
+					}
+					new_external_shaders_left--;
+				}
 			}
 			shader = (*loaded)->get_rid();
 			if (shader.is_null()) {
