@@ -8677,9 +8677,7 @@ uint32_t RenderForwardClustered::geometry_instance_get_pair_mask() {
 
 RendererSceneRenderRD::PreloadResult RenderForwardClustered::_preload_pipeline_surface(RID p_shader, const RenderingServerTypes::PipelineSurface &p_surface) {
 	RendererRD::MaterialStorage::ShaderDataUsers users;
-	SceneShaderForwardClustered::ShaderData *shader = p_shader.is_valid() ?
-			static_cast<SceneShaderForwardClustered::ShaderData *>(users.add_shader(p_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D)) :
-			scene_shader.default_material_shader_ptr;
+	SceneShaderForwardClustered::ShaderData *shader = p_shader.is_valid() ? static_cast<SceneShaderForwardClustered::ShaderData *>(users.add_shader(p_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D)) : scene_shader.default_material_shader_ptr;
 	if (!shader) {
 		return PreloadResult::SKIPPED; // An expired RID must never select a different shader.
 	}
@@ -8701,7 +8699,7 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_preload_pipeline_s
 	// The preload owner resubmits its live batches on settings changes. Do not retain speculative layouts here.
 	PipelineBatch batch;
 	batch.preload_group = p_surface.progress.is_valid();
-	const PreloadResult result = _submit_mesh_surface(surface, preload_pipeline_data, true, batch.preload_group ? &batch : nullptr, false);
+	const PreloadResult result = _submit_mesh_surface(surface, preload_pipeline_data, true, batch.preload_group ? &batch : nullptr, false, false, p_surface.prefer_offscreen_msaa);
 	// Include the actual shadow shader. The pairs are only valid during this shader use.
 	for (const ShaderPipelinePair &pair : batch.entries) {
 		pair.first->pipeline_hash_map.observe_preload(pair.first->version, pair.second.hash(), p_surface.progress);
@@ -8710,7 +8708,7 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_preload_pipeline_s
 	return result;
 }
 
-RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record, bool p_incremental) {
+RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surface(SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, bool p_hint, PipelineBatch *r_pipeline_pairs, bool p_record, bool p_incremental, bool p_prepare_offscreen) {
 	SceneShaderForwardClustered::ShaderData *shader = p_surface.shader;
 	SceneShaderForwardClustered::ShaderData *shader_shadow = p_surface.shader_shadow;
 	if (p_hint && (shader->version.is_null() || !shader_shadow || shader_shadow->version.is_null())) {
@@ -8755,6 +8753,29 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surfac
 		}
 		if (!valid || !shadow_valid) {
 			return PreloadResult::SKIPPED;
+		}
+	}
+	// Limit extra formats to native scene descriptions and live overrides.
+	// A group request describes the main view, not every other viewport.
+	if (p_prepare_offscreen && p_hint && !r_pipeline_pairs && p_surface.uses_opaque && RSG::viewport) {
+		uint32_t seen = 1u << p_global.texture_samples;
+		for (const RendererViewport::Viewport *view : RSG::viewport->active_viewports) {
+			if (view->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID || view->disable_3d || view->view_count != 1 || view->msaa_3d == RSE::VIEWPORT_MSAA_DISABLED) {
+				continue;
+			}
+			const RD::TextureSamples samples = _get_pipeline_texture_samples(view);
+			if (samples == RD::TEXTURE_SAMPLES_1 || (seen & (1u << samples))) {
+				continue;
+			}
+			seen |= 1u << samples;
+			SceneShaderForwardClustered::ShaderData::PipelineKey key;
+			key.version = SceneShaderForwardClustered::PIPELINE_VERSION_COLOR_PASS;
+			key.color_pass_flags = 0;
+			key.cull_mode = RD::POLYGON_CULL_DISABLED;
+			key.primitive_type = p_surface.primitive;
+			key.wireframe = false;
+			key.framebuffer_format_id = _get_color_framebuffer_format_for_pipeline(_render_buffers_get_preferred_color_format(), _render_buffers_can_be_storage(), samples, false, false, 1);
+			_mesh_compile_pipeline_for_surface(shader, p_surface.surface_format, true, p_surface.instanced, RSE::PIPELINE_SOURCE_MESH, key);
 		}
 	}
 	_mesh_compile_pipelines_for_surface(p_surface, p_global, RSE::PIPELINE_SOURCE_MESH, r_pipeline_pairs, p_record);
@@ -8810,8 +8831,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardClustered::ShaderData *shader = static_cast<SceneShaderForwardClustered::ShaderData *>(
-				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) :
-											   shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) : shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (shader == nullptr) {
 			continue;
 		}
@@ -8847,7 +8867,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.instanced = mesh_storage->mesh_needs_instance(p_mesh, true);
 		// Both incremental edits and overrides are render-thread hints. Avoid
 		// revisiting an identical layout on repeated material assignments.
-		if (_submit_mesh_surface(surface, global_pipeline_data, hint, p_background_compilation ? nullptr : &pipeline_pairs, true, hint && p_background_compilation) == PreloadResult::RETRY) {
+		if (_submit_mesh_surface(surface, global_pipeline_data, hint, p_background_compilation ? nullptr : &pipeline_pairs, true, hint && p_background_compilation, p_override_shader.is_valid()) == PreloadResult::RETRY) {
 			if (incremental) {
 				mesh_storage->queue_pipeline_surface(p_mesh, i);
 			} else {

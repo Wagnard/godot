@@ -30,6 +30,8 @@
 
 #include "resource_loader.h"
 
+#include "resource_load_observer.h"
+
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/core_bind.h"
@@ -721,6 +723,11 @@ String ResourceLoader::_validate_local_path(const String &p_path) {
 
 Error ResourceLoader::load_threaded_request(const String &p_path, const String &p_type_hint, bool p_use_sub_threads, CacheMode p_cache_mode) {
 	Ref<ResourceLoader::LoadToken> token = _load_start(p_path, p_type_hint, p_use_sub_threads ? LOAD_THREAD_DISTRIBUTE : LOAD_THREAD_SPAWN_SINGLE, p_cache_mode, true);
+	if (token.is_valid()) {
+		if (ResourceLoadObserver::Callback scene_request = ResourceLoadObserver::scene_request.load()) {
+			scene_request(token->local_path);
+		}
+	}
 	return token.is_valid() ? OK : FAILED;
 }
 

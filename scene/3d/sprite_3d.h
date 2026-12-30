@@ -124,6 +124,9 @@ protected:
 	void _queue_redraw();
 
 public:
+	// The quad exists before the sprite gets a texture and can be detached from the instance.
+	RID get_sprite_mesh() const { return mesh; }
+
 	void set_centered(bool p_center);
 	bool is_centered() const;
 

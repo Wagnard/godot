@@ -32,6 +32,8 @@
 
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 
+#include "core/config/project_settings.h"
+#include "core/io/resource_load_observer.h"
 #include "core/object/worker_thread_pool.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
@@ -79,6 +81,20 @@ struct PendingShader {
 Mutex pending_mutex;
 HashMap<String, PendingShader> pending_shaders;
 SafeFlag has_pending_shaders;
+
+// Only paths cross threads. Material construction, RID use and ownership
+// stay with the SceneTree, just like explicit preload groups.
+Mutex native_mutex;
+HashSet<String> native_scenes;
+LocalVector<String> native_pending;
+SafeFlag has_native_pending;
+void request_native_scene(const String &p_path) {
+	MutexLock lock(native_mutex);
+	if (native_scenes.erase(p_path)) {
+		native_pending.push_back(p_path);
+		has_native_pending.set();
+	}
+}
 } // namespace
 
 Ref<Shader> ScenePipelinePreload::_take_embedded_shader(const Shader *p_shader) {
@@ -183,6 +199,13 @@ Ref<Shader> ScenePipelinePreload::_prepare_embedded_shader(const PackedStringArr
 }
 
 ScenePipelinePreload::~ScenePipelinePreload() {
+	if (!native_inventory.is_empty()) {
+		ResourceLoadObserver::scene_request.store(nullptr);
+		MutexLock native_lock(native_mutex);
+		native_scenes.clear();
+		native_pending.clear();
+		has_native_pending.clear();
+	}
 	if (include_job) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 		if (include_job->task != WorkerThreadPool::INVALID_TASK_ID && !pool->try_cancel_task(include_job->task)) {
@@ -207,6 +230,19 @@ ScenePipelinePreload::~ScenePipelinePreload() {
 }
 
 ScenePipelinePreload::ScenePipelinePreload(const Dictionary &p_catalog) {
+	const Variant inventory = ProjectSettings::get_singleton()->get_setting("rendering/pipeline_compilation/_native_inventory", Variant());
+	if (inventory.get_type() == Variant::DICTIONARY) {
+		native_inventory = inventory;
+		if (!native_inventory.is_empty()) {
+			MutexLock lock(native_mutex);
+			for (const KeyValue<Variant, Variant> &entry : native_inventory) {
+				if (entry.key.get_type() == Variant::STRING && entry.value.get_type() == Variant::ARRAY) {
+					native_scenes.insert(entry.key);
+				}
+			}
+			ResourceLoadObserver::scene_request.store(&request_native_scene);
+		}
+	}
 	// A shared layout counts towards each group's progress. The pipeline
 	// map still compiles each key only once.
 	using Layout = Pair<Pair<uint64_t, uint64_t>, uint32_t>;
@@ -329,7 +365,57 @@ bool ScenePipelinePreload::request_group(const String &p_name) {
 	return false;
 }
 
+void ScenePipelinePreload::_update_native(RenderingServer *p_rs) {
+	LocalVector<String> requested;
+	{
+		MutexLock lock(native_mutex);
+		requested = std::move(native_pending);
+		has_native_pending.clear();
+	}
+	for (const String &path : requested) {
+		const Array layouts = native_inventory[path];
+		for (const Variant &layout : layouts) {
+			if (layout.get_type() != Variant::ARRAY) {
+				continue;
+			}
+			const Array fields = layout;
+			if (fields.size() != 3 || fields[0].get_type() != Variant::PACKED_BYTE_ARRAY ||
+					fields[1].get_type() != Variant::INT || fields[2].get_type() != Variant::INT ||
+					int64_t(fields[2]) < 0 || int64_t(fields[2]) >= RSE::PRIMITIVE_MAX || int64_t(fields[1]) <= 0) {
+				continue;
+			}
+			RenderingServerTypes::PipelineSurface surface;
+			surface.prefer_offscreen_msaa = true;
+			surface.format = surface.shadow_format = uint64_t(fields[1]);
+			surface.primitive = surface.shadow_primitive = RSE::PrimitiveType(int64_t(fields[2]));
+			native_requests.push_back({ fields[0], surface });
+		}
+	}
+	// The real meshes may be decoding textures on another thread. No
+	// resources are loaded here and no scene is marked ready by these hints.
+	for (uint32_t i = 0; i < 16 && native_next < native_requests.size(); i++) {
+		const Request &request = native_requests[native_next++];
+		const Ref<BaseMaterial3D> *material = materials.getptr(request.shader);
+		if (!material) {
+			material = &materials.insert(request.shader, BaseMaterial3D::from_pipeline_shader_description(request.shader))->value;
+		}
+		if (material->is_valid()) {
+			const RID shader = (*material)->get_shader_rid();
+			if (shader.is_valid()) {
+				p_rs->mesh_precompile_surface(shader, request.surface);
+			}
+		}
+	}
+	if (native_next == native_requests.size()) {
+		native_requests.clear();
+		native_next = 0;
+	}
+}
+
 void ScenePipelinePreload::update(RenderingServer *p_rs) {
+	if (has_native_pending.is_set() || native_next < native_requests.size()) {
+		_update_native(p_rs);
+	}
 	if (request_order.is_empty()) {
 		return;
 	}

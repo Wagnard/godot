@@ -592,8 +592,9 @@ void SceneTree::initialize() {
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	if (!Engine::get_singleton()->is_editor_hint() && RenderingServer::get_singleton()->get_rendering_device()) {
 		const Variant inventory = ProjectSettings::get_singleton()->get_setting("rendering/pipeline_compilation/_scene_inventory");
-		if (inventory.get_type() == Variant::DICTIONARY && !Dictionary(inventory).is_empty()) {
-			pipeline_preload = memnew(ScenePipelinePreload(inventory));
+		const Dictionary catalog = inventory.get_type() == Variant::DICTIONARY ? Dictionary(inventory) : Dictionary();
+		if (!catalog.is_empty() || ProjectSettings::get_singleton()->has_setting("rendering/pipeline_compilation/_native_inventory")) {
+			pipeline_preload = memnew(ScenePipelinePreload(catalog));
 			const PackedStringArray startup = GLOBAL_GET("rendering/pipeline_compilation/startup_groups");
 			for (const String &group : startup) {
 				pipeline_preload->request_group(group);

@@ -71,6 +71,10 @@ class ScenePipelinePreload {
 	// loading the real material reuses its shader and its pipeline map.
 	HashMap<String, Ref<Shader>> shaders;
 	HashMap<Variant, Ref<BaseMaterial3D>> materials;
+	Dictionary native_inventory;
+	LocalVector<Request> native_requests;
+	uint32_t native_next = 0;
+	void _update_native(RenderingServer *p_rs);
 	String loading;
 	Ref<ResourceLoader::LoadToken> load_token;
 	uint32_t group_index = 0;

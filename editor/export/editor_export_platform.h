@@ -160,10 +160,13 @@ private:
 
 	static FilteredCache _get_filtered_cache(const HashSet<String> &p_paths);
 
+	struct SceneProgramDependencies;
 	struct FileExportCache {
 		uint64_t source_modified_time = 0;
 		String source_md5;
 		String saved_path;
+		String scene_program_hash;
+		Array native_layouts;
 		bool used = false;
 	};
 
@@ -173,7 +176,7 @@ private:
 	bool _export_customize_scene_resources(Node *p_root, Node *p_node, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _is_editable_ancestor(Node *p_root, Node *p_node);
 
-	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save);
+	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, SceneProgramDependencies *p_program_dependencies);
 
 protected:
 	struct ExportNotifier {

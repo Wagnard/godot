@@ -33,12 +33,14 @@
 STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 
 #include "core/config/engine.h"
+#include "core/io/resource_loader.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/os/os.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/3d/multimesh_instance_3d.h"
+#include "scene/3d/sprite_3d.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/material.h"
 #include "scene/resources/packed_scene.h"
@@ -233,8 +235,11 @@ void GeometryInstance3D::_notification(int p_what) {
 }
 
 void GeometryInstance3D::_materials_changed() {
-	if (material_preload_queued || get_base().is_null() || Engine::get_singleton()->is_editor_hint() ||
-			(!Object::cast_to<MeshInstance3D>(this) && !Object::cast_to<MultiMeshInstance3D>(this))) {
+	if (material_preload_queued || Engine::get_singleton()->is_editor_hint()) {
+		return;
+	}
+	const bool sprite = Object::cast_to<SpriteBase3D>(this);
+	if (!sprite && (get_base().is_null() || (!Object::cast_to<MeshInstance3D>(this) && !Object::cast_to<MultiMeshInstance3D>(this)))) {
 		return;
 	}
 	// A detached instance under construction on a worker is private to it.
@@ -244,6 +249,12 @@ void GeometryInstance3D::_materials_changed() {
 	}
 	material_preload_on_enter = false;
 	if (RS::get_singleton()->get_rendering_device()) {
+		// A detached sprite's quad is complete at construction. Its first
+		// material can be submitted before the rest of the scene is built.
+		if (sprite && Thread::is_main_thread() && !is_inside_tree() && !ResourceLoader::is_within_load()) {
+			_precompile_materials();
+			return;
+		}
 		// Coalesce setters, including changes made while instantiating a scene.
 		material_preload_queued = MessageQueue::get_main_singleton()->push_callable(callable_mp(this, &GeometryInstance3D::_precompile_materials)) == OK;
 	}
@@ -251,17 +262,31 @@ void GeometryInstance3D::_materials_changed() {
 
 void GeometryInstance3D::_precompile_materials() {
 	material_preload_queued = false;
-	if (is_queued_for_deletion() || get_base().is_null()) {
+	if (is_queued_for_deletion()) {
 		return;
 	}
+	const SpriteBase3D *sprite = Object::cast_to<SpriteBase3D>(this);
 	const MeshInstance3D *mesh_instance = Object::cast_to<MeshInstance3D>(this);
-	const Variant mesh_resource = mesh_instance ? Variant(mesh_instance->get_mesh()) : Variant(Object::cast_to<MultiMeshInstance3D>(this)->get_multimesh());
-	RenderingServerTypes::PipelineSurface primitive;
-	const Ref<Mesh> source = SceneState::get_pipeline_mesh(mesh_resource, primitive);
-	if (source.is_null() || (mesh_instance && source->get_rid() != get_base())) {
-		return;
+	Ref<Mesh> source;
+	RID mesh;
+	if (sprite) {
+		mesh = sprite->get_sprite_mesh();
+		if (mesh.is_null() || (get_base().is_valid() && get_base() != mesh)) {
+			return;
+		}
+	} else {
+		if (get_base().is_null()) {
+			return;
+		}
+		const Variant mesh_resource = mesh_instance ? Variant(mesh_instance->get_mesh()) : Variant(Object::cast_to<MultiMeshInstance3D>(this)->get_multimesh());
+		RenderingServerTypes::PipelineSurface primitive;
+		source = SceneState::get_pipeline_mesh(mesh_resource, primitive);
+		if (source.is_null() || (mesh_instance && source->get_rid() != get_base())) {
+			return;
+		}
+		mesh = source->get_rid();
 	}
-	const auto submit = [mesh = source->get_rid()](Ref<Material> p_material, int p_surface) {
+	const auto submit = [mesh](Ref<Material> p_material, int p_surface) {
 		for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
 			const RID shader = p_material->get_shader_rid();
 			if (shader.is_null()) {

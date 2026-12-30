@@ -32,6 +32,7 @@
 #include "editor_export_platform.compat.inc"
 
 #include "core/config/project_settings.h"
+#include "core/core_bind.h"
 #include "core/crypto/crypto_core.h"
 #include "core/extension/gdextension.h"
 #include "core/io/delta_encoding.h"
@@ -40,6 +41,7 @@
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
 #include "core/io/image.h"
 #include "core/io/image_loader.h"
+#include "core/io/resource_importer.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/io/resource_uid.h"
@@ -48,6 +50,7 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/os/shared_object.h"
+#include "core/string/string_builder.h"
 #include "core/string/translation.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
@@ -63,6 +66,14 @@
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
+
+#ifdef RD_ENABLED
+#include "scene/resources/material.h"
+#ifndef _3D_DISABLED
+#include "scene/3d/mesh_instance_3d.h"
+#endif
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#endif
 
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
@@ -1053,16 +1064,113 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 	return changed;
 }
 
-String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save) {
+#ifdef RD_ENABLED
+static void _collect_scene_programs(Node *p_node, Array &r_layouts) {
+#ifndef _3D_DISABLED
+	if (const MeshInstance3D *instance = Object::cast_to<MeshInstance3D>(p_node)) {
+		// Read the final overrides on the export instance. Store only the shader
+		// recipe and layout, never the textures or the geometry. Deformed meshes
+		// need the runtime skeleton and remain on the ordinary scene path.
+		RenderingServerTypes::PipelineSurface primitive;
+		const Ref<Mesh> mesh = SceneState::get_pipeline_mesh(instance->get_mesh(), primitive);
+		if (mesh.is_valid() && (primitive.format || mesh->get_blend_shape_count() == 0)) {
+			const int count = primitive.format ? 1 : mesh->get_surface_count();
+			for (int i = 0; i < count; i++) {
+				const uint64_t format = primitive.format ? primitive.format : uint64_t(mesh->surface_get_format(i));
+				if (format & RSE::ARRAY_FORMAT_BONES) {
+					continue;
+				}
+				Ref<Material> active = instance->get_material_override();
+				if (active.is_null() && i < instance->get_surface_override_material_count()) {
+					active = instance->get_surface_override_material(i);
+				}
+				if (active.is_null()) {
+					active = mesh->surface_get_material(i);
+				}
+				const Ref<BaseMaterial3D> base = active;
+				if (base.is_null() || base->get_transparency() != BaseMaterial3D::TRANSPARENCY_DISABLED) {
+					continue;
+				}
+				const PackedByteArray description = base->get_pipeline_shader_description();
+				if (!description.is_empty()) {
+					Array layout;
+					layout.push_back(description);
+					layout.push_back(int64_t(format));
+					layout.push_back(int64_t(mesh->surface_get_primitive_type(i)));
+					if (!r_layouts.has(layout)) {
+						r_layouts.push_back(layout);
+					}
+				}
+			}
+		}
+	}
+#endif
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		_collect_scene_programs(p_node->get_child(i), r_layouts);
+	}
+}
+#endif
+
+// The final scene can inherit both its mesh and its materials from other
+// resources. Use the editor's resolved dependency graph, once per export.
+// The importer already records source and output checksums for large assets.
+struct EditorExportPlatform::SceneProgramDependencies {
+	HashMap<String, String> hashes;
+
+	String get_hash(const String &p_path) {
+		if (const String *known = hashes.getptr(p_path)) {
+			return *known;
+		}
+		// Missing or circular dependencies make the scene ineligible for reuse.
+		hashes.insert(p_path, String());
+		int index;
+		EditorFileSystemDirectory *dir = EditorFileSystem::get_singleton()->find_file(p_path, &index);
+		if (!dir) {
+			return String();
+		}
+
+		StringBuilder input;
+		input.append(p_path);
+		if (FileAccess::exists(p_path + ".import")) {
+			const String metadata = FileAccess::get_md5(p_path + ".import");
+			const String checksum = ResourceFormatImporter::get_singleton()->get_import_base_path(p_path) + ".md5";
+			const String imported = FileAccess::get_md5(FileAccess::exists(checksum) ? checksum : p_path);
+			if (metadata.is_empty() || imported.is_empty()) {
+				return String();
+			}
+			input.append(metadata);
+			input.append(imported);
+		} else {
+			const String source = FileAccess::get_md5(p_path);
+			if (source.is_empty()) {
+				return String();
+			}
+			input.append(source);
+		}
+		for (const String &dependency : dir->get_file_deps(index)) {
+			const String hash = get_hash(dependency);
+			if (hash.is_empty()) {
+				return String();
+			}
+			input.append(hash);
+		}
+		const String hash = input.as_string().md5_text();
+		hashes[p_path] = hash;
+		return hash;
+	}
+};
+
+String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, SceneProgramDependencies *p_program_dependencies) {
 	if (!p_force_save && customize_resources_plugins.is_empty() && customize_scenes_plugins.is_empty()) {
 		return p_path; // do none
 	}
 
-	// Check if a cache exists
+	const String scene_program_hash = p_program_dependencies ? p_program_dependencies->get_hash(p_path) : String();
 	if (export_cache.has(p_path)) {
 		FileExportCache &fec = export_cache[p_path];
 
-		if (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path)) {
+		const bool programs_match = !p_program_dependencies || (!scene_program_hash.is_empty() && fec.scene_program_hash == scene_program_hash);
+		if (programs_match && (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path))) {
 			// Destination file exists (was not erased) or not needed
 
 			uint64_t mod_time = FileAccess::get_modified_time(p_path);
@@ -1097,6 +1205,7 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 	}
 
 	fec.source_md5 = md5;
+	fec.scene_program_hash = scene_program_hash;
 
 	// Check if it should convert
 
@@ -1126,6 +1235,11 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 			}
 		}
 
+#ifdef RD_ENABLED
+		if (p_program_dependencies) {
+			_collect_scene_programs(node, fec.native_layouts);
+		}
+#endif
 		Ref<PackedScene> export_scene;
 		PackedInt32Array pipeline_surfaces;
 		if (modified || p_force_save) {
@@ -1513,7 +1627,14 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	// A cache hit skips scene packing, including generation of the pipeline inventory.
-	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 3;
+	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 5;
+	bool collect_programs = false;
+#ifdef RD_ENABLED
+	collect_programs = bool(p_preset->get("shader_baker/enabled")) && RendererRD::MaterialStorage::get_singleton();
+#endif
+	// Never reuse a headless entry as a valid empty inventory.
+	custom_resources_hash = hash_murmur3_one_32(collect_programs, custom_resources_hash);
+	SceneProgramDependencies program_dependencies;
 	const bool convert_text_to_binary = get_project_setting(p_preset, "editor/export/convert_text_resources_to_binary");
 	custom_resources_hash = hash_murmur3_one_32(SCENE_PIPELINE_SURFACES_VERSION, custom_resources_hash);
 	custom_resources_hash = hash_murmur3_one_32(convert_text_to_binary, custom_resources_hash);
@@ -1528,12 +1649,19 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			String l = f->get_line();
 			while (l != String()) {
 				Vector<String> fields = l.split("::");
-				if (fields.size() == 4) {
+				if (fields.size() == 6) {
 					FileExportCache fec;
 					const String &path = fields[0];
 					fec.source_md5 = fields[1].strip_edges();
 					fec.source_modified_time = fields[2].strip_edges().to_int();
 					fec.saved_path = fields[3];
+					fec.scene_program_hash = fields[5];
+					if (!fields[4].is_empty()) {
+						const Variant layouts = CoreBind::Marshalls::get_singleton()->base64_to_variant(fields[4]);
+						if (layouts.get_type() == Variant::ARRAY) {
+							fec.native_layouts = layouts;
+						}
+					}
 					fec.used = false; // Assume unused until used.
 					export_cache[path] = fec;
 				}
@@ -1645,7 +1773,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 			// Before doing this, try to see if it can be customized.
-			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false);
+			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false, collect_programs && type == "PackedScene" ? &program_dependencies : nullptr);
 
 			if (export_path != path) {
 				// It was actually customized.
@@ -1776,7 +1904,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			} else {
 				// Customization only happens if plugins did not take care of it before.
 				bool force_binary = convert_text_to_binary && (path.has_extension("tres") || path.has_extension("tscn"));
-				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary);
+				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary, collect_programs && type == "PackedScene" ? &program_dependencies : nullptr);
 
 				if (export_path != path) {
 					// Add a remap entry.
@@ -1917,6 +2045,19 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	String config_file = "project.binary";
 	String engine_cfb = EditorPaths::get_singleton()->get_temp_dir().path_join("tmp" + config_file);
 	ProjectSettings::CustomMap custom_map = get_custom_project_settings(p_preset);
+#ifdef RD_ENABLED
+	if (collect_programs) {
+		Dictionary native_inventory;
+		for (const KeyValue<String, FileExportCache> &entry : export_cache) {
+			if (entry.value.used && !entry.value.native_layouts.is_empty() && paths.has(entry.key)) {
+				native_inventory[entry.key] = entry.value.native_layouts;
+			}
+		}
+		if (!native_inventory.is_empty()) {
+			custom_map["rendering/pipeline_compilation/_native_inventory"] = native_inventory;
+		}
+	}
+#endif
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	if (!pipeline_groups.is_empty()) {
 		Dictionary unavailable;
@@ -2036,7 +2177,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		if (f.is_valid()) {
 			for (const KeyValue<String, FileExportCache> &E : export_cache) {
 				if (E.value.used) {
-					f->store_line(E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path);
+					const String layouts = E.value.native_layouts.is_empty() ? String() : CoreBind::Marshalls::get_singleton()->variant_to_base64(E.value.native_layouts);
+					f->store_line(E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path + "::" + layouts + "::" + E.value.scene_program_hash);
 				}
 			}
 		} else {
