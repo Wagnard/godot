@@ -149,6 +149,16 @@ static bool dlssg_is_provider() {
 	return provider;
 }
 
+// Whether an evaluation was recorded. slEvaluateFeature() returns eWarnOutOfVRAM once the evaluation is recorded, when the
+// process uses all of its video memory budget (Streamline 2.14.16, sl.common/commonInterface.cpp): the image and its history are good.
+static bool dlss_evaluation_done(sl::Result p_result) {
+	if (p_result == sl::Result::eWarnOutOfVRAM) {
+		WARN_PRINT_ONCE("DLSS: the video memory budget is used up. The image is still upscaled, but performance may drop.");
+		return true;
+	}
+	return p_result == sl::Result::eOk;
+}
+
 // Texture layout/state constants (avoid including Vulkan/D3D12 headers here).
 static constexpr uint64_t DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY = 5;
 // Vulkan: NGX writes the DLSS output, so the render graph holds it as a storage image (GENERAL layout).
@@ -1214,13 +1224,13 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 			}
 			// Use DLSS Ray Reconstruction
 			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS_RR, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
-			if (result != sl::Result::eOk) {
+			if (!dlss_evaluation_done(result)) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Ray Reconstruction. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		} else if (StreamlineContext::get().streamline_capabilities.dlss_available) {
 			// Use regular DLSS
 			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
-			if (result != sl::Result::eOk) {
+			if (!dlss_evaluation_done(result)) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		}
@@ -1264,7 +1274,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		{ // Evaluate NIS
 			const sl::BaseStructure *inputs[] = { &context->viewport };
 			sl::Result result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureNIS, *p_payload.frame_token, inputs, 1, nativeCmdlist);
-			if (result != sl::Result::eOk) {
+			if (!dlss_evaluation_done(result)) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		}
