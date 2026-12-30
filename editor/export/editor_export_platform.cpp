@@ -74,6 +74,7 @@
 #include "scene/3d/gpu_particles_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/3d/multimesh_instance_3d.h"
+#include "scene/main/scene_pipeline_samples.h"
 #include "scene/resources/3d/sprite_pipeline.h"
 #endif
 #include "servers/rendering/renderer_rd/shader_rd.h"
@@ -2148,6 +2149,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		HashMap<String, Dictionary> descriptions;
 		HashMap<String, PackedStringArray> instances;
 		SceneState::PipelinePreloadDiagnostics diagnostics;
+		const Dictionary samples = bool(get_project_setting(p_preset, "rendering/pipeline_compilation/use_development_samples")) ? ScenePipelineSamples::read_for_export(paths) : Dictionary();
 		const bool allow_embedded_shader_source = !p_preset->get_enc_pck();
 		Dictionary catalog;
 		for (const KeyValue<Variant, Variant> &group : pipeline_groups) {
@@ -2199,6 +2201,9 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					descriptions[scene] = unavailable;
 				}
 				entries.push_back(descriptions[scene]);
+				if (samples.has(scene) && descriptions[scene].get("unavailable_scenes", 1) == Variant(0)) {
+					entries.append_array(samples[scene]);
+				}
 				if (const PackedStringArray *children = instances.getptr(scene)) {
 					for (const String &child : *children) {
 						queue.push_back(child);
@@ -2219,6 +2224,13 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		}
 		if (!diagnostics.first_encrypted_shader.is_empty()) {
 			add_message(EXPORT_MESSAGE_WARNING, TTR("Pipeline Compilation"), vformat(TTR("Pipeline groups have partial coverage. Pack encryption is enabled, so embedded shader sources were omitted from project.binary. First occurrence at %s."), diagnostics.first_encrypted_shader));
+		}
+		// An extension may create geometry directly in RenderingServer, with
+		// no scene node to attribute it to. Keep those observations separate.
+		if (samples.has("@rd")) {
+			Array shared = catalog.get("@recorded", Array());
+			shared.append_array(samples["@rd"]);
+			catalog["@recorded"] = shared;
 		}
 		custom_map["rendering/pipeline_compilation/_scene_inventory"] = catalog;
 	}

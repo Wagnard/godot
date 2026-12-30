@@ -42,6 +42,7 @@
 #include "core/version.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/texture.h"
+#include "servers/rendering/renderer_rd/pipeline_sample_capture.h"
 #include "servers/rendering/rendering_rt_material_state.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -2027,6 +2028,11 @@ void fragment() {)";
 	// We must create the shader outside the shader_map_mutex to avoid potential deadlocks with
 	// other tasks in the WorkerThreadPool simultaneously creating materials, which
 	// may also hold the shared shader_map_mutex lock.
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (RendererRD::PipelineSampleCapture::active.is_set()) {
+		RendererRD::PipelineSampleCapture::register_material(code, get_pipeline_shader_description());
+	}
+#endif
 	RID new_shader = RS::get_singleton()->shader_create_from_code(code);
 	RS::get_singleton()->shader_set_builtin_standard_3d(new_shader, true);
 

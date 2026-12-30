@@ -49,6 +49,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "scene/main/multiplayer_api.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_pipeline_preload.h"
+#include "scene/main/scene_pipeline_samples.h"
 #include "scene/main/viewport.h"
 #include "scene/main/window.h"
 #include "scene/resources/environment.h"
@@ -749,6 +750,11 @@ void SceneTree::iteration_end() {
 
 bool SceneTree::process(double p_time) {
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+#ifdef TOOLS_ENABLED
+	if (singleton == this) {
+		ScenePipelineSamples::update();
+	}
+#endif
 	if (pipeline_preload) {
 		pipeline_preload->update(RenderingServer::get_singleton());
 	}
@@ -957,6 +963,11 @@ void SceneTree::process_tweens(double p_delta, bool p_physics) {
 
 void SceneTree::finalize() {
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+#ifdef TOOLS_ENABLED
+	if (singleton == this) {
+		ScenePipelineSamples::finish();
+	}
+#endif
 	if (pipeline_preload) {
 		memdelete(pipeline_preload);
 		pipeline_preload = nullptr;
@@ -2302,6 +2313,14 @@ SceneTree::SceneTree() {
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	GLOBAL_DEF("rendering/pipeline_compilation/scene_groups", Dictionary());
 	GLOBAL_DEF("rendering/pipeline_compilation/startup_groups", PackedStringArray());
+#ifdef TOOLS_ENABLED
+	GLOBAL_DEF("rendering/pipeline_compilation/use_development_samples", false);
+	// Main loads autoloads and the main scene before initialize(). Register
+	// their shaders as they are created, even if no node is in the tree yet.
+	if (singleton == this && !Engine::get_singleton()->is_editor_hint() && RenderingServer::get_singleton() && RenderingServer::get_singleton()->get_rendering_device()) {
+		ScenePipelineSamples::begin();
+	}
+#endif
 #endif
 
 	process_group_call_queue_allocator = memnew(CallQueue::Allocator(64));
@@ -2478,6 +2497,12 @@ SceneTree::SceneTree() {
 }
 
 SceneTree::~SceneTree() {
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	// Startup can fail before the main loop reaches finalize().
+	if (singleton == this) {
+		ScenePipelineSamples::finish();
+	}
+#endif
 	if (prev_scene_id.is_valid()) {
 		Node *prev_scene = ObjectDB::get_instance<Node>(prev_scene_id);
 		memdelete(prev_scene);

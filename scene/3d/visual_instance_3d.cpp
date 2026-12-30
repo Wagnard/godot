@@ -41,6 +41,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "scene/3d/mesh_instance_3d.h"
 #include "scene/3d/multimesh_instance_3d.h"
 #include "scene/3d/sprite_3d.h"
+#include "scene/main/scene_pipeline_samples.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/material.h"
 #include "scene/resources/packed_scene.h"
@@ -229,6 +230,11 @@ VisualInstance3D::~VisualInstance3D() {
 
 #ifdef RD_ENABLED
 void GeometryInstance3D::_notification(int p_what) {
+#ifdef TOOLS_ENABLED
+	if (p_what == NOTIFICATION_ENTER_TREE && Thread::is_main_thread()) {
+		ScenePipelineSamples::queue(get_instance_id());
+	}
+#endif
 	if (p_what == NOTIFICATION_ENTER_TREE && material_preload_on_enter) {
 		_materials_changed();
 	}
@@ -286,6 +292,11 @@ void GeometryInstance3D::_precompile_materials() {
 		}
 		mesh = source->get_rid();
 	}
+#ifdef TOOLS_ENABLED
+	if (is_inside_tree()) {
+		ScenePipelineSamples::queue(get_instance_id());
+	}
+#endif
 	const auto submit = [mesh](Ref<Material> p_material, int p_surface) {
 		for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
 			const RID shader = p_material->get_shader_rid();

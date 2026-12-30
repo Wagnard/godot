@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/camera_reprojection.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/pipeline_sample_capture.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -8213,6 +8214,11 @@ void RenderForwardClustered::_mesh_generate_all_pipelines_for_surface_cache(Geom
 	surface.pt_rr_transparency_layer = (p_surface_cache->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) && _rr_transparency_layer_shader(p_surface_cache->shader, surface.pt_rasterized);
 	// As _fill_render_list_chunk() sends a surface to the path tracer's transparent pass: rt_pass_flags, or the instance's fade.
 	surface.pt_transparent = (p_surface_cache->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) || uses_fade;
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (RendererRD::PipelineSampleCapture::active.is_set()) {
+		RendererRD::PipelineSampleCapture::observe(surface.shader->code, surface.shader->path, surface.surface_format, surface.surface_shadow_format, surface.primitive, surface.primitive_shadow, p_surface_cache->owner->data->base_type == RSE::INSTANCE_PARTICLES, surface.instanced);
+	}
+#endif
 	_mesh_compile_pipelines_for_surface(surface, p_global, RSE::PIPELINE_SOURCE_SURFACE);
 	_mesh_generate_extra_pipelines_for_surface_cache(p_surface_cache);
 }

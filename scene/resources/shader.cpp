@@ -40,6 +40,7 @@
 #include "core/object/class_db.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/texture.h"
+#include "servers/rendering/renderer_rd/pipeline_sample_capture.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_preprocessor.h"
@@ -82,6 +83,11 @@ void Shader::_recompile() {
 
 void Shader::set_path(const String &p_path, bool p_take_over) {
 	Resource::set_path(p_path, p_take_over);
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (RendererRD::PipelineSampleCapture::active.is_set()) {
+		RendererRD::PipelineSampleCapture::register_resource(preprocessed_code, p_path);
+	}
+#endif
 
 	if (shader_rid.is_valid()) {
 		RS::get_singleton()->shader_set_path_hint(shader_rid, p_path);
@@ -126,6 +132,11 @@ void Shader::set_code(const String &p_code) {
 		preprocessor_rt.preprocess(p_code, path, preprocessed_code_rt);
 	}
 
+#if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (RendererRD::PipelineSampleCapture::active.is_set()) {
+		RendererRD::PipelineSampleCapture::register_resource(preprocessed_code, get_path().is_empty() ? include_path : get_path());
+	}
+#endif
 	// Try to get the shader type from the final, fully preprocessed shader code.
 	String type = ShaderLanguage::get_shader_type(preprocessed_code);
 

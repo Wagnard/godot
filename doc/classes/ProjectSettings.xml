@@ -3538,6 +3538,12 @@
 		<member name="rendering/pipeline_compilation/startup_groups" type="PackedStringArray" setter="" getter="" default="PackedStringArray()">
 			Names of groups from [member rendering/pipeline_compilation/scene_groups] to request in order at startup, without waiting for completion. Empty by default. Groups not listed here remain available through [method SceneTree.preload_pipeline_group].
 		</member>
+		<member name="rendering/pipeline_compilation/use_development_samples" type="bool" setter="" getter="" default="false">
+			When enabled, running the project from the editor records combinations of external spatial shaders and supported static mesh layouts under scenes named in [member rendering/pipeline_compilation/scene_groups]. The next export can add them to the matching groups if the shader and scene are included in the export.
+			Recording begins before autoloads and the main scene are loaded. Each session updates a single file under [code].godot/pipeline_samples[/code] when observations change. Stopping the game from the editor keeps the last completed save, which can miss about one second of changes. Exiting the game normally saves pending changes.
+			Forward+ and Mobile also record layouts observed by the rendering server, including extension meshes, particle draw passes and supported built-in materials. The exporter places these observations in the shared [code]@recorded[/code] group because a surface can have no scene node. Request this group along with the scene groups you need. Unnamed shaders can only be matched to a unique project shader with identical preprocessed source or a known built-in material. Samples contain no shader source or driver binaries.
+			Exporting never starts a play session. With this option disabled, the exporter ignores previous samples. Removing the local samples or exporting from a fresh checkout gives the ordinary scene groups. Scripts can still generate unobserved combinations at runtime.
+		</member>
 		<member name="rendering/reflections/reflection_atlas/reflection_count" type="int" setter="" getter="" default="64">
 			Number of cubemaps to store in the reflection atlas. The number of [ReflectionProbe]s in a scene will be limited by this amount. A higher number requires more VRAM.
 		</member>
