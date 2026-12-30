@@ -1503,7 +1503,12 @@ uint32_t RenderForwardClusteredPT::_view_rt_flags(RID p_env, const Ref<RenderSce
 	if ((rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED) && RendererRD::NRDDenoiser::is_available()) {
 		bool rr_runs = p_render_buffers.is_valid() ? _resolve_scale_3d_mode(p_render_buffers) == SCALE_3D_DLSS : p_preload_dlss;
 #ifdef STREAMLINE_ENABLED
-		rr_runs = rr_runs && StreamlineContext::get().streamline_capabilities.dlss_rr_available;
+		// During SR allocation a resize temporarily uses bilinear scaling.
+		// Keep preparing RR for this target instead of building a transient
+		// NRD variant. A permanent fallback clears the pending target.
+		const StreamlineContext &sl_ctx = StreamlineContext::get();
+		const bool pending_sr = sl_ctx.sr_pending_target.is_valid() && p_render_buffers.is_valid() && sl_ctx.sr_pending_target == p_render_buffers->get_render_target();
+		rr_runs = (rr_runs || pending_sr) && sl_ctx.streamline_capabilities.dlss_rr_available;
 #else
 		rr_runs = false;
 #endif
@@ -1517,6 +1522,16 @@ uint32_t RenderForwardClusteredPT::_view_rt_flags(RID p_env, const Ref<RenderSce
 bool RenderForwardClusteredPT::_view_trace_rt_flags(RID p_env, const Ref<RenderSceneBuffersRD> &p_render_buffers, uint32_t &r_rt_flags) const {
 	const SceneShaderRaytracing *rt_shader = raytracing->get_shader();
 	const uint32_t asked_flags = _view_rt_flags(p_env, p_render_buffers);
+#ifdef STREAMLINE_ENABLED
+	// RR cannot evaluate while SR owns the allocator. Use the same raster
+	// fallback for culling and drawing as when waiting for the RT pipeline.
+	// Keep building the requested RR variant, including across a resize.
+	const StreamlineContext &sl_ctx = StreamlineContext::get();
+	if ((asked_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED) &&
+			(sl_ctx.sr_allocating || (sl_ctx.sr_pending_target.is_valid() && sl_ctx.sr_pending_target == p_render_buffers->get_render_target()))) {
+		return false;
+	}
+#endif
 	if (rt_shader->is_pipeline_bundle_ready(asked_flags)) {
 		r_rt_flags = asked_flags;
 		return true;

@@ -30,9 +30,8 @@
 
 #include "streamline_context.h"
 
-#include "core/os/os.h"
-
 #include "core/io/dir_access.h"
+#include "core/os/os.h"
 
 #ifdef D3D12_ENABLED
 #include "drivers/d3d12/fsr_frame_generation_d3d12.h"
@@ -247,6 +246,7 @@ bool StreamlineContext::select_adapter(const sl::AdapterInfo &p_adapter_info, bo
 }
 
 void StreamlineContext::shutdown() {
+	MutexLock config_lock(configuration_mutex);
 	if (slShutdown) {
 		slShutdown();
 	}
@@ -317,6 +317,7 @@ void StreamlineContext::apply_frame_generation_features(bool p_fsr) {
 	if (want_dlssg == dlssg_loaded && want_reflex == reflex_loaded) {
 		return;
 	}
+	MutexLock config_lock(configuration_mutex);
 	// slSetFeatureLoaded() requires an idle pipeline and no concurrent DXGI/D3D/Vulkan calls
 	// (ProgrammingGuide.md, 2.14): it rebuilds the interposer's hook lists. Unloaded features are
 	// unhooked, so the function pointers are fetched again below.
@@ -366,6 +367,7 @@ void StreamlineContext::apply_frame_generation_features(bool p_fsr) {
 }
 
 bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_height, int &r_render_width, int &r_render_height) {
+	MutexLock config_lock(configuration_mutex);
 	if (slDLSSGetOptimalSettings == nullptr || !streamline_capabilities.dlss_available) {
 		return false;
 	}
@@ -429,6 +431,7 @@ void StreamlineContext::dlssg_disable() {
 	reflex_set_required_by_dlssg(false);
 
 	if (slDLSSGSetOptions && (uint32_t)dlssg_viewport != UINT_MAX) {
+		MutexLock config_lock(configuration_mutex);
 		WARN_PRINT("Force disabling DLSS-G on viewport: " + itos((unsigned int)StreamlineContext::get().dlssg_viewport));
 
 		sl::DLSSGOptions dlssGOptions{};
@@ -484,6 +487,7 @@ void StreamlineContext::dlssg_unload_present_tick() {
 }
 
 void StreamlineContext::reflex_set_options(const sl::ReflexOptions &opts) {
+	MutexLock config_lock(configuration_mutex);
 	STREAMLINE_GAME_ONLY; // Disable reflex for editor or project settings.
 
 	reflex_options = opts;
@@ -576,6 +580,7 @@ void StreamlineContext::dlssg_report_status(const sl::ViewportHandle &p_viewport
 }
 
 void StreamlineContext::pcl_set_options(const sl::PCLOptions &opts) {
+	MutexLock config_lock(configuration_mutex);
 	STREAMLINE_GAME_ONLY; // Disable PCL for editor or project settings.
 
 	pcl_options = opts;

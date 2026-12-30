@@ -62,6 +62,7 @@ public:
 		// (MotionVectorsStore::decode()) has z in [-1,1] and y flipped: do not merge the two.
 		Projection prev_cam_projection;
 		Transform3D prev_cam_transform;
+		RID render_target;
 		bool on_main_window = false; // This view is the one shown on the main window (FSRFrameGenerationEffect::is_on_main_window()).
 		bool dlss_g = false;
 		int dlss_g_frames = 1; // Generated frames between two rendered ones: 1 = 2x, 2 = 3x, 3 = 4x.
@@ -100,6 +101,7 @@ public:
 
 class DLSSEffect {
 public:
+	~DLSSEffect();
 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
 	void upscale(const DLSSContext::Parameters &p_params);
 	bool is_ready(DLSSContext *context);

@@ -36,6 +36,9 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/variant/typed_array.h"
+#ifdef STREAMLINE_ENABLED
+#include "drivers/streamline/streamline_context.h"
+#endif
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_language.h"
@@ -2276,7 +2279,16 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 }
 #endif
 
+static bool _is_upscaler_initializing() {
+#ifdef STREAMLINE_ENABLED
+	return StreamlineContext::get().sr_initializing.load();
+#else
+	return false;
+#endif
+}
+
 void RenderingServer::_bind_methods() {
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("is_upscaler_initializing"), &_is_upscaler_initializing);
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);

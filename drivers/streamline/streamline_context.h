@@ -31,7 +31,10 @@
 #pragma once
 
 #ifdef STREAMLINE_ENABLED
+#include "core/math/vector2i.h"
+#include "core/os/mutex.h"
 #include "core/string/ustring.h"
+#include "core/templates/rid.h"
 #include "drivers/streamline/streamline_data.h"
 #include "drivers/streamline/streamline_headers.h"
 
@@ -180,6 +183,27 @@ public:
 	void shutdown();
 
 	static StreamlineContext &get();
+
+	// Serialize Streamline configuration with explicit SR allocation.
+	// If both locks are needed, take this before the swap-chain mutex.
+	// The worker never needs the swap chain, the render thread or replay.
+	Mutex configuration_mutex;
+	std::atomic<bool> sr_initializing{ false }; // Until evaluation, cancellation or failure.
+	bool sr_allocating = false; // Render thread only. Delay optimal settings queries during allocation.
+	// Render thread only. A resize can replace the DLSS context, but not the
+	// render target. Keep the loading signal with that view until submission.
+	RID sr_pending_target;
+	bool sr_view_seen = false;
+
+	void cancel_sr_wait(RID p_target) {
+		if (sr_pending_target.is_valid() && sr_pending_target == p_target) {
+			sr_pending_target = RID();
+			sr_initializing.store(false);
+		}
+	}
+#if defined(D3D12_ENABLED) && defined(THREADS_ENABLED)
+	bool allocate_sr_d3d12(void *p_device, sl::ViewportHandle p_view, Size2i p_in, Size2i p_out);
+#endif
 
 	sl::FrameToken *last_token = nullptr;
 	// Our own frame index, handed to slGetNewFrameToken. See get_new_frame_token().

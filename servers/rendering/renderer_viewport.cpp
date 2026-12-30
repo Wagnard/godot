@@ -178,6 +178,11 @@ Vector<RendererViewport::Viewport *> RendererViewport::_sort_active_viewports() 
 }
 
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+	p_viewport->retry_dlss_configuration = false;
+#ifdef STREAMLINE_ENABLED
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	bool wants_dlss = false;
+#endif
 	if (p_viewport->render_buffers.is_valid()) {
 		if (p_viewport->size.width == 0 || p_viewport->size.height == 0) {
 			p_viewport->render_buffers.unref();
@@ -285,6 +290,17 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
+#ifdef STREAMLINE_ENABLED
+			// Reconfiguration can retire the preparing viewport. Do not wait
+			// for its worker in slDLSSGetOptimalSettings. Recheck the latest
+			// requested size and mode when the private allocation has drained.
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS && sl_ctx.sr_allocating) {
+				p_viewport->retry_dlss_configuration = true;
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+			}
+#endif
+
 			int target_width;
 			int target_height;
 			int render_width;
@@ -385,9 +401,17 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_frame_generation_multiplier(p_viewport->frame_generation_multiplier);
 			rb_config.set_use_debanding(p_viewport->use_debanding);
 
+#ifdef STREAMLINE_ENABLED
+			wants_dlss = scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS || p_viewport->retry_dlss_configuration;
+#endif
 			p_viewport->render_buffers->configure(&rb_config);
 		}
 	}
+#ifdef STREAMLINE_ENABLED
+	if (!wants_dlss) {
+		sl_ctx.cancel_sr_wait(p_viewport->render_target);
+	}
+#endif
 }
 
 void RendererViewport::_draw_3d(Viewport *p_viewport) {
@@ -411,6 +435,13 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 
 	// Only a viewport shown on a window can be the one a frame generator generates.
 	const bool shown_on_window = p_viewport->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID && p_viewport->view_count == 1 && !p_viewport->use_xr;
+#ifdef STREAMLINE_ENABLED
+	// A temporarily bilinear view has no DLSS callback during a resize.
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	if (p_viewport->retry_dlss_configuration && shown_on_window && p_viewport->viewport_to_screen == DisplayServerEnums::MAIN_WINDOW_ID && sl_ctx.sr_pending_target == p_viewport->render_target) {
+		sl_ctx.sr_view_seen = true;
+	}
+#endif
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
 	RSG::rasterizer->set_frame_generation_source(shown_on_window && p_viewport->viewport_to_screen == DisplayServerEnums::MAIN_WINDOW_ID ? p_viewport->render_target : RID());
@@ -437,6 +468,11 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 }
 
 void RendererViewport::_draw_viewport(Viewport *p_viewport) {
+#ifdef STREAMLINE_ENABLED
+	if (p_viewport->retry_dlss_configuration && !StreamlineContext::get().sr_allocating) {
+		_configure_3d_render_buffers(p_viewport);
+	}
+#endif
 	if (p_viewport->measure_render_time) {
 		String rt_id = "vp_begin_" + itos(p_viewport->self.get_id());
 		RSG::utilities->capture_timestamp(rt_id);
@@ -1322,6 +1358,11 @@ void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+#ifdef STREAMLINE_ENABLED
+	if (p_screen != DisplayServerEnums::MAIN_WINDOW_ID) {
+		StreamlineContext::get().cancel_sr_wait(viewport->render_target);
+	}
+#endif
 	if (p_screen != DisplayServerEnums::INVALID_WINDOW_ID) {
 		// If using OpenGL we can optimize this operation by rendering directly to system_fbo
 		// instead of rendering to fbo and copying to system_fbo after
@@ -1451,6 +1492,11 @@ void RendererViewport::viewport_set_disable_3d(RID p_viewport, bool p_disable) {
 	ERR_FAIL_NULL(viewport);
 
 	viewport->disable_3d = p_disable;
+#ifdef STREAMLINE_ENABLED
+	if (p_disable) {
+		StreamlineContext::get().cancel_sr_wait(viewport->render_target);
+	}
+#endif
 }
 
 void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
@@ -1866,6 +1912,9 @@ bool RendererViewport::free(RID p_rid) {
 	if (viewport_owner.owns(p_rid)) {
 		Viewport *viewport = viewport_owner.get_or_null(p_rid);
 
+#ifdef STREAMLINE_ENABLED
+		StreamlineContext::get().cancel_sr_wait(viewport->render_target);
+#endif
 		RSG::texture_storage->render_target_free(viewport->render_target);
 		RSG::light_storage->shadow_atlas_free(viewport->shadow_atlas);
 		if (viewport->render_buffers.is_valid()) {

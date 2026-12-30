@@ -62,6 +62,7 @@ public:
 		RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::VIEWPORT_ANISOTROPY_4X;
 		bool fsr_enabled = false;
 		bool dlss_enabled = false;
+		bool retry_dlss_configuration = false;
 		bool frame_generation = false;
 		int frame_generation_multiplier = 2;
 		uint32_t jitter_phase_count = 0;

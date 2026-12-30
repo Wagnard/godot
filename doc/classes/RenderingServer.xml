@@ -2214,6 +2214,13 @@
 				Returns [code]true[/code] if our code is currently executing on the rendering thread.
 			</description>
 		</method>
+		<method name="is_upscaler_initializing" qualifiers="static">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] while the main window is preparing DLSS Super Resolution asynchronously on Direct3D 12, up to the first evaluation attempt. A loading screen can poll this without synchronizing the rendering thread. Continue drawing the 3D view while waiting.
+				Returns [code]false[/code] before the first 3D frames start preparation, for other upscalers, during synchronous setup, and after cancellation or completion. This does not indicate whether DLSS is available or whether evaluation succeeded. Use a timeout when waiting for preparation to finish.
+			</description>
+		</method>
 		<method name="light_area_set_normalize_energy">
 			<return type="void" />
 			<param index="0" name="light" type="RID" />

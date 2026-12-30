@@ -39,6 +39,7 @@
 
 #ifdef ENABLE_DLSS
 #include "core/os/os.h"
+#include "core/os/thread.h"
 #include "drivers/streamline/streamline.h"
 #include "drivers/streamline/streamline_context.h"
 #include "servers/rendering/renderer_rd/effects/camera_reprojection.h"
@@ -156,6 +157,48 @@ static constexpr uint64_t DLSS_VK_IMAGE_LAYOUT_GENERAL = 1;
 // legacy barriers may only meet Godot's enhanced barriers there.
 static constexpr uint64_t DLSS_D3D12_RESOURCE_STATE_COMMON = 0x0;
 
+// One cold SR preparation at most. The render thread owns the job and its
+// viewport handle. Replay supplies options and constants before handing it
+// off. Only an independent command list and private textures reach the worker.
+struct SRPreparation {
+	enum State {
+		RECORDING,
+		QUEUED,
+		ALLOCATING,
+		SUCCEEDED,
+		FAILED,
+		CANCELLED,
+	};
+	std::atomic<State> state{ RECORDING };
+	bool retired = false;
+	sl::ViewportHandle viewport{ 0 };
+	Size2i input_size;
+	Size2i output_size;
+	void *device = nullptr;
+	Thread worker;
+
+	static void allocate(void *p_data) {
+		auto &job = *static_cast<SRPreparation *>(p_data);
+		Thread::set_name("DLSS SR setup");
+		bool success = false;
+#if defined(D3D12_ENABLED) && defined(THREADS_ENABLED)
+		StreamlineContext &sl_ctx = StreamlineContext::get();
+		{
+			MutexLock lock(sl_ctx.configuration_mutex);
+			if (sl_ctx.slAllocateResources && sl_ctx.slSetTag && !sl_ctx.dlssg_loaded) {
+				success = sl_ctx.allocate_sr_d3d12(job.device, job.viewport, job.input_size, job.output_size);
+			}
+		}
+#endif
+		job.state.store(success ? SUCCEEDED : FAILED);
+	}
+};
+
+static SRPreparation *sr_job = nullptr;
+static bool sr_attempted = false;
+static int dlss_contexts = 0;
+static void poll_sr_preparation(bool p_shutdown = false);
+
 // The graph usage in upscale() and the state announced to Streamline in _upscale_internal() must agree,
 // or Streamline issues its barriers from a state the resource is not in.
 static bool dlss_output_is_storage(RID p_output) {
@@ -187,6 +230,10 @@ struct DLSSCallbackPayload {
 	DLSSEffect *effect = nullptr;
 	DLSSContext::Parameters params;
 	bool drives_frame_generation = false; // DLSSEffect::drive_frame_generation()'s answer. params.dlss_g is false without it.
+	bool warmup = false;
+	bool configured = false;
+	bool finish_setup = false;
+	SRPreparation *preparation = nullptr;
 	sl::FrameToken *frame_token = nullptr;
 	bool output_storage = false;
 	DLSSResolvedTexture color;
@@ -240,6 +287,14 @@ static void dlss_capture_hudless(RendererRD::DLSSCallbackPayload *p_payload) {
 }
 
 void RendererRD::DLSSEffect::finalize_frame_callbacks() {
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	if (!sl_ctx.sr_view_seen) {
+		// A hidden view or a view that stopped drawing 3D cannot finish setup.
+		// The worker still owns its queue and must drain normally.
+		sl_ctx.cancel_sr_wait(sl_ctx.sr_pending_target);
+	}
+	sl_ctx.sr_view_seen = false;
+	poll_sr_preparation();
 	for (DLSSCallbackPayload *payload : dlss_pending_payloads) {
 		dlss_capture_hudless(payload);
 	}
@@ -250,6 +305,15 @@ namespace RendererRD {
 class DLSSContextInner : public DLSSContext {
 public:
 	sl::ViewportHandle viewport;
+	Size2i input_size;
+	bool mode_deferred = false;
+
+	void resolve_mode() {
+		MutexLock lock(StreamlineContext::get().configuration_mutex);
+		currentDlssOptions.mode = find_optimal_mode(currentDlssOptions.outputWidth, currentDlssOptions.outputHeight, input_size.x, input_size.y, currentOptimalSettings);
+		mode_deferred = false;
+	}
+
 	sl::Constants constants;
 	sl::DLSSOptions currentDlssOptions;
 	sl::DLSSOptimalSettings currentOptimalSettings;
@@ -348,6 +412,74 @@ public:
 static Vector<unsigned int> g_dlss_freeViewportIndices;
 static unsigned int g_dlss_viewportIndex = 1;
 
+// Waiting for replay only covers submitted frames. A callback still in the
+// current graph holds a pointer to both the context and the preparation.
+static void drain_sr_recording(SRPreparation &p_job) {
+	if (p_job.state.load() == SRPreparation::RECORDING) {
+		RD::get_singleton()->_flush_and_stall_for_all_frames();
+	}
+}
+
+// Only teardown joins an unfinished worker. A retired context keeps its
+// viewport number reserved until allocation and the private GPU fence end.
+static void poll_sr_preparation(bool p_shutdown) {
+	if (!sr_job) {
+		return;
+	}
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	SRPreparation &job = *sr_job;
+	SRPreparation::State state = job.state.load();
+	if (p_shutdown) {
+		RD::get_singleton()->wait_for_frame_threads();
+		drain_sr_recording(job);
+	} else if (state == SRPreparation::RECORDING || state == SRPreparation::ALLOCATING) {
+		return;
+	} else if (state == SRPreparation::QUEUED && !job.retired) {
+		job.state.store(SRPreparation::ALLOCATING);
+		print_verbose("DLSS SR: preparing resources on a worker.");
+		job.worker.start(SRPreparation::allocate, &job);
+		if (job.worker.is_started()) {
+			return;
+		}
+		job.state.store(SRPreparation::FAILED);
+	}
+
+	if (job.worker.is_started()) {
+		job.worker.wait_to_finish();
+	}
+	if (job.retired) {
+		job.state.store(SRPreparation::CANCELLED);
+	}
+	state = job.state.load();
+	// On shutdown a surviving context still owns its viewport and will free it.
+	if (state == SRPreparation::SUCCEEDED) {
+		print_verbose("DLSS SR: resources ready for evaluation.");
+	} else if (job.retired || !p_shutdown) {
+		// A failed allocation may have created part of the feature. Let the
+		// unmodified first evaluation retry lazily on a clean viewport.
+		MutexLock lock(sl_ctx.configuration_mutex);
+		if (sl_ctx.slFreeResources) {
+			sl_ctx.slFreeResources(sl::kFeatureDLSS, job.viewport);
+		}
+		if (state == SRPreparation::CANCELLED) {
+			print_verbose("DLSS SR: retired the cancelled preparation.");
+			g_dlss_freeViewportIndices.push_back((uint32_t)job.viewport);
+		} else {
+			WARN_PRINT("DLSS SR setup failed. Falling back to allocation at first evaluation.");
+		}
+	}
+	sl_ctx.sr_allocating = false;
+	memdelete(sr_job);
+	sr_job = nullptr;
+}
+
+DLSSEffect::~DLSSEffect() {
+	poll_sr_preparation(true);
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	sl_ctx.sr_pending_target = RID();
+	sl_ctx.sr_initializing.store(false);
+}
+
 DLSSContextInner::~DLSSContextInner() {
 	// Order matters: flush, null every resource tag, then free. The viewport index is reused by
 	// the next context, and Streamline caches driver data per native resource.
@@ -355,14 +487,26 @@ DLSSContextInner::~DLSSContextInner() {
 
 	// Frames already handed to the replay thread run their callbacks (which may enable DLSS-G) first.
 	RD::get_singleton()->wait_for_frame_threads();
+	--dlss_contexts;
+	if (frame_generation_view == this) {
+		frame_generation_view = nullptr;
+	}
+	if (sr_job && sr_job->viewport == viewport) {
+		// This view has never evaluated or tagged any frame resource. Drop
+		// the view now and return its ID only after the worker drains.
+		drain_sr_recording(*sr_job);
+		sr_job->retired = true;
+		return;
+	}
+	if (mode_deferred) {
+		g_dlss_freeViewportIndices.push_back((uint32_t)viewport);
+		return;
+	}
 
 	// DLSS-G must be off before the buffers it reads are recreated; nothing else turns it off
 	// once this context is gone.
 	if (sl_ctx.dlssg_viewport == viewport) {
 		sl_ctx.dlssg_disable();
-	}
-	if (frame_generation_view == this) {
-		frame_generation_view = nullptr;
 	}
 
 	if (sl_ctx.slFreeResources != nullptr || sl_ctx.slSetTag != nullptr) {
@@ -371,6 +515,7 @@ DLSSContextInner::~DLSSContextInner() {
 		RD::get_singleton()->_flush_and_stall_for_all_frames();
 	}
 
+	MutexLock config_lock(sl_ctx.configuration_mutex);
 	if (sl_ctx.slSetTag != nullptr) {
 		// eValidUntilPresent tags must be nulled before their resources are destroyed, so Streamline
 		// releases its references. Untagging a type that was never tagged is a no-op.
@@ -419,6 +564,7 @@ DLSSContextInner::~DLSSContextInner() {
 }
 
 DLSSContextInner::DLSSContextInner() {
+	++dlss_contexts;
 	if (g_dlss_freeViewportIndices.size() == 0) {
 		g_dlss_freeViewportIndices.push_back(g_dlss_viewportIndex++);
 	}
@@ -429,9 +575,13 @@ DLSSContextInner::DLSSContextInner() {
 DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
 	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
 
-	context->currentDlssOptions.mode = context->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, context->currentOptimalSettings);
+	context->input_size = p_internal_size;
 	context->currentDlssOptions.outputWidth = p_target_size.width;
 	context->currentDlssOptions.outputHeight = p_target_size.height;
+	context->mode_deferred = sr_job != nullptr;
+	if (!context->mode_deferred) {
+		context->resolve_mode();
+	}
 
 	context->is_d3d12 = (RD::get_singleton()->get_device_api_name().to_lower() == "d3d12");
 
@@ -467,10 +617,35 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	// Asked before the warmup: the main window's view keeps its place while a change of quality makes its context again.
 	const bool drives_frame_generation = drive_frame_generation(context, p_params.dlss_g, p_params.on_main_window);
 
-	// Delay enablement
+	// No evaluation can overlap the private allocation. Keep the signal
+	// with the preparing view even if it gets a new context on resize.
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	const bool owns_setup = p_params.on_main_window && sl_ctx.sr_pending_target.is_valid() && sl_ctx.sr_pending_target == p_params.render_target;
+	if (owns_setup) {
+		sl_ctx.sr_view_seen = true;
+	}
+	poll_sr_preparation();
+	if (sr_job) {
+		return;
+	}
+	if (context->mode_deferred) {
+		context->resolve_mode();
+	}
+
+	bool warmup = false;
 	if (context->delay > 0) {
 		--context->delay;
-		return;
+#if defined(D3D12_ENABLED) && defined(THREADS_ENABLED)
+		warmup = !sr_attempted && dlss_contexts == 1 && sl_ctx.is_game && context->is_d3d12 &&
+				p_params.on_main_window && !p_params.dlss_rr && !p_params.dlss_g && !sl_ctx.dlssg_loaded &&
+				!sl_ctx.reflex_is_running() && !FSRFrameGenerationD3D12::is_requested() &&
+				sl_ctx.slDLSSSetOptions && sl_ctx.slAllocateResources && sl_ctx.slFreeResources &&
+				sl_ctx.slSetConstants && sl_ctx.slSetTag && sl_ctx.streamline_capabilities.dlss_available &&
+				context->currentDlssOptions.mode != sl::DLSSMode::eOff;
+#endif
+		if (!warmup || context->delay == 0) {
+			return;
+		}
 	}
 
 	// If DLSS is not loaded, escape early
@@ -488,7 +663,7 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	context->last_effect = this;
 
 	// The compositor's HUD-less capture, later in this frame, follows the request of the view that drives frame generation.
-	if (drives_frame_generation) {
+	if (drives_frame_generation && !warmup) {
 		frame_generation_dlssg_requested = p_params.dlss_g && dlssg_is_provider();
 	}
 
@@ -499,6 +674,31 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	payload->params.dlss_g = p_params.dlss_g && drives_frame_generation;
 	payload->drives_frame_generation = drives_frame_generation;
 	payload->frame_token = sl_frame_token();
+	if (warmup) {
+		// Options and constants use the real replay token. No image is read
+		// or written here. The worker never receives the token or the view.
+		payload->hudless_final = true;
+		payload->warmup = true;
+		if (context->delay == 1) {
+			sr_attempted = true;
+			sr_job = memnew(SRPreparation);
+			sr_job->device = (void *)RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_LOGICAL_DEVICE);
+			sr_job->viewport = context->viewport;
+			sr_job->input_size = context->input_size;
+			sr_job->output_size = Size2i(context->currentDlssOptions.outputWidth, context->currentDlssOptions.outputHeight);
+			payload->preparation = sr_job;
+			sl_ctx.sr_pending_target = p_params.render_target;
+			sl_ctx.sr_view_seen = true;
+			sl_ctx.sr_allocating = true;
+			sl_ctx.sr_initializing.store(true);
+		}
+		RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_upscale_internal_graph_callback, payload, VectorView<RD::CallbackResource>());
+		return;
+	}
+	payload->finish_setup = owns_setup;
+	if (owns_setup) {
+		sl_ctx.sr_pending_target = RID();
+	}
 	payload->output_storage = dlss_output_is_storage(p_params.output);
 	payload->color = dlss_resolve_texture(p_params.color);
 	payload->output = dlss_resolve_texture(p_params.output);
@@ -789,6 +989,11 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 
 	dlss_callback_lap(DLSS_SECTION_CONSTANTS);
 
+	if (p_payload.warmup) {
+		p_payload.configured = true;
+		return;
+	}
+
 	// Tag resources
 	if (StreamlineContext::get().slSetTag != nullptr) {
 		// Color, output, depth, motion, five DLSS-RR guides, the transparency layer, DLSS-G HUD-less color and UI alpha, and the
@@ -1019,6 +1224,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
 		}
+		if (use_dlss_rr && (!context->evaluated || !context->evaluated_rr)) {
+			print_verbose("DLSS RR: first evaluation completed.");
+		}
 		context->evaluated = true;
 		context->evaluated_rr = use_dlss_rr;
 		context->history_lost = false;
@@ -1115,6 +1323,15 @@ void RendererRD::DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDri
 	}
 	dlss_callback_stats.lap_usec = OS::get_singleton()->get_ticks_usec();
 	payload->effect->_upscale_internal(p_command_buffer, *payload);
+	if (payload->preparation) {
+		payload->preparation->state.store(payload->configured ? SRPreparation::QUEUED : SRPreparation::FAILED);
+	}
+	if (payload->finish_setup) {
+		if (payload->context->evaluated) {
+			print_verbose(vformat("DLSS SR: first evaluation completed at %dx%d.", payload->context->currentDlssOptions.outputWidth, payload->context->currentDlssOptions.outputHeight));
+		}
+		StreamlineContext::get().sr_initializing.store(false);
+	}
 	memdelete(payload);
 	dlss_callback_lap(DLSS_SECTION_REST);
 	if (dlss_callback_stats.enabled > 0 && ++dlss_callback_stats.calls == 240) {
@@ -1159,6 +1376,7 @@ bool DLSSEffect::rr_reads_responsivity_mask() {
 bool DLSSEffect::frame_generation_wants_hudless() {
 	return false;
 }
+DLSSEffect::~DLSSEffect() = default;
 DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
 	return nullptr;
 }
