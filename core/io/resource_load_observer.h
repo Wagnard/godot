@@ -38,5 +38,6 @@
 // The observer must be a static function, safe to call from any requesting thread.
 struct ResourceLoadObserver {
 	using Callback = void (*)(const String &);
+	inline static std::atomic<Callback> request{ nullptr };
 	inline static std::atomic<Callback> scene_request{ nullptr };
 };

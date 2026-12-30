@@ -30,6 +30,8 @@
 
 #include "shader_rd.h"
 
+#include "shader_preload_rd.h"
+
 #include "core/config/engine.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
@@ -647,6 +649,27 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
 
 static const char *shader_file_header = "GDSC";
 static const uint32_t cache_file_version = 4;
+
+RID ShaderPreloadRD::load_compute(const String &p_directory, const String &p_key) {
+	if (p_directory.is_empty() || p_key.length() != 40 || !p_key.is_valid_hex_number(false)) {
+		return RID();
+	}
+	const String api = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
+	Ref<FileAccess> f = FileAccess::open(p_directory.path_join(p_key + "." + api + ".cache"), FileAccess::READ);
+	if (f.is_null() || f->get_length() < 16) {
+		return RID();
+	}
+	char magic[5] = {};
+	if (f->get_buffer((uint8_t *)magic, 4) != 4 || String(magic) != shader_file_header || f->get_32() != cache_file_version || f->get_32() != 1) {
+		return RID();
+	}
+	const uint32_t size = f->get_32();
+	if (!size || size > INT32_MAX || size != f->get_length() - f->get_position()) {
+		return RID();
+	}
+	const Vector<uint8_t> bytecode = f->get_buffer(size);
+	return bytecode.size() == size ? RD::get_singleton()->shader_create_from_bytecode(bytecode) : RID();
+}
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);

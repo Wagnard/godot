@@ -166,6 +166,7 @@ private:
 		String source_md5;
 		String saved_path;
 		String scene_program_hash;
+		PackedStringArray particle_programs;
 		Array native_layouts;
 		bool used = false;
 	};

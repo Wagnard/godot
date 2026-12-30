@@ -30,10 +30,15 @@
 
 #include "particles_storage.h"
 
+#include "core/config/project_settings.h"
+#include "core/io/resource_load_observer.h"
+#include "core/object/callable_mp.h"
 #include "servers/rendering/renderer_rd/effects/sort_effects.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/renderer_rd/shader_preload_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
@@ -146,6 +151,15 @@ void process() {
 
 		ParticleProcessMaterialData *md = static_cast<ParticleProcessMaterialData *>(material_storage->material_get_data(particles_shader.default_material, MaterialStorage::SHADER_TYPE_PARTICLES));
 		particles_shader.default_shader_rd = particles_shader.shader.version_get_shader(md->shader_data->version, 0);
+		const Variant inventory = ProjectSettings::get_singleton()->get_setting("rendering/pipeline_compilation/_particle_inventory", Variant());
+		if (inventory.get_type() == Variant::DICTIONARY && !ShaderRD::get_shader_cache_res_dir().is_empty()) {
+			process_inventory = inventory;
+			if (!process_inventory.is_empty()) {
+				const String group_dir = particles_shader.shader.version_get_cache_file_relative_path(md->shader_data->version, 0, "").get_base_dir();
+				process_directory = ShaderRD::get_shader_cache_res_dir().path_join(group_dir);
+				ResourceLoadObserver::request.store(&_request_processes);
+			}
+		}
 
 		Vector<RD::Uniform> uniforms;
 
@@ -189,6 +203,12 @@ void process() {
 }
 
 ParticlesStorage::~ParticlesStorage() {
+	ResourceLoadObserver::request.store(nullptr);
+	for (const KeyValue<String, PreparedProcess *> &entry : prepared_processes) {
+		if (entry.value) {
+			memdelete(entry.value);
+		}
+	}
 	for (int i = 0; i <= ParticlesShader::MAX_USERDATAS; i++) {
 		for (int j = 0; j < ParticlesShader::COPY_MODE_MAX; j++) {
 			particles_shader.copy_pipelines[i][j].free();
@@ -1210,7 +1230,7 @@ void ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 
 	//todo should maybe compute all particle systems together?
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, m->shader_data->pipeline.get_rid());
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, m->shader_data->get_pipeline());
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, particles_shader.base_uniform_set, BASE_UNIFORM_SET);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_particles->particles_material_uniform_set, MATERIAL_UNIFORM_SET);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_particles->collision_textures_uniform_set, COLLISION_TEXTURTES_UNIFORM_SET);
@@ -1506,6 +1526,9 @@ void ParticlesStorage::_particles_update_buffers(Particles *particles) {
 	}
 }
 void ParticlesStorage::update_particles() {
+	if (!process_queue.is_empty()) {
+		_drain_process_queue();
+	}
 	if (!particle_update_list.first()) {
 		return;
 	}
@@ -1842,7 +1865,7 @@ void ParticlesStorage::ParticlesShaderData::set_code(const String &p_code) {
 	if (version.is_null()) {
 		version = particles_storage->particles_shader.shader.version_create();
 	} else {
-		pipeline.free();
+		free_pipeline();
 	}
 
 	for (uint32_t i = 0; i < ParticlesShader::MAX_USERDATAS; i++) {
@@ -1860,7 +1883,14 @@ void ParticlesStorage::ParticlesShaderData::set_code(const String &p_code) {
 
 	//update pipelines
 
-	pipeline.create_compute_pipeline(particles_storage->particles_shader.shader.version_get_shader(version, 0));
+	const RID process_shader = particles_storage->particles_shader.shader.version_get_shader(version, 0);
+	if (!particles_storage->process_directory.is_empty()) {
+		const String cache_file = particles_storage->particles_shader.shader.version_get_cache_file_relative_path(version, 0, RD::get_singleton()->get_device_api_name()).get_file();
+		prepared = particles_storage->_take_process(cache_file.get_slice(".", 0));
+	}
+	if (!prepared) {
+		pipeline.create_compute_pipeline(process_shader);
+	}
 
 	valid = true;
 }
@@ -1881,8 +1911,117 @@ Pair<ShaderRD *, RID> ParticlesStorage::ParticlesShaderData::get_native_shader_a
 	return { &ParticlesStorage::get_singleton()->particles_shader.shader, version };
 }
 
-ParticlesStorage::ParticlesShaderData::~ParticlesShaderData() {
+ParticlesStorage::PreparedProcess::~PreparedProcess() {
 	pipeline.free();
+	RD::get_singleton()->free_rid(shader);
+}
+
+void ParticlesStorage::_request_processes(const String &p_path) {
+	// Explicit requests only. Do not recursively preload every dependency.
+	if ((p_path.has_extension("tscn") || p_path.has_extension("scn")) && RS::get_singleton()) {
+		RS::get_singleton()->call_on_render_thread(callable_mp_static(&ParticlesStorage::_prepare_processes).bind(p_path));
+	}
+}
+
+void ParticlesStorage::_prepare_processes(const String &p_path) {
+	ParticlesStorage *storage = get_singleton();
+	if (!storage) {
+		return;
+	}
+	const Variant *entry = storage->process_inventory.getptr(p_path);
+	if (!entry || entry->get_type() != Variant::PACKED_STRING_ARRAY) {
+		return;
+	}
+	const PackedStringArray keys = *entry;
+	{
+		MutexLock lock(storage->process_mutex);
+		for (const String &key : keys) {
+			if (storage->prepared_processes.size() >= 64) {
+				break;
+			}
+			if (!storage->requested_processes.has(key)) {
+				storage->requested_processes.insert(key);
+				storage->prepared_processes.insert(key, nullptr);
+				storage->process_queue.push_back(key);
+			}
+		}
+	}
+	storage->_drain_process_queue();
+}
+
+void ParticlesStorage::_drain_process_queue() {
+	// update_particles() may also run for individual viewports. Account for
+	// every attempted read, including misses, across all requests this frame.
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (process_frame != frame) {
+		process_frame = frame;
+		process_attempts = 0;
+	}
+	while (!process_queue.is_empty() && process_attempts < 16) {
+		const String key = process_queue.front()->get();
+		process_queue.pop_front();
+		process_attempts++;
+		{
+			MutexLock lock(process_mutex);
+			if (!prepared_processes.has(key)) {
+				continue; // The actual material already took the normal path.
+			}
+		}
+
+		const RID shader = ShaderPreloadRD::load_compute(process_directory, key);
+		if (shader.is_null()) {
+			MutexLock lock(process_mutex);
+			prepared_processes.erase(key);
+			continue;
+		}
+		MutexLock lock(process_mutex);
+		if (!prepared_processes.has(key)) {
+			RD::get_singleton()->free_rid(shader);
+			continue;
+		}
+		PreparedProcess *job = memnew(PreparedProcess);
+		job->shader = shader;
+		job->pipeline.create_compute_pipeline(shader);
+		prepared_processes.insert(key, job);
+	}
+}
+
+ParticlesStorage::PreparedProcess *ParticlesStorage::_take_process(const String &p_key) {
+	MutexLock lock(process_mutex);
+	// Material decoding can precede the first scene request for this program.
+	// In that case a later preload would reserve an unused slot.
+	requested_processes.insert(p_key);
+	PreparedProcess **pending = prepared_processes.getptr(p_key);
+	if (!pending) {
+		return nullptr;
+	}
+	PreparedProcess *job = *pending;
+	prepared_processes.erase(p_key);
+	return job;
+}
+
+RID ParticlesStorage::ParticlesShaderData::get_pipeline() {
+	if (prepared) {
+		const RID result = prepared->pipeline.get_rid();
+		if (result.is_valid()) {
+			return result;
+		}
+		free_pipeline();
+		pipeline.create_compute_pipeline(ParticlesStorage::get_singleton()->particles_shader.shader.version_get_shader(version, 0));
+	}
+	return pipeline.get_rid();
+}
+
+void ParticlesStorage::ParticlesShaderData::free_pipeline() {
+	if (prepared) {
+		memdelete(prepared);
+		prepared = nullptr;
+	}
+	pipeline.free();
+}
+
+ParticlesStorage::ParticlesShaderData::~ParticlesShaderData() {
+	free_pipeline();
 
 	if (version.is_valid()) {
 		ParticlesStorage::get_singleton()->particles_shader.shader.version_free(version);

@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/list.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
@@ -360,6 +361,26 @@ private:
 
 	/* Particle Shader */
 
+	// Keep the deferred job stationary even when ownership passes to a material.
+	struct PreparedProcess {
+		RID shader;
+		PipelineDeferredRD pipeline;
+		~PreparedProcess();
+	};
+	Dictionary process_inventory;
+	String process_directory;
+	Mutex process_mutex;
+	HashMap<String, PreparedProcess *> prepared_processes;
+	HashSet<String> requested_processes;
+	// Render thread only. Requests and all viewports share the same budget.
+	List<String> process_queue;
+	uint64_t process_frame = UINT64_MAX;
+	uint32_t process_attempts = 0;
+	void _drain_process_queue();
+	static void _request_processes(const String &p_path);
+	static void _prepare_processes(const String &p_path);
+	PreparedProcess *_take_process(const String &p_key);
+
 	struct ParticlesShaderData : public MaterialStorage::ShaderData {
 		bool valid = false;
 		RID version;
@@ -373,6 +394,10 @@ private:
 		String code;
 
 		PipelineDeferredRD pipeline;
+
+		PreparedProcess *prepared = nullptr;
+		RID get_pipeline();
+		void free_pipeline();
 
 		bool uses_time = false;
 

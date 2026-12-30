@@ -68,10 +68,13 @@
 #include "scene/resources/texture.h"
 
 #ifdef RD_ENABLED
+#include "scene/2d/gpu_particles_2d.h"
 #include "scene/resources/material.h"
 #ifndef _3D_DISABLED
+#include "scene/3d/gpu_particles_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
 #endif
+#include "servers/rendering/renderer_rd/shader_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #endif
 
@@ -1065,8 +1068,15 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 }
 
 #ifdef RD_ENABLED
-static void _collect_scene_programs(Node *p_node, Array &r_layouts) {
+static void _collect_scene_programs(Node *p_node, PackedStringArray &r_programs, Array &r_layouts) {
+	Ref<Material> material;
+	if (GPUParticles2D *particles = Object::cast_to<GPUParticles2D>(p_node)) {
+		material = particles->get_process_material();
+	}
 #ifndef _3D_DISABLED
+	if (GPUParticles3D *particles = Object::cast_to<GPUParticles3D>(p_node)) {
+		material = particles->get_process_material();
+	}
 	if (const MeshInstance3D *instance = Object::cast_to<MeshInstance3D>(p_node)) {
 		// Read the final overrides on the export instance. Store only the shader
 		// recipe and layout, never the textures or the geometry. Deformed meshes
@@ -1105,8 +1115,23 @@ static void _collect_scene_programs(Node *p_node, Array &r_layouts) {
 		}
 	}
 #endif
+	if (material.is_valid()) {
+		RendererRD::MaterialStorage::ShaderDataUsers users;
+		RendererRD::MaterialStorage::ShaderData *data = users.add(material->get_rid(), RendererRD::MaterialStorage::SHADER_TYPE_PARTICLES);
+		if (data) {
+			const Pair<ShaderRD *, RID> version = data->get_native_shader_and_version();
+			if (version.first && version.second.is_valid()) {
+				// Only the version ID is portable. The renderer supplies its own API
+				// and group directory. Never include source or GPU binaries here.
+				const String key = version.first->version_get_cache_file_relative_path(version.second, 0, "").get_file().get_slice(".", 0);
+				if (!key.is_empty() && !r_programs.has(key)) {
+					r_programs.push_back(key);
+				}
+			}
+		}
+	}
 	for (int i = 0; i < p_node->get_child_count(); i++) {
-		_collect_scene_programs(p_node->get_child(i), r_layouts);
+		_collect_scene_programs(p_node->get_child(i), r_programs, r_layouts);
 	}
 }
 #endif
@@ -1237,7 +1262,7 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 
 #ifdef RD_ENABLED
 		if (p_program_dependencies) {
-			_collect_scene_programs(node, fec.native_layouts);
+			_collect_scene_programs(node, fec.particle_programs, fec.native_layouts);
 		}
 #endif
 		Ref<PackedScene> export_scene;
@@ -1627,7 +1652,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	// A cache hit skips scene packing, including generation of the pipeline inventory.
-	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 5;
+	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 6;
 	bool collect_programs = false;
 #ifdef RD_ENABLED
 	collect_programs = bool(p_preset->get("shader_baker/enabled")) && RendererRD::MaterialStorage::get_singleton();
@@ -1649,15 +1674,16 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			String l = f->get_line();
 			while (l != String()) {
 				Vector<String> fields = l.split("::");
-				if (fields.size() == 6) {
+				if (fields.size() == 7) {
 					FileExportCache fec;
 					const String &path = fields[0];
 					fec.source_md5 = fields[1].strip_edges();
 					fec.source_modified_time = fields[2].strip_edges().to_int();
 					fec.saved_path = fields[3];
-					fec.scene_program_hash = fields[5];
-					if (!fields[4].is_empty()) {
-						const Variant layouts = CoreBind::Marshalls::get_singleton()->base64_to_variant(fields[4]);
+					fec.scene_program_hash = fields[6];
+					fec.particle_programs = fields[4].strip_edges().split(",", false);
+					if (!fields[5].is_empty()) {
+						const Variant layouts = CoreBind::Marshalls::get_singleton()->base64_to_variant(fields[5]);
 						if (layouts.get_type() == Variant::ARRAY) {
 							fec.native_layouts = layouts;
 						}
@@ -2047,11 +2073,18 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	ProjectSettings::CustomMap custom_map = get_custom_project_settings(p_preset);
 #ifdef RD_ENABLED
 	if (collect_programs) {
+		Dictionary particle_inventory;
 		Dictionary native_inventory;
 		for (const KeyValue<String, FileExportCache> &entry : export_cache) {
 			if (entry.value.used && !entry.value.native_layouts.is_empty() && paths.has(entry.key)) {
 				native_inventory[entry.key] = entry.value.native_layouts;
 			}
+			if (entry.value.used && !entry.value.particle_programs.is_empty() && paths.has(entry.key)) {
+				particle_inventory[entry.key] = entry.value.particle_programs;
+			}
+		}
+		if (!particle_inventory.is_empty()) {
+			custom_map["rendering/pipeline_compilation/_particle_inventory"] = particle_inventory;
 		}
 		if (!native_inventory.is_empty()) {
 			custom_map["rendering/pipeline_compilation/_native_inventory"] = native_inventory;
@@ -2178,7 +2211,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			for (const KeyValue<String, FileExportCache> &E : export_cache) {
 				if (E.value.used) {
 					const String layouts = E.value.native_layouts.is_empty() ? String() : CoreBind::Marshalls::get_singleton()->variant_to_base64(E.value.native_layouts);
-					f->store_line(E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path + "::" + layouts + "::" + E.value.scene_program_hash);
+					f->store_line(E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path + "::" + String(",").join(E.value.particle_programs) + "::" + layouts + "::" + E.value.scene_program_hash);
 				}
 			}
 		} else {
