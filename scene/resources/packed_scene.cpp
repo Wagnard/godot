@@ -53,6 +53,7 @@
 #ifndef _3D_DISABLED
 #ifdef TOOLS_ENABLED
 #include "scene/3d/gpu_particles_3d.h"
+#include "scene/resources/3d/sprite_pipeline.h"
 #endif
 #include "scene/3d/node_3d.h"
 #include "scene/resources/3d/primitive_meshes.h"
@@ -2856,6 +2857,93 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		return false; // Cyclic dependency.
 	};
 
+	const auto add_materials = [&](int p_node, const RenderingServerTypes::PipelineSurface &p_surface, const Ref<Material> &p_base, const Ref<Material> &p_overlay) {
+		// Store the possible shared shadow layout. The renderer decides
+		// whether the shader needs the full surface for its shadow pass.
+		const auto add_surface = [&](int p_shader) {
+			const Entry entry{ { p_shader, int64_t(p_surface.format), int64_t(p_surface.shadow_format),
+					p_surface.primitive, p_surface.shadow_primitive, p_surface.particles ? 2 : int64_t(p_surface.instanced) } };
+			if (!seen.has(entry)) {
+				seen.insert(entry);
+				for (int64_t field : entry.fields) {
+					surfaces.push_back(field);
+				}
+			}
+		};
+		const auto add_shader = [&](const Variant &p_description) {
+			if (const int *index = shader_indices.getptr(p_description)) {
+				add_surface(*index);
+			} else {
+				const int shader_index = shaders.size();
+				shader_indices.insert(p_description, shader_index);
+				shaders.push_back(p_description);
+				add_surface(shader_index);
+			}
+		};
+		const auto add_chain = [&](Ref<Material> p_material) {
+			for (; p_material.is_valid(); p_material = p_material->get_next_pass()) {
+				if (unsupported_materials.has(p_material.ptr())) {
+					continue;
+				}
+				if (const BaseMaterial3D *base = Object::cast_to<BaseMaterial3D>(p_material.ptr())) {
+					const PackedByteArray description = base->get_pipeline_shader_description();
+					if (description.is_empty()) {
+						unsupported_materials.insert(p_material.ptr());
+						report(p_node, vformat(TTR("No native shader description for %s."), base->get_class_name()));
+					} else {
+						add_shader(description);
+					}
+					continue;
+				}
+				const ShaderMaterial *material = Object::cast_to<ShaderMaterial>(p_material.ptr());
+				if (!material || material->get_script_instance()) {
+					unsupported_materials.insert(p_material.ptr());
+					report(p_node, vformat(TTR("Unsupported or scripted material (%s)."), p_material->get_class_name()));
+					continue;
+				}
+				const Ref<Shader> shader = material->get_shader();
+				if (shader.is_null() || shader->get_class_name() != SNAME("Shader") || shader->get_script_instance() || shader->is_local_to_scene() || shader->get_mode() != Shader::MODE_SPATIAL) {
+					unsupported_materials.insert(p_material.ptr());
+					report(p_node, TTR("The shader is missing, non-spatial, scripted, generated or local to the scene."));
+					continue;
+				}
+				const String path = shader->get_path();
+				if (path.is_resource_file() && path.has_extension("gdshader")) {
+					add_shader(path);
+					continue;
+				}
+				// A pack can encrypt the scene without encrypting project.binary.
+				if (!p_allow_embedded_shader_source) {
+					unsupported_materials.insert(p_material.ptr());
+					if (r_diagnostics.first_encrypted_shader.is_empty()) {
+						r_diagnostics.first_encrypted_shader = location(p_node);
+					}
+					continue;
+				}
+				// Subresource IDs are local to the file. Use the public path, not
+				// the exporter's temporary, possibly converted, scene filename.
+				const String *owner = source_by_output.getptr(path.get_slice("::", 0));
+				const String id = shader->get_scene_unique_id();
+				List<StringName> textures;
+				shader->get_default_texture_parameter_list(&textures);
+				const String code = shader->get_code();
+				if (!owner || id.is_empty() || !path.ends_with("::" + id) || !textures.is_empty() || code.is_empty()) {
+					unsupported_materials.insert(p_material.ptr());
+					report(p_node, TTR("The embedded shader lacks a stable scene ID or source, or uses default textures."));
+					continue;
+				}
+				add_shader(PackedStringArray{ *owner + "::" + id, code });
+			}
+		};
+
+		if (p_base.is_valid()) {
+			add_chain(p_base);
+		} else {
+			add_surface(-1); // The renderer's default material.
+		}
+		add_chain(p_overlay);
+	};
+
 	const auto add_mesh = [&](int p_node, const Variant &p_value, const Ref<Material> &p_override, const Ref<Material> &p_overlay, const HashMap<int, Ref<Material>> &p_overrides, bool p_particles) {
 		RenderingServerTypes::PipelineSurface primitive;
 		const Ref<Mesh> mesh = get_pipeline_mesh(p_value, primitive);
@@ -2878,7 +2966,6 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		for (int i = 0; !p_particles && !instanced && i < count; i++) {
 			instanced = mesh->surface_get_format(i).has_flag(Mesh::ARRAY_FORMAT_BONES);
 		}
-		const int64_t flags = p_particles ? 2 : int64_t(instanced);
 		const ArrayMesh *array_mesh = Object::cast_to<ArrayMesh>(mesh.ptr());
 		const Ref<ArrayMesh> shadow = array_mesh ? array_mesh->get_shadow_mesh() : Ref<ArrayMesh>();
 		for (int i = 0; i < count; i++) {
@@ -2894,95 +2981,19 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			if (instanced && !has_blend_shapes && ((format | shadow_format) & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES)) {
 				uninspected(p_node, TTR("The compressed vertex layout depends on a runtime skeleton."));
 			}
-			// Store the possible shared shadow layout. The renderer decides
-			// whether the shader needs the full surface for its shadow pass.
-			const auto add_surface = [&](int p_shader) {
-				const Entry entry{ { p_shader, int64_t(format), int64_t(shadow_format),
-						mesh->surface_get_primitive_type(i), shadow_mesh->surface_get_primitive_type(i), flags } };
-				if (!seen.has(entry)) {
-					seen.insert(entry);
-					for (int64_t field : entry.fields) {
-						surfaces.push_back(field);
-					}
-				}
-			};
-			const auto add_shader = [&](const Variant &p_description) {
-				if (const int *index = shader_indices.getptr(p_description)) {
-					add_surface(*index);
-				} else {
-					const int shader_index = shaders.size();
-					shader_indices.insert(p_description, shader_index);
-					shaders.push_back(p_description);
-					add_surface(shader_index);
-				}
-			};
-			const auto add_chain = [&](Ref<Material> p_material) {
-				for (; p_material.is_valid(); p_material = p_material->get_next_pass()) {
-					if (unsupported_materials.has(p_material.ptr())) {
-						continue;
-					}
-					if (const BaseMaterial3D *base = Object::cast_to<BaseMaterial3D>(p_material.ptr())) {
-						const PackedByteArray description = base->get_pipeline_shader_description();
-						if (description.is_empty()) {
-							unsupported_materials.insert(p_material.ptr());
-							report(p_node, vformat(TTR("No native shader description for %s."), base->get_class_name()));
-						} else {
-							add_shader(description);
-						}
-						continue;
-					}
-					const ShaderMaterial *material = Object::cast_to<ShaderMaterial>(p_material.ptr());
-					if (!material || material->get_script_instance()) {
-						unsupported_materials.insert(p_material.ptr());
-						report(p_node, vformat(TTR("Unsupported or scripted material (%s)."), p_material->get_class_name()));
-						continue;
-					}
-					const Ref<Shader> shader = material->get_shader();
-					if (shader.is_null() || shader->get_class_name() != SNAME("Shader") || shader->get_script_instance() || shader->is_local_to_scene() || shader->get_mode() != Shader::MODE_SPATIAL) {
-						unsupported_materials.insert(p_material.ptr());
-						report(p_node, TTR("The shader is missing, non-spatial, scripted, generated or local to the scene."));
-						continue;
-					}
-					const String path = shader->get_path();
-					if (path.is_resource_file() && path.has_extension("gdshader")) {
-						add_shader(path);
-						continue;
-					}
-					// A pack can encrypt the scene without encrypting project.binary.
-					if (!p_allow_embedded_shader_source) {
-						unsupported_materials.insert(p_material.ptr());
-						if (r_diagnostics.first_encrypted_shader.is_empty()) {
-							r_diagnostics.first_encrypted_shader = location(p_node);
-						}
-						continue;
-					}
-					// Subresource IDs are local to the file. Use the public path, not
-					// the exporter's temporary, possibly converted, scene filename.
-					const String *owner = source_by_output.getptr(path.get_slice("::", 0));
-					const String id = shader->get_scene_unique_id();
-					List<StringName> textures;
-					shader->get_default_texture_parameter_list(&textures);
-					const String code = shader->get_code();
-					if (!owner || id.is_empty() || !path.ends_with("::" + id) || !textures.is_empty() || code.is_empty()) {
-						unsupported_materials.insert(p_material.ptr());
-						report(p_node, TTR("The embedded shader lacks a stable scene ID or source, or uses default textures."));
-						continue;
-					}
-					add_shader(PackedStringArray{ *owner + "::" + id, code });
-				}
-			};
-
 			Ref<Material> active = p_override;
 			if (active.is_null()) {
 				const Ref<Material> *override_material = p_overrides.getptr(i);
 				active = override_material ? *override_material : mesh->surface_get_material(i);
 			}
-			if (active.is_valid()) {
-				add_chain(active);
-			} else {
-				add_surface(-1); // The renderer's default material.
-			}
-			add_chain(p_overlay);
+			RenderingServerTypes::PipelineSurface surface;
+			surface.format = format;
+			surface.shadow_format = shadow_format;
+			surface.primitive = RSE::PrimitiveType(mesh->surface_get_primitive_type(i));
+			surface.shadow_primitive = RSE::PrimitiveType(shadow_mesh->surface_get_primitive_type(i));
+			surface.instanced = instanced;
+			surface.particles = p_particles;
+			add_materials(p_node, surface, active, p_overlay);
 		}
 	};
 
@@ -2997,6 +3008,7 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			add_instance(node.instance & FLAG_MASK, n);
 		}
 		layers.clear();
+		bool sprite_changes_only = false;
 		if (needs_base(*this, n)) {
 			// Unmodified instances and transform-only changes are already
 			// covered by the child description.
@@ -3008,6 +3020,7 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 					break;
 				}
 				const StringName &name = names[index];
+				sprite_changes_only |= SpritePipeline::affects_material(name);
 				if (name == SNAME("mesh") || name == SNAME("multimesh") || name == SNAME("skeleton") ||
 						name == SNAME("material_overlay") || name == SNAME("material_override") ||
 						name.string().begins_with("surface_material_override/") || name.string().begins_with("draw_pass")) {
@@ -3015,9 +3028,10 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 					break;
 				}
 			}
-			if (!changed) {
+			if (!changed && !sprite_changes_only) {
 				continue;
 			}
+			sprite_changes_only = !changed;
 			if (!resolve_layers(n)) {
 				uninspected(n, TTR("Could not resolve the original node and its inherited overrides."));
 				continue;
@@ -3033,9 +3047,14 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			continue;
 		}
 		const StringName &node_type = original.state->names[type];
+		const bool label = node_type == SNAME("Label3D");
+		const bool sprite = label || node_type == SNAME("Sprite3D") || node_type == SNAME("AnimatedSprite3D");
+		if (sprite_changes_only && !sprite) {
+			continue;
+		}
 		const bool multimesh = node_type == SNAME("MultiMeshInstance3D");
 		const bool particles = node_type == SNAME("GPUParticles3D");
-		if (!multimesh && !particles && node_type != SNAME("MeshInstance3D")) {
+		if (!sprite && !multimesh && !particles && node_type != SNAME("MeshInstance3D")) {
 			// An extension may submit geometry directly even when its base is
 			// Node3D. Inspect only the class metadata, never instantiate the node.
 			if (node_type == SNAME("MissingNode") || !ClassDB::class_exists(node_type) || ClassDB::is_gdextension(node_type)) {
@@ -3046,6 +3065,7 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			continue;
 		}
 
+		SpritePipeline sprite_settings;
 		const Variant *meshes[GPUParticles3D::MAX_DRAW_PASSES] = {};
 		int pass_count = 1;
 		Ref<Material> material_override;
@@ -3063,7 +3083,11 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 				}
 				const StringName &name = state.names[name_index];
 				const Variant &value = state.variants[prop.value];
-				if (particles && name == SNAME("draw_passes") && value.get_type() == Variant::INT) {
+				if (sprite && SpritePipeline::affects_material(name)) {
+					if (!sprite_settings.read_property(name, value)) {
+						uninspected(n, vformat(TTR("Invalid sprite material property %s."), name));
+					}
+				} else if (particles && name == SNAME("draw_passes") && value.get_type() == Variant::INT) {
 					const int count = int(CLAMP(int64_t(value), 1, GPUParticles3D::MAX_DRAW_PASSES));
 					for (int i = count; i < pass_count; i++) {
 						meshes[i] = nullptr;
@@ -3113,6 +3137,18 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 					}
 				}
 			}
+		}
+		if (sprite) {
+			RenderingServerTypes::PipelineSurface surface;
+			surface.format = surface.shadow_format = SpritePipeline::FORMAT;
+			if (material_override.is_valid()) {
+				add_materials(n, surface, material_override, overlay);
+			} else {
+				const SpritePipeline::Materials materials = sprite_settings.get_materials(label);
+				add_materials(n, surface, materials.first, overlay);
+				add_materials(n, surface, materials.second, Ref<Material>());
+			}
+			continue;
 		}
 		for (int i = 0; i < pass_count; i++) {
 			if (meshes[i]) {

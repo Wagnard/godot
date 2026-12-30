@@ -73,6 +73,8 @@
 #ifndef _3D_DISABLED
 #include "scene/3d/gpu_particles_3d.h"
 #include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/multimesh_instance_3d.h"
+#include "scene/resources/3d/sprite_pipeline.h"
 #endif
 #include "servers/rendering/renderer_rd/shader_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -1068,7 +1070,78 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 }
 
 #ifdef RD_ENABLED
-static void _collect_scene_programs(Node *p_node, PackedStringArray &r_programs, Array &r_layouts) {
+#ifndef _3D_DISABLED
+static void _collect_native_passes(Ref<Material> p_material, uint64_t p_format, RSE::PrimitiveType p_primitive, bool p_opaque_only, HashSet<Array> &r_layouts) {
+	for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
+		const BaseMaterial3D *base = Object::cast_to<BaseMaterial3D>(p_material.ptr());
+		if (!base || (p_opaque_only && base->get_transparency() != BaseMaterial3D::TRANSPARENCY_DISABLED)) {
+			continue;
+		}
+		const PackedByteArray description = base->get_pipeline_shader_description();
+		if (!description.is_empty()) {
+			r_layouts.insert(Array{ description, int64_t(p_format), int64_t(p_primitive) });
+		}
+	}
+}
+
+static void _collect_component_layouts(const GeometryInstance3D *p_instance, HashSet<Array> &r_layouts) {
+	if (Object::cast_to<SpriteBase3D>(p_instance) || Object::cast_to<Label3D>(p_instance)) {
+		constexpr uint64_t format = SpritePipeline::FORMAT;
+		const Ref<Material> replacement = p_instance->get_material_override();
+		if (replacement.is_valid()) {
+			_collect_native_passes(replacement, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+		} else {
+			const SpritePipeline::Materials materials = SpritePipeline::from_node(p_instance);
+			_collect_native_passes(materials.first, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+			_collect_native_passes(materials.second, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+		}
+		_collect_native_passes(p_instance->get_material_overlay(), format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+		return;
+	}
+
+	const MeshInstance3D *instance = Object::cast_to<MeshInstance3D>(p_instance);
+	const MultiMeshInstance3D *multi = Object::cast_to<MultiMeshInstance3D>(p_instance);
+	if (!instance && !multi) {
+		return;
+	}
+
+	// A MultiMesh uses the original vertex buffers. PipelineSurface::instanced
+	// selects the deformed vertex layout and stays false for these static meshes.
+	RenderingServerTypes::PipelineSurface primitive;
+	const Variant resource = instance ? Variant(instance->get_mesh()) : Variant(multi->get_multimesh());
+	const Ref<Mesh> mesh = SceneState::get_pipeline_mesh(resource, primitive);
+	if (mesh.is_null() || (!primitive.format && mesh->get_blend_shape_count())) {
+		return;
+	}
+	const ArrayMesh *array_mesh = multi ? Object::cast_to<ArrayMesh>(mesh.ptr()) : nullptr;
+	const Ref<ArrayMesh> shadow = array_mesh ? array_mesh->get_shadow_mesh() : Ref<ArrayMesh>();
+	const int count = primitive.format ? 1 : mesh->get_surface_count();
+	for (int i = 0; i < count; i++) {
+		const uint64_t format = primitive.format ? primitive.format : uint64_t(mesh->surface_get_format(i));
+		if (format & RSE::ARRAY_FORMAT_BONES) {
+			continue;
+		}
+		const RSE::PrimitiveType type = primitive.format ? primitive.primitive : RSE::PrimitiveType(mesh->surface_get_primitive_type(i));
+		// The compact native inventory has only one layout. Leave MultiMesh
+		// surfaces with a different shadow layout to the ordinary load path.
+		if (shadow.is_valid() && (i >= shadow->get_surface_count() || uint64_t(shadow->surface_get_format(i)) != format || RSE::PrimitiveType(shadow->surface_get_primitive_type(i)) != type)) {
+			continue;
+		}
+
+		Ref<Material> active = p_instance->get_material_override();
+		if (active.is_null() && instance && i < instance->get_surface_override_material_count()) {
+			active = instance->get_surface_override_material(i);
+		}
+		if (active.is_null()) {
+			active = mesh->surface_get_material(i);
+		}
+		_collect_native_passes(active, format, type, true, r_layouts);
+		_collect_native_passes(p_instance->get_material_overlay(), format, type, true, r_layouts);
+	}
+}
+#endif
+
+static void _collect_scene_programs(Node *p_node, PackedStringArray &r_programs, HashSet<Array> &r_layouts) {
 	Ref<Material> material;
 	if (GPUParticles2D *particles = Object::cast_to<GPUParticles2D>(p_node)) {
 		material = particles->get_process_material();
@@ -1077,42 +1150,8 @@ static void _collect_scene_programs(Node *p_node, PackedStringArray &r_programs,
 	if (GPUParticles3D *particles = Object::cast_to<GPUParticles3D>(p_node)) {
 		material = particles->get_process_material();
 	}
-	if (const MeshInstance3D *instance = Object::cast_to<MeshInstance3D>(p_node)) {
-		// Read the final overrides on the export instance. Store only the shader
-		// recipe and layout, never the textures or the geometry. Deformed meshes
-		// need the runtime skeleton and remain on the ordinary scene path.
-		RenderingServerTypes::PipelineSurface primitive;
-		const Ref<Mesh> mesh = SceneState::get_pipeline_mesh(instance->get_mesh(), primitive);
-		if (mesh.is_valid() && (primitive.format || mesh->get_blend_shape_count() == 0)) {
-			const int count = primitive.format ? 1 : mesh->get_surface_count();
-			for (int i = 0; i < count; i++) {
-				const uint64_t format = primitive.format ? primitive.format : uint64_t(mesh->surface_get_format(i));
-				if (format & RSE::ARRAY_FORMAT_BONES) {
-					continue;
-				}
-				Ref<Material> active = instance->get_material_override();
-				if (active.is_null() && i < instance->get_surface_override_material_count()) {
-					active = instance->get_surface_override_material(i);
-				}
-				if (active.is_null()) {
-					active = mesh->surface_get_material(i);
-				}
-				const Ref<BaseMaterial3D> base = active;
-				if (base.is_null() || base->get_transparency() != BaseMaterial3D::TRANSPARENCY_DISABLED) {
-					continue;
-				}
-				const PackedByteArray description = base->get_pipeline_shader_description();
-				if (!description.is_empty()) {
-					Array layout;
-					layout.push_back(description);
-					layout.push_back(int64_t(format));
-					layout.push_back(int64_t(mesh->surface_get_primitive_type(i)));
-					if (!r_layouts.has(layout)) {
-						r_layouts.push_back(layout);
-					}
-				}
-			}
-		}
+	if (const GeometryInstance3D *instance = Object::cast_to<GeometryInstance3D>(p_node)) {
+		_collect_component_layouts(instance, r_layouts);
 	}
 #endif
 	if (material.is_valid()) {
@@ -1262,7 +1301,11 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 
 #ifdef RD_ENABLED
 		if (p_program_dependencies) {
-			_collect_scene_programs(node, fec.particle_programs, fec.native_layouts);
+			HashSet<Array> layouts;
+			_collect_scene_programs(node, fec.particle_programs, layouts);
+			for (const Array &layout : layouts) {
+				fec.native_layouts.push_back(layout);
+			}
 		}
 #endif
 		Ref<PackedScene> export_scene;
@@ -1652,7 +1695,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	// A cache hit skips scene packing, including generation of the pipeline inventory.
-	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 6;
+	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 7;
 	bool collect_programs = false;
 #ifdef RD_ENABLED
 	collect_programs = bool(p_preset->get("shader_baker/enabled")) && RendererRD::MaterialStorage::get_singleton();

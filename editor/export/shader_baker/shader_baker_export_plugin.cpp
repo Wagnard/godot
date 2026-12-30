@@ -36,9 +36,8 @@
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
-#include "scene/3d/label_3d.h"
-#include "scene/3d/sprite_3d.h"
 #include "scene/3d/trail_3d.h"
+#include "scene/resources/3d/sprite_pipeline.h"
 #include "servers/rendering/renderer_rd/effects/nrd_denoiser.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered_pt.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
@@ -523,65 +522,10 @@ Node *ShaderBakerExportPlugin::_customize_scene(Node *p_root, const String &p_pa
 		Node *node = nodes_to_visit[nodes_to_visit.size() - 1];
 		nodes_to_visit.remove_at(nodes_to_visit.size() - 1);
 
-		Label3D *label_3d = Object::cast_to<Label3D>(node);
-		// Sprite3D and AnimatedSprite3D: SpriteBase3D::draw_texture_rect() picks the material of both.
-		SpriteBase3D *sprite_3d = Object::cast_to<SpriteBase3D>(node);
-		if (label_3d != nullptr || sprite_3d != nullptr) {
-			// Create materials for Label3D and SpriteBase3D, which are normally generated at runtime on demand.
-			HashMap<StringName, Variant> properties;
-
-			// These must match the defaults set by SpriteBase3D/Label3D.
-			properties["transparent"] = true; // Label3D doesn't have this property, but it is always true anyway.
-			properties["shaded"] = false;
-			properties["double_sided"] = true;
-			properties["no_depth_test"] = false;
-			properties["fixed_size"] = false;
-			properties["billboard"] = StandardMaterial3D::BILLBOARD_DISABLED;
-			properties["texture_filter"] = StandardMaterial3D::TEXTURE_FILTER_LINEAR_WITH_MIPMAPS;
-			properties["alpha_antialiasing_mode"] = StandardMaterial3D::ALPHA_ANTIALIASING_OFF;
-			properties["alpha_cut"] = SpriteBase3D::ALPHA_CUT_DISABLED;
-
-			// Read only the properties used below. Reading the whole property list would also read
-			// getters that error on a scene outside the tree, such as Node3D's global_transform.
-			for (KeyValue<StringName, Variant> &E : properties) {
-				bool valid = false;
-				Variant property = node->get(E.key, &valid);
-				if (valid) {
-					E.value = property;
-				}
-			}
-
-			// This must follow the logic in SpriteBase3D::draw_texture_rect().
-			BaseMaterial3D::Transparency mat_transparency = BaseMaterial3D::Transparency::TRANSPARENCY_DISABLED;
-			if (properties["transparent"]) {
-				SpriteBase3D::AlphaCutMode acm = SpriteBase3D::AlphaCutMode(int(properties["alpha_cut"]));
-				if (acm == SpriteBase3D::ALPHA_CUT_DISCARD) {
-					mat_transparency = BaseMaterial3D::Transparency::TRANSPARENCY_ALPHA_SCISSOR;
-				} else if (acm == SpriteBase3D::ALPHA_CUT_OPAQUE_PREPASS) {
-					mat_transparency = BaseMaterial3D::Transparency::TRANSPARENCY_ALPHA_DEPTH_PRE_PASS;
-				} else if (acm == SpriteBase3D::ALPHA_CUT_HASH) {
-					mat_transparency = BaseMaterial3D::Transparency::TRANSPARENCY_ALPHA_HASH;
-				} else {
-					mat_transparency = BaseMaterial3D::Transparency::TRANSPARENCY_ALPHA;
-				}
-			}
-
-			StandardMaterial3D::BillboardMode billboard_mode = StandardMaterial3D::BillboardMode(int(properties["billboard"]));
-			Ref<Material> sprite_3d_material = StandardMaterial3D::get_material_for_2d(bool(properties["shaded"]), mat_transparency, bool(properties["double_sided"]), billboard_mode == StandardMaterial3D::BILLBOARD_ENABLED, billboard_mode == StandardMaterial3D::BILLBOARD_FIXED_Y, false, bool(properties["no_depth_test"]), bool(properties["fixed_size"]), BaseMaterial3D::TextureFilter(int(properties["texture_filter"])), BaseMaterial3D::AlphaAntiAliasing(int(properties["alpha_antialiasing_mode"])));
-			_customize_resource(sprite_3d_material, String());
-
-			if (sprite_3d != nullptr) {
-				// SpriteBase3D picks texture repeat at draw time, when its UVs leave [0, 1] (a Sprite3D region, or an
-				// AtlasTexture region, reaching outside its texture): bake that version too.
-				sprite_3d_material = StandardMaterial3D::get_material_for_2d(bool(properties["shaded"]), mat_transparency, bool(properties["double_sided"]), billboard_mode == StandardMaterial3D::BILLBOARD_ENABLED, billboard_mode == StandardMaterial3D::BILLBOARD_FIXED_Y, false, bool(properties["no_depth_test"]), bool(properties["fixed_size"]), BaseMaterial3D::TextureFilter(int(properties["texture_filter"])), BaseMaterial3D::AlphaAntiAliasing(int(properties["alpha_antialiasing_mode"])), true);
-				_customize_resource(sprite_3d_material, String());
-			}
-
-			if (label_3d != nullptr) {
-				// Generate variants with and without MSDF support since we don't have access to the font here.
-				Ref<Material> label_3d_material = StandardMaterial3D::get_material_for_2d(bool(properties["shaded"]), mat_transparency, bool(properties["double_sided"]), billboard_mode == StandardMaterial3D::BILLBOARD_ENABLED, billboard_mode == StandardMaterial3D::BILLBOARD_FIXED_Y, true, bool(properties["no_depth_test"]), bool(properties["fixed_size"]), BaseMaterial3D::TextureFilter(int(properties["texture_filter"])), BaseMaterial3D::AlphaAntiAliasing(int(properties["alpha_antialiasing_mode"])));
-				_customize_resource(label_3d_material, String());
-			}
+		const SpritePipeline::Materials materials = SpritePipeline::from_node(node);
+		if (materials.first.is_valid()) {
+			_customize_resource(materials.first, String());
+			_customize_resource(materials.second, String());
 		}
 
 		if (Object::cast_to<Trail3D>(node) != nullptr) {
