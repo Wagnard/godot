@@ -339,6 +339,7 @@ public:
 
 		void _create_pipeline(PipelineKey p_pipeline_key);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		virtual void stop_pipeline_compilations() override { pipeline_hash_map.stop_compilations(); }
 
 		// set_code() holds it for writing. A mesh load reads the members below, the version and the vertex input masks from its
 		// own thread with a read lock, so it never keeps a mask of the previous code for the new one.

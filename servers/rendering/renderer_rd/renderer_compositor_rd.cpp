@@ -485,6 +485,9 @@ void RendererCompositorRD::initialize() {
 uint64_t RendererCompositorRD::frame = 1;
 
 void RendererCompositorRD::finalize() {
+	// Before anything the compilations use is deleted. Their pool outlives the renderer.
+	material_storage->stop_pipeline_compilations();
+
 	_free_hudless();
 	texture_storage->_tex_blit_shader_free();
 	memdelete(scene);

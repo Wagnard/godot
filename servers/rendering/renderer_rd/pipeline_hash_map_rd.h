@@ -452,6 +452,13 @@ public:
 		_end_invalidation();
 	}
 
+	// For the end of the renderer. A shader the game never freed outlives the objects the creation function uses: cancel
+	// what is queued, wait for what runs, and refuse any other compilation from now on.
+	void stop_compilations() {
+		_begin_invalidation();
+		_wait_for_all_pipelines();
+	}
+
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.
 	void set_compilations(uint32_t *p_compilations, Mutex *p_compilations_mutex) {
 		compilations = p_compilations;

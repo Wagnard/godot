@@ -110,6 +110,8 @@ public:
 		virtual bool casts_shadows() const = 0;
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const = 0;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const = 0;
+		// For the types that compile pipelines in other threads: none runs for this shader once it returns, and none starts.
+		virtual void stop_pipeline_compilations() {}
 
 		virtual ~ShaderData() {}
 
@@ -577,6 +579,8 @@ public:
 	};
 	// Frees the data of the shaders gone while a load used it, once it is done. Render thread, every frame.
 	void free_released_shader_data();
+	// Before the renderer is deleted, on the render thread: the shaders the game never freed may still be compiling pipelines.
+	void stop_pipeline_compilations();
 
 	virtual RenderingServerTypes::ShaderNativeSourceCode shader_get_native_source_code(RID p_shader) const override;
 	virtual void shader_embedded_set_lock() override;

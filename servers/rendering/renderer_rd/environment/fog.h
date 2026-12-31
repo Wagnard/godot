@@ -221,6 +221,7 @@ private:
 		virtual bool casts_shadows() const;
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
+		virtual void stop_pipeline_compilations() override { pipeline.free(); }
 
 		FogShaderData() {}
 		virtual ~FogShaderData();

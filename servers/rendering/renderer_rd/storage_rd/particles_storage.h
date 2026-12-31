@@ -398,6 +398,7 @@ private:
 		PreparedProcess *prepared = nullptr;
 		RID get_pipeline();
 		void free_pipeline();
+		virtual void stop_pipeline_compilations() override { free_pipeline(); }
 
 		bool uses_time = false;
 

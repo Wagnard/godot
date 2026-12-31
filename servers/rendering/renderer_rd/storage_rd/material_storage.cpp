@@ -2335,6 +2335,29 @@ void MaterialStorage::free_released_shader_data() {
 	}
 }
 
+void MaterialStorage::stop_pipeline_compilations() {
+	LocalVector<ShaderData *> remaining;
+	for (const RID &rid : shader_owner.get_owned_list()) {
+		if (!shader_owner.owns(rid)) {
+			continue; // Allocated by another thread, never initialized.
+		}
+		const Shader *shader = shader_owner.get_or_null(rid);
+		if (shader != nullptr && shader->data != nullptr) {
+			remaining.push_back(shader->data);
+		}
+	}
+	{
+		MutexLock lock(shader_data_users_mutex);
+		for (ShaderData *data : released_shader_data) {
+			remaining.push_back(data);
+		}
+	}
+	// Only this thread frees shader data. Outside the lock: a compilation that runs is waited for.
+	for (ShaderData *data : remaining) {
+		data->stop_pipeline_compilations();
+	}
+}
+
 MaterialStorage::ShaderData *MaterialStorage::ShaderDataUsers::add(RID p_material, ShaderType p_shader_type) {
 	ShaderData *data = MaterialStorage::get_singleton()->_material_begin_shader_data_use(p_material, p_shader_type);
 	if (data != nullptr) {

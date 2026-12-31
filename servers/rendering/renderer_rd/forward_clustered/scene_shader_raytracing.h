@@ -313,6 +313,7 @@ public:
 
 		void _create_pipeline(PipelineKey p_pipeline_key);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		virtual void stop_pipeline_compilations() override { pipeline_hash_map.stop_compilations(); }
 
 		RID version;
 		RID raygen_version;

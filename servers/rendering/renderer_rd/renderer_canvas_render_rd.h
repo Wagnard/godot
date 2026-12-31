@@ -156,6 +156,7 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 		String code;
 		RID version;
 		PipelineHashMapRD<PipelineKey, CanvasShaderData, void (CanvasShaderData::*)(PipelineKey)> pipeline_hash_map;
+		virtual void stop_pipeline_compilations() override { pipeline_hash_map.stop_compilations(); }
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VARIANT_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
