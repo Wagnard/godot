@@ -511,6 +511,13 @@ public:
 
 		uint64_t version; // changes to this, and changes to base increase version
 
+		// As a caster of the positional shadows (_mark_static_shadow_casters()).
+		uint64_t shadow_changed_frame = 0; // The last change of `version`, or of shadow_content.
+		uint64_t shadow_content = 0; // RenderGeometryInstance::ShadowCasterState::content, when last read.
+		uint64_t shadow_static_mark = 0; // Static for the light being culled when equal to RendererSceneCull's.
+		uint32_t instance_uniforms_version = 0; // Shader parameters of the instance set so far.
+		bool shadow_content_read = false;
+
 		InstanceBaseData *base_data = nullptr;
 
 		SelfList<InstancePair>::List pairs;
@@ -1184,7 +1191,13 @@ public:
 
 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
 
+	// Frames without a change before a caster's depth is kept with the static ones of its lights: something that stops for
+	// a moment is not worth storing them all again, twice.
+	static constexpr uint64_t SHADOW_STATIC_FRAMES = 120;
+	uint64_t shadow_static_mark = 0;
+
 	bool _shadow_casters_animated(const PagedArray<Instance *> &p_casters, const Instance *p_light, uint32_t p_visible_layers) const;
+	uint32_t _mark_static_shadow_casters(const PagedArray<Instance *> &p_casters, const Instance *p_light, uint32_t p_visible_layers, const Vector3 &p_lod_origin, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t &r_signature);
 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
 
 	RID _render_get_compositor(RID p_camera, RID p_scenario);

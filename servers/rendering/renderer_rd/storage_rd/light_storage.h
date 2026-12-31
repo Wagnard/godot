@@ -471,9 +471,45 @@ private:
 		RID fb; //for copying
 
 		HashMap<RID, uint32_t> shadow_owners;
+
+		// By light instance. A light's entry lives while the light has its slot in the atlas, see ShadowStaticCache.
+		struct StaticCasters {
+			RID cubemap; // As the shadow cubemaps, created at the first store.
+			RID layered_fb;
+			int size = 0;
+			bool creation_failed = false; // At this size: not tried again.
+			bool valid = false; // cubemap holds the static casters of `signature`.
+			uint64_t signature = 0;
+			uint32_t redraws = 0; // In a row (frame after frame) with this signature.
+			uint64_t last_frame = 0; // The light's last redraw.
+			Transform3D light_transform;
+			Vector3 lod_origin;
+			Vector3 camera_position;
+			uint32_t camera_still = 0; // Redraws in a row with the camera at camera_position.
+		};
+		HashMap<RID, StaticCasters> static_casters;
 	};
 
 	RID_Owner<ShadowAtlas> shadow_atlas_owner;
+
+	/* STATIC CASTERS OF THE POSITIONAL SHADOWS */
+
+	enum {
+		// Redraws in a row with the same static casters before they are stored: a light woken once in a while, or whose
+		// static casters keep changing, is drawn whole as without the cache.
+		SHADOW_STATIC_STEADY_REDRAWS = 4,
+		// Redraws in a row with a still camera before the static casters take their level of detail from its exact position.
+		SHADOW_STATIC_CAMERA_STILL_REDRAWS = 8,
+		SHADOW_STATIC_IDLE_FRAMES = 300, // A cubemap not used for that long is freed.
+	};
+	// The setting's value on startup, with a renderer that uses the cache (shadow_static_cache_setup()): the shadow cubemaps
+	// are created with the usages the copies need, which their framebuffer format holds.
+	bool shadow_static_cache_supported = false;
+	uint32_t shadow_static_cubemaps = 0;
+
+	void _shadow_static_free_cubemap(ShadowAtlas::StaticCasters &r_casters);
+	void _shadow_static_erase(ShadowAtlas *p_shadow_atlas, RID p_light_instance);
+	ShadowAtlas::StaticCasters *_shadow_static_get(RID p_atlas, RID p_light_instance);
 
 	void _update_shadow_atlas(ShadowAtlas *shadow_atlas);
 
@@ -503,6 +539,8 @@ private:
 
 	HashMap<int, ShadowCubemap> shadow_cubemaps;
 	ShadowCubemap *_get_shadow_cubemap(int p_size);
+	static RID _shadow_cubemap_create(int p_size);
+	static RID _shadow_cubemap_create_layered_fb(RID p_cubemap);
 
 	/* PIPELINE HINTS */
 
@@ -1262,6 +1300,17 @@ public:
 	virtual void shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits = true) override;
 	virtual void shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quadrant, int p_subdivision) override;
 	virtual bool shadow_atlas_update_light(RID p_atlas, RID p_light_instance, float p_coverage, uint64_t p_light_version) override;
+
+	void shadow_static_cache_setup(); // By a renderer that draws the cache, before any shadow cubemap exists.
+	void shadow_static_cache_free_idle(); // Once per frame.
+	virtual bool shadow_static_cache_begin(RID p_atlas, RID p_light_instance, const Transform3D &p_light_transform, const Vector3 &p_camera_position, Vector3 &r_lod_origin) override;
+	virtual ShadowStaticCache shadow_static_cache_update(RID p_atlas, RID p_light_instance, uint64_t p_signature) override;
+	// For the renderer, in the frame shadow_static_cache_update() answered STORE or LOAD.
+	RID shadow_static_cache_get_cubemap(RID p_atlas, RID p_light_instance);
+	RID shadow_static_cache_get_layered_fb(RID p_atlas, RID p_light_instance);
+	Vector3 shadow_static_cache_get_lod_origin(RID p_atlas, RID p_light_instance);
+	void shadow_static_cache_set_stored(RID p_atlas, RID p_light_instance); // Its pass is recorded.
+
 	_FORCE_INLINE_ bool shadow_atlas_owns_light_instance(RID p_atlas, RID p_light_instance) {
 		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
 		ERR_FAIL_NULL_V(atlas, false);

@@ -424,6 +424,7 @@ void RenderForwardClustered::update() {
 	_update_global_pipeline_data_requirements_from_light_storage();
 	preload_cache = PreloadCache::EMPTY;
 	RendererSceneRenderRD::update();
+	RendererRD::LightStorage::get_singleton()->shadow_static_cache_free_idle();
 	_sort_reuse_begin_frame();
 	if (has_pipeline_preload_groups || !pending_pipeline_surfaces.is_empty()) {
 		_update_preload_requirements();
@@ -3120,7 +3121,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 						cube_shadow_batching = true;
 					}
 					const int index = p_render_data->cube_shadows[i];
-					_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, CUBE_SHADOW_ALL_FACES, cube_shadow_instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+					_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, CUBE_SHADOW_ALL_FACES, cube_shadow_instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform, p_render_data->render_shadows[index].static_cache);
 					_render_shadow_cube_release();
 					for (uint32_t face = 0; face < 6; face++) {
 						cube_shadow_rendered[i + face] = true;
@@ -4633,7 +4634,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 	}
 }
 
-void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform) {
+void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, RendererLightStorage::ShadowStaticCache p_static_cache) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	ERR_FAIL_COND(!light_storage->owns_light_instance(p_light));
@@ -4661,6 +4662,7 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 	Projection light_projection;
 	Transform3D light_transform;
+	Transform3D main_cam_transform = p_main_cam_transform;
 
 	if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
 		//set pssm stuff
@@ -4758,6 +4760,14 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 					light_transform = light_storage->light_instance_get_shadow_transform(p_light, 0) * Transform3D().looking_at(Vector3(1, 0, 0), Vector3(0, -1, 0)).affine_inverse();
 					cube_layered = true;
 					finalize_cubemap = true;
+					if (p_static_cache == RendererLightStorage::SHADOW_STATIC_CACHE_STORE) {
+						// Kept in the light's own cubemap; its LOAD pass follows and fills the atlas.
+						render_fb = light_storage->shadow_static_cache_get_layered_fb(p_shadow_atlas, p_light);
+						ERR_FAIL_COND(render_fb.is_null());
+						finalize_cubemap = false;
+						main_cam_transform.origin = light_storage->shadow_static_cache_get_lod_origin(p_shadow_atlas, p_light);
+						light_storage->shadow_static_cache_set_stored(p_shadow_atlas, p_light);
+					}
 					if (!cube_shadow_batching) {
 						_render_shadow_begin();
 					}
@@ -4814,6 +4824,9 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 	}
 
 	shadow_append_list_key = hash_murmur3_one_64(p_light.get_id(), uint32_t(p_pass));
+	if (p_static_cache == RendererLightStorage::SHADOW_STATIC_CACHE_STORE) {
+		shadow_append_list_key = ~shadow_append_list_key; // Another list than the one its light draws at each redraw.
+	}
 	if (list_stability.enabled) {
 		const RSE::LightType light_type = light_storage->light_get_type(base);
 		shadow_append_stability_category = light_type == RSE::LIGHT_DIRECTIONAL ? LIST_STABILITY_SHADOW_DIRECTIONAL : (light_type == RSE::LIGHT_OMNI ? LIST_STABILITY_SHADOW_OMNI : LIST_STABILITY_SHADOW_SPOT);
@@ -4821,7 +4834,12 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 	if (render_cubemap) {
 		//rendering to cubemap
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2(), false, true, true, true, p_render_info, p_viewport_size, p_main_cam_transform, cube_layered);
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2(), false, true, true, true, p_render_info, p_viewport_size, main_cam_transform, cube_layered);
+		if (p_static_cache == RendererLightStorage::SHADOW_STATIC_CACHE_LOAD) {
+			SceneState::ShadowPass &shadow_pass = scene_state.shadow_passes[scene_state.shadow_passes.size() - 1];
+			shadow_pass.static_cubemap = light_storage->shadow_static_cache_get_cubemap(p_shadow_atlas, p_light);
+			shadow_pass.clear_depth = false;
+		}
 		if (finalize_cubemap) {
 			// Copied into the atlas by _render_shadow_end(), right after the last face's draw list.
 			CubeShadowCopy copy;
@@ -5809,6 +5827,17 @@ void RenderForwardClustered::_render_shadow_end() {
 	for (uint32_t i = 0; i < pass_count; i++) {
 		SceneState::ShadowPass &shadow_pass = shadow_passes[i];
 		const BitField<RD::DrawFlags> draw_flags = shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL;
+
+		if (shadow_pass.static_cubemap.is_valid()) {
+			CubeShadowCopy &copy = cube_shadow_copies[shadow_pass.cube_copy];
+			if (shadow_pass.element_count == 0) {
+				// Nothing to draw over the static casters.
+				copy.cubemap = shadow_pass.static_cubemap;
+				_render_shadow_cube_copy(copy);
+				continue;
+			}
+			RD::get_singleton()->texture_copy_all_layers(shadow_pass.static_cubemap, copy.cubemap);
+		}
 
 		if (part_count > 0) {
 			RD::get_singleton()->draw_list_begin(shadow_pass.framebuffer, draw_flags, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
@@ -8548,6 +8577,63 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_layer_mask(ui
 	_mark_instance_slot_dirty();
 }
 
+bool RenderForwardClustered::GeometryInstanceForwardClustered::get_shadow_caster_state(const Vector3 &p_lod_origin, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, ShadowCasterState &r_state) const {
+	const RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	const RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	const bool multimesh = data->base_type == RSE::INSTANCE_MULTIMESH;
+	if (dirty_list_element.in_list() || mesh_instance.is_valid() || (data->base_type != RSE::INSTANCE_MESH && !multimesh)) {
+		return false;
+	}
+	if (multimesh && ((base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) || mesh_storage->multimesh_is_rt_gpu_written(data->base))) {
+		return false;
+	}
+
+	uint64_t content = multimesh ? mesh_storage->multimesh_get_last_change(data->base) : 0;
+	content = hash64_murmur3_64(hash_murmur3_one_float(force_alpha, hash_murmur3_one_float(parent_fade_alpha)), content);
+	uint64_t lods = 0;
+	bool uses_instance_uniforms = false;
+
+	// The levels of detail as _fill_render_list_chunk() takes them.
+	const Vector3 aabb_max = transformed_aabb.position + transformed_aabb.size;
+	const float lod_distance = Vector3().max(transformed_aabb.position - p_lod_origin).max(p_lod_origin - aabb_max).length() * p_lod_distance_multiplier;
+	const bool use_lods = p_screen_mesh_lod_threshold > 0.0 && RenderForwardClustered::singleton->get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_DISABLE_LOD;
+
+	for (const GeometryInstanceSurfaceDataCache *surf = surface_caches; surf; surf = surf->next) {
+		if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) {
+			continue;
+		}
+		if (mesh_storage->mesh_surface_get_rt_gpu_written(surf->surface_shadow)) {
+			return false;
+		}
+		content = hash64_murmur3_64((uint64_t(surf->flags) << 32) | mesh_storage->mesh_surface_get_rt_invalidation_counter(surf->surface_shadow), content);
+		if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL)) {
+			// Its own shader decides what it draws.
+			uint64_t textures = 0;
+			if (surf->shader_shadow->shadow_depends_on_frame || !surf->material->get_textures_content_key(textures)) {
+				return false;
+			}
+			content = hash64_murmur3_64(surf->material_uniform_set_shadow.get_id(), content);
+			content = hash64_murmur3_64(textures, content);
+			if (surf->material_rid.is_valid()) {
+				content = hash64_murmur3_64(material_storage->material_get_rt_invalidation_counter(surf->material_rid), content);
+			}
+			if (surf->shader_shadow->uses_global_uniforms) {
+				content = hash64_murmur3_64(material_storage->global_shader_uniforms_get_version(), content);
+			}
+			uses_instance_uniforms = uses_instance_uniforms || surf->shader_shadow->uses_instance_uniforms;
+		}
+		if (use_lods && mesh_storage->mesh_surface_has_lod(surf->surface)) {
+			uint32_t indices = 0;
+			lods = hash64_murmur3_64(mesh_storage->mesh_surface_get_lod(surf->surface, lod_model_scale * lod_bias, lod_distance, p_screen_mesh_lod_threshold, indices), lods);
+		}
+	}
+
+	r_state.content = content;
+	r_state.lods = lods;
+	r_state.uses_instance_uniforms = uses_instance_uniforms;
+	return true;
+}
+
 bool RenderForwardClustered::GeometryInstanceForwardClustered::get_motion_history(MotionHistory &r_history) const {
 	r_history.transform = transform;
 	r_history.prev_transform = prev_transform;
@@ -9118,6 +9204,9 @@ RenderForwardClustered::RenderForwardClustered() {
 #ifndef REAL_T_IS_DOUBLE
 	// The face rotation is applied to the single-precision view; double precision splits the view origin apart.
 	shadow_cube_one_pass = scene_shader.is_cube_layered_shader_group_enabled();
+	if (shadow_cube_one_pass) {
+		RendererRD::LightStorage::get_singleton()->shadow_static_cache_setup();
+	}
 #endif
 	cube_shadow_instances.set_page_pool(&cube_shadow_instance_pool);
 	if (RendererRD::ShadowWatch::is_enabled()) {

@@ -85,6 +85,17 @@ public:
 	virtual Transform3D get_transform() = 0;
 	virtual AABB get_aabb() = 0;
 
+	// What the depth this instance draws into a shadow map depends on, besides what RendererSceneCull::Instance::version
+	// tells (RendererLightStorage::ShadowStaticCache). Returns false when that depth may change without being told:
+	// skinning, buffers written on the GPU, a vertex() that follows the camera. Such an instance is never cached, nor is
+	// any instance of a renderer that does not implement it.
+	struct ShadowCasterState {
+		uint64_t content = 0; // Meshes, instances of a MultiMesh and parameters of the materials whose shader draws the shadow.
+		uint64_t lods = 0; // The level of detail of each surface, seen from p_lod_origin.
+		bool uses_instance_uniforms = false; // Its shader may read the instance's shader parameters.
+	};
+	virtual bool get_shadow_caster_state(const Vector3 &p_lod_origin, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, ShadowCasterState &r_state) const { return false; }
+
 	virtual void clear_light_instances() = 0;
 	virtual void pair_light_instance(const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) = 0;
 	virtual void pair_reflection_probe_instances(const RID *p_reflection_probe_instances, uint32_t p_reflection_probe_instance_count) = 0;

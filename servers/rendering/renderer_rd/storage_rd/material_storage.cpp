@@ -991,6 +991,7 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 				RID rd_texture;
 
 				if (tex) {
+					bound_textures.push_back(textures[j]);
 					rd_texture = (srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
 					if (tex->streaming_state.is_valid()) {
 						material_feedback_textures.push_back(tex->streaming_state);
@@ -1210,6 +1211,8 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	if ((uint32_t)texture_cache.size() != tex_uniform_count || p_textures_dirty) {
 		texture_cache.resize(tex_uniform_count);
 		render_target_cache.clear();
+		bound_textures.clear();
+		textures_content_serial = UINT64_MAX;
 		p_textures_dirty = true;
 
 		//clear previous uniform set
@@ -1278,6 +1281,26 @@ void MaterialStorage::MaterialData::set_as_used() {
 	for (int i = 0; i < render_target_cache.size(); i++) {
 		render_target_cache[i]->was_used = true;
 	}
+}
+
+bool MaterialStorage::MaterialData::get_textures_content_key(uint64_t &r_key) {
+	const TextureStorage *texture_storage = TextureStorage::get_singleton();
+	const uint64_t serial = texture_storage->texture_get_content_serial();
+	if (textures_content_serial != serial) {
+		textures_content_serial = serial;
+		textures_content_key = 0;
+		textures_content_tracked = true;
+		for (const RID &texture : bound_textures) {
+			uint64_t version = 0;
+			if (!texture_storage->texture_get_content_version(texture, version)) {
+				textures_content_tracked = false;
+				break;
+			}
+			textures_content_key = hash64_murmur3_64(version, textures_content_key);
+		}
+	}
+	r_key = textures_content_key;
+	return textures_content_tracked;
 }
 
 /* TextureBlit SHADER */

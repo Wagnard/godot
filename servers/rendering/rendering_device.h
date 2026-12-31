@@ -602,6 +602,9 @@ public:
 #endif
 
 	Error texture_copy(RID p_from_texture, RID p_to_texture, const Vector3 &p_from, const Vector3 &p_to, const Vector3 &p_size, uint32_t p_src_mipmap, uint32_t p_dst_mipmap, uint32_t p_src_layer, uint32_t p_dst_layer);
+	// Copies every layer of p_mipmap whole, in one command (C++ only): one barrier for a cube's 6 faces, where one
+	// texture_copy() per face would need one each. Both textures must have the same format, size and layers.
+	Error texture_copy_all_layers(RID p_from_texture, RID p_to_texture, uint32_t p_mipmap = 0);
 	Error texture_clear(RID p_texture, const Color &p_color, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers);
 	Error texture_resolve_multisample(RID p_from_texture, RID p_to_texture);
 

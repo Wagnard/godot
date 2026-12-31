@@ -4104,6 +4104,52 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const 
 	return OK;
 }
 
+Error RenderingDevice::texture_copy_all_layers(RID p_from_texture, RID p_to_texture, uint32_t p_mipmap) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+
+	Texture *src_tex = texture_owner.get_or_null(p_from_texture);
+	ERR_FAIL_NULL_V(src_tex, ERR_INVALID_PARAMETER);
+	Texture *dst_tex = texture_owner.get_or_null(p_to_texture);
+	ERR_FAIL_NULL_V(dst_tex, ERR_INVALID_PARAMETER);
+
+	ERR_FAIL_COND_V_MSG(src_tex->bound || dst_tex->bound, ERR_INVALID_PARAMETER, "Textures can't be copied while a draw list that uses them as part of a framebuffer is being created.");
+	ERR_FAIL_COND_V_MSG(!(src_tex->usage_flags & TEXTURE_USAGE_CAN_COPY_FROM_BIT), ERR_INVALID_PARAMETER, "Source texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT` to be set.");
+	ERR_FAIL_COND_V_MSG(!(dst_tex->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER, "Destination texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT` to be set.");
+	ERR_FAIL_COND_V_MSG(src_tex->format != dst_tex->format || src_tex->samples != dst_tex->samples || src_tex->layers != dst_tex->layers || src_tex->width != dst_tex->width || src_tex->height != dst_tex->height || src_tex->depth != dst_tex->depth, ERR_INVALID_PARAMETER,
+			"Source and destination textures must have the same format, samples, size and layers.");
+	ERR_FAIL_COND_V(p_mipmap >= src_tex->mipmaps || p_mipmap >= dst_tex->mipmaps, ERR_INVALID_PARAMETER);
+
+	// Clear the textures if the driver requires it during its first use.
+	_texture_check_pending_clear(p_from_texture, src_tex);
+	_texture_check_pending_clear(p_to_texture, dst_tex);
+
+	_check_transfer_worker_texture(src_tex);
+	_check_transfer_worker_texture(dst_tex);
+
+	RDD::TextureCopyRegion copy_region;
+	copy_region.src_subresources.aspect = src_tex->read_aspect_flags;
+	copy_region.src_subresources.mipmap = p_mipmap;
+	copy_region.src_subresources.layer_count = src_tex->layers;
+	copy_region.dst_subresources.aspect = dst_tex->read_aspect_flags;
+	copy_region.dst_subresources.mipmap = p_mipmap;
+	copy_region.dst_subresources.layer_count = dst_tex->layers;
+	copy_region.size = Vector3i(MAX(1u, src_tex->width >> p_mipmap), MAX(1u, src_tex->height >> p_mipmap), MAX(1u, src_tex->depth >> p_mipmap));
+
+	// Indicate the texture will get modified for the shared texture fallback.
+	_texture_update_shared_fallback(p_to_texture, dst_tex, true);
+
+	// The textures must be mutable to be used in the copy operation.
+	bool src_made_mutable = _texture_make_mutable(src_tex, p_from_texture);
+	bool dst_made_mutable = _texture_make_mutable(dst_tex, p_to_texture);
+	if (src_made_mutable || dst_made_mutable) {
+		draw_graph->add_synchronization();
+	}
+
+	draw_graph->add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
+
+	return OK;
+}
+
 Error RenderingDevice::texture_copy_shared_mipmaps(RID p_from_texture, uint32_t p_from_mipmap, RID p_to_texture, uint32_t p_to_mipmap, uint32_t p_mipmaps) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 	ERR_FAIL_COND_V(p_mipmaps == 0, ERR_INVALID_PARAMETER);

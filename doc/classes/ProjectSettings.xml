@@ -3268,6 +3268,12 @@
 		<member name="rendering/lights_and_shadows/positional_shadow/atlas_size.mobile" type="int" setter="" getter="" default="2048">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/atlas_size] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/positional_shadow/cache_static_casters" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], the shadow map of an [OmniLight3D] whose shadow is redrawn frame after frame (because something moves within its range) keeps the depth of the objects that do not change: a redraw then only draws the objects that move, over that depth. The shadows are the same as without it. Each light that uses it keeps a copy of its shadow at full size in video memory while its shadow is being redrawn: at most about 1.5 times the memory of the shadow atlas ([member rendering/lights_and_shadows/positional_shadow/atlas_size]) for all lights together. A light that moves, or whose shadow is not redrawn, is not affected.
+			An object is drawn at every redraw if it changed during the last 120 frames, or if its shadow may change without its node changing: a skeleton or blend shapes, particles, a material that uses [code]TIME[/code] or the camera, or data written on the GPU.
+			This setting must be enabled when the project starts. It can then be turned off and on at run time using [method ProjectSettings.set_setting].
+			[b]Note:[/b] Only used by the Forward+ renderer, for lights with [member OmniLight3D.omni_shadow_mode] set to [constant OmniLight3D.SHADOW_CUBE], on GPUs that can draw the six sides of a shadow in one pass.
+		</member>
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality" type="int" setter="" getter="" default="2">
 			Quality setting for shadows cast by [OmniLight3D]s and [SpotLight3D]s. Higher quality settings use more samples when reading from shadow maps and are thus slower. Low quality settings may result in shadows looking grainy.
 			[b]Note:[/b] The [b]Soft Very Low[/b] option will automatically multiply all [i]constant[/i] shadow blur by [code]0.75[/code] to reduce the amount of noticeable noise. This automatic blur change only affects the constant blur factor defined in [member Light3D.shadow_blur], not the variable blur performed by [DirectionalLight3D]'s [member Light3D.light_angular_distance].

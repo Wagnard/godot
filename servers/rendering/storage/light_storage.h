@@ -229,6 +229,20 @@ public:
 
 	virtual void shadow_atlas_update(RID p_atlas) = 0;
 
+	// The depth of a positional light's static casters, kept apart so that a redraw caused by what moves only draws what
+	// moves (rendering/lights_and_shadows/positional_shadow/cache_static_casters). Renderers without it keep the defaults.
+	enum ShadowStaticCache {
+		SHADOW_STATIC_CACHE_NONE, // Draw every caster into the shadow map, as without the cache.
+		SHADOW_STATIC_CACHE_STORE, // Draw the static casters into the cache, then as LOAD.
+		SHADOW_STATIC_CACHE_LOAD, // Draw the other casters over the cached depth.
+	};
+	// Before a light's shadow map is redrawn: whether the light can use the cache now. r_lod_origin is the camera position
+	// the static casters take their level of detail from: it follows the camera by steps, so that a moving camera does not
+	// have them drawn again every frame.
+	virtual bool shadow_static_cache_begin(RID p_atlas, RID p_light_instance, const Transform3D &p_light_transform, const Vector3 &p_camera_position, Vector3 &r_lod_origin) { return false; }
+	// What this redraw does, from p_signature, which changes with anything that changes the static casters' depth.
+	virtual ShadowStaticCache shadow_static_cache_update(RID p_atlas, RID p_light_instance, uint64_t p_signature) { return SHADOW_STATIC_CACHE_NONE; }
+
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) = 0;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) = 0;
 	virtual void set_directional_shadow_count(int p_count) = 0;

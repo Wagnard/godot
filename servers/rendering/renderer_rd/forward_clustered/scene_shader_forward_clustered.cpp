@@ -343,14 +343,24 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	// camera, not from its depth. Conservative, as SceneShaderRaytracing's vertex_reads_camera: any view or projection read in
 	// vertex() or the functions it may call.
 	vertex_follows_camera = billboard.is_camera_dependent() || writes_modelview_or_projection || uses_position;
+	const String vertex_code = gen_code.code.has("vertex") ? gen_code.code["vertex"] : String();
 	if (!vertex_follows_camera && uses_vertex) {
-		const String vertex_code = gen_code.code.has("vertex") ? gen_code.code["vertex"] : String();
 		for (const char *camera_identifier : { "read_view_matrix", "inv_view_matrix", "projection_matrix", "read_viewport_size" }) {
 			if (vertex_code.contains(camera_identifier) || gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX].contains(camera_identifier)) {
 				vertex_follows_camera = true;
 				break;
 			}
 		}
+	}
+	// In a shadow pass the camera is the light's, except for MAIN_CAM_INV_VIEW_MATRIX: a varying computed from it reaches
+	// fragment(), whatever vertex() does to the position.
+	shadow_depends_on_frame = vertex_follows_camera || uses_time || uses_screen_texture || uses_depth_texture || uses_normal_texture ||
+			vertex_code.contains("main_cam_inv_view_matrix") || gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX].contains("main_cam_inv_view_matrix");
+	uses_global_uniforms = false;
+	uses_instance_uniforms = false;
+	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &E : uniforms) {
+		uses_global_uniforms = uses_global_uniforms || (E.value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL && !E.value.is_texture());
+		uses_instance_uniforms = uses_instance_uniforms || E.value.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_INSTANCE;
 	}
 	uses_normal |= uses_normal_map;
 	uses_normal |= uses_bent_normal_map;

@@ -139,6 +139,11 @@ public:
 		void free_parameters_uniform_set(RID p_uniform_set);
 		RID material_feedback_rid;
 
+		// A key of the data of the bound textures, which changes when one of them is updated in place (ImageTexture.update()):
+		// neither the uniform set nor the invalidation counter tells. False when one may change without the engine seeing it
+		// (TextureStorage::texture_get_content_version()).
+		bool get_textures_content_key(uint64_t &r_key);
+
 	private:
 		friend class MaterialStorage;
 
@@ -152,6 +157,10 @@ public:
 		Vector<uint8_t> ubo_data[2]; // 0: linear buffer; 1: sRGB buffer.
 		RID uniform_buffer[2]; // 0: linear buffer; 1: sRGB buffer.
 		Vector<RID> texture_cache;
+		LocalVector<RID> bound_textures; // The textures texture_cache's RD textures come from, default ones left out.
+		uint64_t textures_content_serial = UINT64_MAX; // TextureStorage's when get_textures_content_key() last read them.
+		uint64_t textures_content_key = 0;
+		bool textures_content_tracked = true;
 		bool upload_failed = false; // The uniform buffer misses the last parameters: _update_queued_materials() sends them again.
 	};
 

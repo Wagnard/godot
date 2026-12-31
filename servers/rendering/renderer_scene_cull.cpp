@@ -1693,6 +1693,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
+	instance->instance_uniforms_version++;
 }
 
 Variant RendererSceneCull::instance_geometry_get_shader_parameter(RID p_instance, const StringName &p_parameter) const {
@@ -1745,6 +1746,7 @@ void RendererSceneCull::instance_geometry_get_shader_parameter_list(RID p_instan
 
 void RendererSceneCull::_update_instance(Instance *p_instance) const {
 	p_instance->version++;
+	p_instance->shadow_changed_frame = RSG::rasterizer->get_pending_frame_number();
 
 	// When not using interpolation the transform is used straight.
 	const Transform3D *instance_xform = &p_instance->transform;
@@ -2572,6 +2574,56 @@ bool RendererSceneCull::_shadow_casters_animated(const PagedArray<Instance *> &p
 	return false;
 }
 
+// Marks with a new shadow_static_mark the casters of a positional light whose depth in its shadow map can be kept from one
+// redraw to the next: meshes and MultiMeshes that nothing changed for SHADOW_STATIC_FRAMES. Returns how many there are, and
+// in r_signature what their depth depends on, whatever their order: the same signature is the same depth. The light's own
+// transform is left to RendererLightStorage::shadow_static_cache_begin().
+uint32_t RendererSceneCull::_mark_static_shadow_casters(const PagedArray<Instance *> &p_casters, const Instance *p_light, uint32_t p_visible_layers, const Vector3 &p_lod_origin, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t &r_signature) {
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	const uint32_t caster_mask = p_visible_layers & RSG::light_storage->light_get_shadow_caster_mask(p_light->base);
+	const uint32_t light_state = hash_murmur3_one_float(RSG::light_storage->light_get_param(p_light->base, RSE::LIGHT_PARAM_RANGE), RSG::light_storage->light_get_reverse_cull_face_mode(p_light->base) ? 1 : 0);
+	shadow_static_mark++;
+	uint64_t sum = hash64_murmur3_64(caster_mask, light_state);
+	uint32_t count = 0;
+
+	for (uint64_t i = 0; i < p_casters.size(); i++) {
+		Instance *instance = p_casters[i];
+		if ((instance->base_type != RSE::INSTANCE_MESH && instance->base_type != RSE::INSTANCE_MULTIMESH) || instance->mesh_instance.is_valid() || !instance->visible || !(instance->layer_mask & caster_mask)) {
+			continue;
+		}
+		const InstanceGeometryData *geometry = static_cast<const InstanceGeometryData *>(instance->base_data);
+		if (!geometry->can_cast_shadows || geometry->material_is_animated) {
+			continue;
+		}
+		// The change may be stamped with the next frame, never compared by a difference.
+		if (instance->shadow_changed_frame + SHADOW_STATIC_FRAMES > frame) {
+			continue;
+		}
+		RenderGeometryInstance::ShadowCasterState state;
+		if (!geometry->geometry_instance->get_shadow_caster_state(p_lod_origin, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, state)) {
+			instance->shadow_changed_frame = frame; // Asked again later, not at every redraw of its lights.
+			continue;
+		}
+		const uint64_t content = state.uses_instance_uniforms ? hash64_murmur3_64(instance->instance_uniforms_version, state.content) : state.content;
+		if (instance->shadow_content != content || !instance->shadow_content_read) {
+			// Never read before is no change: a scene that was just loaded has to start somewhere.
+			const bool changed = instance->shadow_content_read;
+			instance->shadow_content = content;
+			instance->shadow_content_read = true;
+			if (changed) {
+				instance->shadow_changed_frame = frame;
+				continue;
+			}
+		}
+		instance->shadow_static_mark = shadow_static_mark;
+		sum += hash64_murmur3_64(state.lods, hash64_murmur3_64(content, hash64_murmur3_64(instance->version, instance->self.get_id())));
+		count++;
+	}
+
+	r_signature = sum;
+	return count;
+}
+
 bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers) {
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
@@ -2680,7 +2732,21 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 					p_scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(AABB(light_transform.origin - extents, extents * 2), cull_aabb);
 				}
 
-				for (int i = 0; i < 6; i++) {
+				// The depth of the casters that do not change may be kept from one redraw to the next: a first group of six faces
+				// then draws them all when it has to be stored, and the usual group draws the others over it.
+				RendererLightStorage::ShadowStaticCache static_cache = RendererLightStorage::SHADOW_STATIC_CACHE_NONE;
+				Vector3 static_lod_origin;
+				if (max_shadows_used + 12 <= MAX_UPDATE_SHADOWS && RSG::light_storage->shadow_static_cache_begin(p_shadow_atlas, light->instance, light_transform, p_cam_transform.origin, static_lod_origin)) {
+					uint64_t signature = 0;
+					if (_mark_static_shadow_casters(instance_shadow_light_cull_result, p_instance, p_visible_layers, static_lod_origin, p_cam_projection.get_lod_multiplier(), p_screen_mesh_lod_threshold, signature) > 0) {
+						static_cache = RSG::light_storage->shadow_static_cache_update(p_shadow_atlas, light->instance, signature);
+					}
+				}
+				const int first_side = static_cache == RendererLightStorage::SHADOW_STATIC_CACHE_STORE ? -6 : 0;
+
+				for (int side = first_side; side < 6; side++) {
+					const bool store_static = side < 0;
+					const int i = store_static ? side + 6 : side;
 					RENDER_TIMESTAMP("Cull OmniLight3D Shadow Cube, Side " + itos(i));
 					//using this one ensures that raster deferred will have it
 
@@ -2711,14 +2777,21 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 
 					for (uint32_t j = 0; j < instance_shadow_light_cull_result.size(); j++) {
 						Instance *instance = instance_shadow_light_cull_result[j];
+						if (static_cache != RendererLightStorage::SHADOW_STATIC_CACHE_NONE && (instance->shadow_static_mark == shadow_static_mark) != store_static) {
+							continue;
+						}
 						if (instance->transformed_aabb.intersects_convex_shape(planes.ptr(), planes.size(), points.ptr(), points.size())) {
 							instance_shadow_cull_result.push_back(instance);
 						}
 					}
 
 					RendererSceneRender::RenderShadowData &shadow_data = render_shadow_data[max_shadows_used++];
+					if (static_cache != RendererLightStorage::SHADOW_STATIC_CACHE_NONE) {
+						shadow_data.static_cache = store_static ? RendererLightStorage::SHADOW_STATIC_CACHE_STORE : RendererLightStorage::SHADOW_STATIC_CACHE_LOAD;
+					}
 
-					if (!light->is_shadow_update_full()) {
+					// What is stored serves the next redraws too, whatever the camera sees by then: never culled to its view.
+					if (!light->is_shadow_update_full() && !store_static) {
 						animated_material_found = animated_material_found || _shadow_casters_animated(instance_shadow_cull_result, p_instance, p_visible_layers);
 						light_culler->cull_regular_light(instance_shadow_cull_result);
 					}
@@ -4160,6 +4233,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	for (uint32_t i = 0; i < max_shadows_used; i++) {
 		render_shadow_data[i].instances.clear();
 		render_shadow_data[i].caster_planes = {};
+		render_shadow_data[i].static_cache = RendererLightStorage::SHADOW_STATIC_CACHE_NONE;
 	}
 	max_shadows_used = 0;
 

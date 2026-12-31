@@ -36,6 +36,7 @@
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/compositor_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
+#include "servers/rendering/storage/light_storage.h"
 #include "servers/rendering/storage/render_scene_buffers.h"
 
 class RendererSceneRender {
@@ -324,6 +325,8 @@ public:
 	struct RenderShadowData {
 		RID light;
 		int pass = 0;
+		// Which casters `instances` holds: every one, the static ones to draw into the light's cache, or the others.
+		RendererLightStorage::ShadowStaticCache static_cache = RendererLightStorage::SHADOW_STATIC_CACHE_NONE;
 		PagedArray<RenderGeometryInstance *> instances;
 		// Directional passes only. The culler owns the planes for this view.
 		Span<Plane> caster_planes;

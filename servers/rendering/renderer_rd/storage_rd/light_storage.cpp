@@ -658,6 +658,7 @@ void LightStorage::light_instance_free(RID p_light) {
 		}
 
 		shadow_atlas->shadow_owners.erase(p_light);
+		_shadow_static_erase(shadow_atlas, p_light);
 	}
 
 	if (light_instance->light_type != RSE::LIGHT_DIRECTIONAL) {
@@ -2582,6 +2583,10 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 
 	//clear owners
 	shadow_atlas->shadow_owners.clear();
+	for (KeyValue<RID, ShadowAtlas::StaticCasters> &E : shadow_atlas->static_casters) {
+		_shadow_static_free_cubemap(E.value);
+	}
+	shadow_atlas->static_casters.clear();
 
 	shadow_atlas->size = p_size;
 	shadow_atlas->use_16_bits = p_16_bits;
@@ -2610,6 +2615,7 @@ void LightStorage::shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quad
 	for (int i = 0; i < shadow_atlas->quadrants[p_quadrant].shadows.size(); i++) {
 		if (shadow_atlas->quadrants[p_quadrant].shadows[i].owner.is_valid()) {
 			shadow_atlas->shadow_owners.erase(shadow_atlas->quadrants[p_quadrant].shadows[i].owner);
+			_shadow_static_erase(shadow_atlas, shadow_atlas->quadrants[p_quadrant].shadows[i].owner);
 			LightInstance *li = light_instance_owner.get_or_null(shadow_atlas->quadrants[p_quadrant].shadows[i].owner);
 			ERR_CONTINUE(!li);
 			li->shadow_atlases.erase(p_atlas);
@@ -2917,6 +2923,7 @@ void LightStorage::_shadow_atlas_invalidate_shadow(ShadowAtlas::Quadrant::Shadow
 		}
 
 		p_shadow_atlas->shadow_owners.erase(p_shadow->owner);
+		_shadow_static_erase(p_shadow_atlas, p_shadow->owner);
 		p_shadow->version = 0;
 		p_shadow->owner = RID();
 		sli->shadow_atlases.erase(p_atlas);
@@ -2928,6 +2935,166 @@ void LightStorage::shadow_atlas_update(RID p_atlas) {
 	ERR_FAIL_NULL(shadow_atlas);
 
 	_update_shadow_atlas(shadow_atlas);
+}
+
+/* STATIC CASTERS OF THE POSITIONAL SHADOWS */
+
+// A light whose shadow map is redrawn frame after frame because something moves near it draws again casters that did not
+// change. Their depth is kept in a cubemap of its own: a redraw copies it back and draws only the other casters over it,
+// which gives the same depth as drawing them all.
+
+void LightStorage::_shadow_static_free_cubemap(ShadowAtlas::StaticCasters &r_casters) {
+	if (r_casters.cubemap.is_valid()) {
+		RD::get_singleton()->free_rid(r_casters.cubemap); // And its framebuffer.
+		shadow_static_cubemaps--;
+	}
+	r_casters.cubemap = RID();
+	r_casters.layered_fb = RID();
+	r_casters.size = 0;
+	r_casters.creation_failed = false;
+	r_casters.valid = false;
+}
+
+void LightStorage::_shadow_static_erase(ShadowAtlas *p_shadow_atlas, RID p_light_instance) {
+	ShadowAtlas::StaticCasters *casters = p_shadow_atlas->static_casters.getptr(p_light_instance);
+	if (casters) {
+		_shadow_static_free_cubemap(*casters);
+		p_shadow_atlas->static_casters.erase(p_light_instance);
+	}
+}
+
+LightStorage::ShadowAtlas::StaticCasters *LightStorage::_shadow_static_get(RID p_atlas, RID p_light_instance) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	return shadow_atlas ? shadow_atlas->static_casters.getptr(p_light_instance) : nullptr;
+}
+
+void LightStorage::shadow_static_cache_setup() {
+	shadow_static_cache_supported = GLOBAL_GET("rendering/lights_and_shadows/positional_shadow/cache_static_casters");
+}
+
+void LightStorage::shadow_static_cache_free_idle() {
+	if (shadow_static_cubemaps == 0) {
+		return;
+	}
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (frame % 60 != 0) {
+		return;
+	}
+	for (const RID &atlas_rid : shadow_atlas_owner.get_owned_list()) {
+		for (KeyValue<RID, ShadowAtlas::StaticCasters> &E : shadow_atlas_owner.get_or_null(atlas_rid)->static_casters) {
+			if (frame > E.value.last_frame + SHADOW_STATIC_IDLE_FRAMES) {
+				_shadow_static_free_cubemap(E.value);
+			}
+		}
+	}
+}
+
+bool LightStorage::shadow_static_cache_begin(RID p_atlas, RID p_light_instance, const Transform3D &p_light_transform, const Vector3 &p_camera_position, Vector3 &r_lod_origin) {
+	if (!shadow_static_cache_supported || !GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/positional_shadow/cache_static_casters")) {
+		return false;
+	}
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	if (!shadow_atlas || !shadow_atlas->shadow_owners.has(p_light_instance)) {
+		return false;
+	}
+
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	HashMap<RID, ShadowAtlas::StaticCasters>::Iterator E = shadow_atlas->static_casters.find(p_light_instance);
+	const bool created = !E;
+	if (created) {
+		E = shadow_atlas->static_casters.insert(p_light_instance, ShadowAtlas::StaticCasters());
+	}
+	ShadowAtlas::StaticCasters &casters = E->value;
+	if (frame > casters.last_frame + 1) {
+		casters.redraws = 0;
+		casters.camera_still = 0;
+	}
+	casters.last_frame = frame;
+
+	if (created || casters.light_transform != p_light_transform) {
+		// A light that moves has nothing static in its shadow map.
+		_shadow_static_free_cubemap(casters);
+		casters.redraws = 0;
+		casters.light_transform = p_light_transform;
+		casters.lod_origin = p_camera_position;
+		casters.camera_position = p_camera_position;
+		casters.camera_still = 0;
+		return false;
+	}
+
+	if (casters.camera_position == p_camera_position) {
+		casters.camera_still++;
+	} else {
+		casters.camera_position = p_camera_position;
+		casters.camera_still = 0;
+	}
+	// The levels of detail follow the camera's distance to each caster: within a tenth of its distance to the light, they
+	// are at most a little early or late, as those of a shadow map that nothing redraws. Exact again once it stops.
+	const real_t step = MAX(real_t(1.0), p_camera_position.distance_to(p_light_transform.origin) * real_t(0.1));
+	if (casters.camera_still >= SHADOW_STATIC_CAMERA_STILL_REDRAWS || casters.lod_origin.distance_to(p_camera_position) > step) {
+		casters.lod_origin = p_camera_position;
+	}
+	r_lod_origin = casters.lod_origin;
+	return true;
+}
+
+RendererLightStorage::ShadowStaticCache LightStorage::shadow_static_cache_update(RID p_atlas, RID p_light_instance, uint64_t p_signature) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	ERR_FAIL_NULL_V(shadow_atlas, SHADOW_STATIC_CACHE_NONE);
+	const uint32_t *key = shadow_atlas->shadow_owners.getptr(p_light_instance);
+	ShadowAtlas::StaticCasters *casters = shadow_atlas->static_casters.getptr(p_light_instance);
+	ERR_FAIL_COND_V(!key || !casters, SHADOW_STATIC_CACHE_NONE);
+
+	// The size of the cubemap the light's shadow is drawn in (RenderForwardClustered::_render_shadow_pass()).
+	const int size = (shadow_atlas->size >> 1) / shadow_atlas->quadrants[(*key >> QUADRANT_SHIFT) & 0x3].subdivision / 2;
+
+	const bool steady = casters->redraws >= SHADOW_STATIC_STEADY_REDRAWS;
+	const bool same_signature = casters->signature == p_signature;
+	casters->signature = p_signature;
+	casters->redraws = same_signature ? casters->redraws + 1 : 1;
+	if (casters->valid && same_signature && casters->size == size) {
+		return SHADOW_STATIC_CACHE_LOAD;
+	}
+	casters->valid = false;
+	// After a change, a light that was steady stores at once: one caster that started or stopped moving is no reason to
+	// draw them all for a few more frames.
+	if (!steady && casters->redraws < SHADOW_STATIC_STEADY_REDRAWS) {
+		return SHADOW_STATIC_CACHE_NONE;
+	}
+
+	if (casters->size != size) {
+		_shadow_static_free_cubemap(*casters);
+		casters->size = size;
+		casters->cubemap = _shadow_cubemap_create(size);
+		if (casters->cubemap.is_valid()) {
+			shadow_static_cubemaps++;
+			casters->layered_fb = _shadow_cubemap_create_layered_fb(casters->cubemap);
+		}
+		casters->creation_failed = casters->layered_fb.is_null();
+	}
+	return casters->creation_failed ? SHADOW_STATIC_CACHE_NONE : SHADOW_STATIC_CACHE_STORE;
+}
+
+RID LightStorage::shadow_static_cache_get_cubemap(RID p_atlas, RID p_light_instance) {
+	const ShadowAtlas::StaticCasters *casters = _shadow_static_get(p_atlas, p_light_instance);
+	return casters ? casters->cubemap : RID();
+}
+
+RID LightStorage::shadow_static_cache_get_layered_fb(RID p_atlas, RID p_light_instance) {
+	const ShadowAtlas::StaticCasters *casters = _shadow_static_get(p_atlas, p_light_instance);
+	return casters ? casters->layered_fb : RID();
+}
+
+Vector3 LightStorage::shadow_static_cache_get_lod_origin(RID p_atlas, RID p_light_instance) {
+	const ShadowAtlas::StaticCasters *casters = _shadow_static_get(p_atlas, p_light_instance);
+	return casters ? casters->lod_origin : Vector3();
+}
+
+void LightStorage::shadow_static_cache_set_stored(RID p_atlas, RID p_light_instance) {
+	ShadowAtlas::StaticCasters *casters = _shadow_static_get(p_atlas, p_light_instance);
+	if (casters) {
+		casters->valid = true;
+	}
 }
 
 RD::DataFormat LightStorage::get_shadow_atlas_depth_format(bool p_16_bits) {
@@ -3026,19 +3193,27 @@ int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
 
 /* SHADOW CUBEMAPS */
 
+RID LightStorage::_shadow_cubemap_create(int p_size) {
+	RD::TextureFormat tf;
+	tf.format = get_cubemap_depth_format();
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.texture_type = RD::TEXTURE_TYPE_CUBE;
+	tf.array_layers = 6;
+	tf.usage_bits = get_cubemap_depth_usage_bits();
+	return RD::get_singleton()->texture_create(tf, RD::TextureView());
+}
+
+RID LightStorage::_shadow_cubemap_create_layered_fb(RID p_cubemap) {
+	Vector<RID> fbtex;
+	fbtex.push_back(p_cubemap);
+	return RD::get_singleton()->framebuffer_create(fbtex, RD::INVALID_ID, 1, 6);
+}
+
 LightStorage::ShadowCubemap *LightStorage::_get_shadow_cubemap(int p_size) {
 	if (!shadow_cubemaps.has(p_size)) {
 		ShadowCubemap sc;
-		{
-			RD::TextureFormat tf;
-			tf.format = get_cubemap_depth_format();
-			tf.width = p_size;
-			tf.height = p_size;
-			tf.texture_type = RD::TEXTURE_TYPE_CUBE;
-			tf.array_layers = 6;
-			tf.usage_bits = get_cubemap_depth_usage_bits();
-			sc.cubemap = RD::get_singleton()->texture_create(tf, RD::TextureView());
-		}
+		sc.cubemap = _shadow_cubemap_create(p_size);
 
 		for (int i = 0; i < 6; i++) {
 			RID side_texture = RD::get_singleton()->texture_create_shared_from_slice(RD::TextureView(), sc.cubemap, i, 0);
@@ -3048,9 +3223,7 @@ LightStorage::ShadowCubemap *LightStorage::_get_shadow_cubemap(int p_size) {
 		}
 
 		if (RD::get_singleton()->has_feature(RD::SUPPORTS_SHADER_OUTPUT_LAYER)) {
-			Vector<RID> fbtex;
-			fbtex.push_back(sc.cubemap);
-			sc.layered_fb = RD::get_singleton()->framebuffer_create(fbtex, RD::INVALID_ID, 1, 6);
+			sc.layered_fb = _shadow_cubemap_create_layered_fb(sc.cubemap);
 		}
 
 		shadow_cubemaps[p_size] = sc;
@@ -3082,7 +3255,11 @@ RD::DataFormat LightStorage::get_cubemap_depth_format() {
 }
 
 uint32_t LightStorage::get_cubemap_depth_usage_bits() {
-	return RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	uint32_t usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	if (singleton->shadow_static_cache_supported) {
+		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	}
+	return usage_bits;
 }
 
 bool LightStorage::get_shadow_cubemaps_used() const {

@@ -96,7 +96,7 @@ public:
 	// - SDF: SDFGI.
 	// The shader baker includes them all, even on-demand groups, for every material.
 	// Multiview keeps one SHADER_GROUP_ADVANCED_MULTIVIEW for all of them.
-	// GODOT_ADVANCED_GROUPS_SPLIT=0: any of them enables all of them, for every material (the single group's behaviour,
+	// GODOT_ADVANCED_GROUPS_SPLIT=0: any of them enables all of them, for every material (the single group's behavior,
 	// for comparisons).
 	enum AdvancedFeature : uint32_t {
 		ADVANCED_FEATURE_MOTION_VECTORS = 1 << 0,
@@ -429,6 +429,11 @@ public:
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
 		bool vertex_follows_camera = false; // Where vertex() puts the surface may depend on the camera (a billboard).
+		// The depth it draws into a shadow map may change while its instance, mesh, material and parameters do not (TIME, the
+		// view's camera, a screen texture): never cached (GeometryInstanceForwardClustered::get_shadow_caster_state()).
+		bool shadow_depends_on_frame = false;
+		bool uses_global_uniforms = false; // Values: a global texture is told as a material's own.
+		bool uses_instance_uniforms = false;
 		bool writes_modelview_or_projection = false;
 		bool uses_world_coordinates = false;
 		RenderingBillboard::Settings billboard;
