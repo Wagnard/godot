@@ -1500,6 +1500,9 @@ private:
 
 		// --- Bottom Level ---
 		bool allow_update = false; // Created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.
+		bool allow_compaction = false; // Created with ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT.
+		bool compacted = false; // By blas_compact(): driver_id has no build inputs and no room for a build.
+		uint64_t compacted_size = 0; // Of the last blas_build(), once the GPU finished it; 0 until then.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		HashSet<RID> untracked_buffers;
 
@@ -1649,6 +1652,13 @@ public:
 	// False once freed, including by a freed dependency (a mesh buffer the BLAS was built from).
 	bool acceleration_structure_is_valid(RID p_acceleration_structure);
 	Error blas_update(RID p_blas);
+	// Compaction, for a BLAS created with ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT that will not be built again. The GPU
+	// reports the size it needs a few frames after its blas_build(): r_compacted_size is 0 until then (and stays so for a
+	// batched build, or where the driver does not compact). False when p_blas is not a valid BLAS.
+	bool blas_get_compaction_info(RID p_blas, uint64_t &r_size, uint64_t &r_compacted_size);
+	// Moves it to a structure of that size, under the same RID. As after a build, the TLASes that reference it must be built
+	// again before they are traced; it can't be built or updated any more.
+	Error blas_compact(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 	// Instances in a buffer of the caller's: a storage buffer made with BUFFER_CREATION_DEVICE_ADDRESS_BIT and
@@ -2182,6 +2192,16 @@ private:
 
 		AccelerationStructureFrameScratch acceleration_structure_scratch;
 
+		// The BLASes built this frame that allow compaction: their compacted sizes are written to the pool by the frame's
+		// last command, and read when the slot comes back.
+		struct CompactedSizeQuery {
+			RID blas;
+			uint64_t build_serial = 0;
+		};
+		LocalVector<CompactedSizeQuery> compacted_size_queries;
+		RDD::QueryPoolID compacted_size_pool;
+		uint32_t compacted_size_pool_capacity = 0;
+
 		// Pending asynchronous data transfer for buffers.
 		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
 		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
@@ -2281,6 +2301,8 @@ public:
 	void _begin_frame(bool p_presented = false);
 	void _end_frame();
 	void _end_frame_recording();
+	void _record_compacted_size_queries();
+	void _read_compacted_size_queries();
 	// Waits until every frame swap_buffers() handed over is replayed, submitted and presented (replay and submission
 	// threads); nothing is replayed or submitted by it. For code that must order itself after those frames' driver
 	// callbacks, like the DLSS context destruction turning DLSS-G off.

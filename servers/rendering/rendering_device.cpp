@@ -620,6 +620,7 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	AccelerationStructure acceleration_structure;
 	acceleration_structure.type = RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
 	acceleration_structure.allow_update = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
+	acceleration_structure.allow_compaction = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT);
 	acceleration_structure.driver_id = driver->blas_create(rdd_geometries, p_flags);
 	ERR_FAIL_COND_V_MSG(!acceleration_structure.driver_id, RID(), "Failed to create BLAS.");
 	acceleration_structure.size = driver->acceleration_structure_get_size_bytes(acceleration_structure.driver_id);
@@ -792,6 +793,7 @@ bool RenderingDevice::acceleration_structure_is_valid(RID p_acceleration_structu
 
 static constexpr const char *ACCELERATION_STRUCTURE_BUILD_IN_LIST_ERROR = "Acceleration structures can't be built while a draw, compute or raytracing list is being created.";
 static constexpr const char *BLAS_UPDATE_NOT_ALLOWED_ERROR = "A BLAS can only be updated if it was created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.";
+static constexpr const char *BLAS_COMPACTED_ERROR = "A compacted BLAS can't be built or updated.";
 
 Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
@@ -799,6 +801,7 @@ Error RenderingDevice::blas_build(RID p_blas) {
 
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V_MSG(blas->compacted, ERR_INVALID_PARAMETER, BLAS_COMPACTED_ERROR);
 
 	RDD::BufferID scratch_buffer;
 	uint64_t scratch_offset = 0;
@@ -809,6 +812,127 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	driver->acceleration_structure_debug_record_build(blas->driver_id, false, frames_drawn.get());
 
 	blas->invalidated = false;
+	blas->build_serial = ++acceleration_structure_build_serial;
+	_blas_remove_tlas_dependencies(blas, p_blas);
+
+	if (blas->allow_compaction) {
+		blas->compacted_size = 0;
+		frames[frame].compacted_size_queries.push_back({ p_blas, blas->build_serial });
+	}
+
+	return OK;
+}
+
+// Records the frame's compacted size queries, after its last build.
+void RenderingDevice::_record_compacted_size_queries() {
+	Frame &f = frames[frame];
+	if (f.compacted_size_queries.is_empty()) {
+		return;
+	}
+
+	thread_local LocalVector<RDD::AccelerationStructureID> blases;
+	thread_local LocalVector<RDG::ResourceTracker *> trackers;
+	blases.clear();
+	trackers.clear();
+	for (const Frame::CompactedSizeQuery &query : f.compacted_size_queries) {
+		const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(query.blas);
+		if (blas == nullptr || blas->build_serial != query.build_serial) {
+			continue; // Freed, or built again since.
+		}
+		f.compacted_size_queries[blases.size()] = query;
+		blases.push_back(blas->driver_id);
+		trackers.push_back(blas->draw_tracker);
+	}
+	f.compacted_size_queries.resize(blases.size());
+	if (blases.is_empty()) {
+		return;
+	}
+
+	if (f.compacted_size_pool_capacity < blases.size()) {
+		// The GPU finished the slot's previous frame, the last one that used the pool.
+		if (f.compacted_size_pool) {
+			driver->blas_compacted_size_query_pool_free(f.compacted_size_pool);
+		}
+		f.compacted_size_pool_capacity = Math::next_power_of_2(MAX(blases.size(), 64u));
+		f.compacted_size_pool = driver->blas_compacted_size_query_pool_create(f.compacted_size_pool_capacity);
+		if (!f.compacted_size_pool) {
+			f.compacted_size_pool_capacity = 0;
+		}
+	}
+	if (!f.compacted_size_pool) {
+		// No memory, or a driver that does not compact: these BLASes keep their size.
+		f.compacted_size_queries.clear();
+		return;
+	}
+	draw_graph->add_blas_compacted_sizes(f.compacted_size_pool, blases, trackers);
+}
+
+// Reads the sizes the slot's previous frame wrote, which the GPU has finished.
+void RenderingDevice::_read_compacted_size_queries() {
+	Frame &f = frames[frame];
+	if (f.compacted_size_queries.is_empty()) {
+		return;
+	}
+
+	thread_local LocalVector<uint64_t> sizes;
+	sizes.resize(f.compacted_size_queries.size());
+	if (driver->blas_compacted_size_query_pool_get_results(f.compacted_size_pool, sizes.size(), sizes.ptr())) {
+		for (uint32_t i = 0; i < sizes.size(); i++) {
+			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(f.compacted_size_queries[i].blas);
+			if (blas != nullptr && blas->build_serial == f.compacted_size_queries[i].build_serial) {
+				blas->compacted_size = sizes[i];
+			}
+		}
+	}
+	f.compacted_size_queries.clear();
+}
+
+bool RenderingDevice::blas_get_compaction_info(RID p_blas, uint64_t &r_size, uint64_t &r_compacted_size) {
+	r_size = 0;
+	r_compacted_size = 0;
+	ERR_RENDER_THREAD_GUARD_V(false);
+
+	const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
+	if (blas == nullptr || blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) {
+		return false;
+	}
+	r_size = blas->size;
+	r_compacted_size = blas->compacted_size;
+	return true;
+}
+
+Error RenderingDevice::blas_compact(RID p_blas) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V_MSG(_any_list_active(), ERR_INVALID_PARAMETER, "A BLAS can't be compacted while a draw, compute or raytracing list is being created.");
+
+	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
+	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V_MSG(blas->allow_update, ERR_INVALID_PARAMETER, "A BLAS created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT can't be compacted: it could not be updated any more.");
+	ERR_FAIL_COND_V_MSG(blas->invalidated || blas->compacted_size == 0, ERR_UNAVAILABLE, "The compacted size of the BLAS is not known.");
+
+	const RDD::AccelerationStructureID compacted_id = driver->blas_create_compacted(blas->compacted_size);
+	ERR_FAIL_COND_V_MSG(!compacted_id, ERR_CANT_CREATE, "Failed to create the compacted BLAS.");
+	RDG::ResourceTracker *compacted_tracker = RDG::resource_tracker_create();
+	compacted_tracker->acceleration_structure_driver_id = compacted_id;
+	compacted_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE; // As a BLAS about to be built.
+
+	draw_graph->add_blas_compaction(blas->driver_id, blas->draw_tracker, compacted_id, compacted_tracker);
+	driver->acceleration_structure_debug_record_build(compacted_id, false, frames_drawn.get());
+
+	// The copy reads the original, and so do the traces of the frames in flight and of this frame's earlier views.
+	AccelerationStructure original;
+	original.type = blas->type;
+	original.driver_id = blas->driver_id;
+	original.size = blas->size;
+	RDG::resource_tracker_free(blas->draw_tracker);
+	frames[frame].acceleration_structures_to_dispose_of.push_back(original);
+
+	blas->driver_id = compacted_id;
+	blas->draw_tracker = compacted_tracker;
+	blas->size = driver->acceleration_structure_get_size_bytes(compacted_id);
+	blas_memory.add(blas->size);
+	blas->compacted = true;
+	blas->compacted_size = 0;
 	blas->build_serial = ++acceleration_structure_build_serial;
 	_blas_remove_tlas_dependencies(blas, p_blas);
 
@@ -1223,6 +1347,7 @@ Error RenderingDevice::_blas_batch_add(RID p_blas, bool p_refit) {
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
 	ERR_FAIL_COND_V(blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V_MSG(p_refit && !blas->allow_update, ERR_INVALID_PARAMETER, BLAS_UPDATE_NOT_ALLOWED_ERROR);
+	ERR_FAIL_COND_V_MSG(blas->compacted, ERR_INVALID_PARAMETER, BLAS_COMPACTED_ERROR);
 	// The builds of a batch run concurrently, so a second build of the same BLAS would race the first.
 	ERR_FAIL_COND_V_MSG(blas->build_serial == acceleration_structure_build_serial, ERR_INVALID_PARAMETER, "BLAS appears more than once in the batch.");
 
@@ -1237,6 +1362,7 @@ Error RenderingDevice::_blas_batch_add(RID p_blas, bool p_refit) {
 
 	blas->invalidated = false;
 	blas->build_serial = acceleration_structure_build_serial;
+	blas->compacted_size = 0; // Batched builds are not tracked: their compacted sizes are not asked for.
 	_blas_remove_tlas_dependencies(blas, p_blas);
 	return OK;
 }
@@ -10066,6 +10192,7 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
 	_free_pending_resources(frame);
 	_acceleration_structure_scratch_reset(frames[frame].acceleration_structure_scratch);
+	_read_compacted_size_queries();
 
 	_acceleration_structure_scratch_trim();
 
@@ -10109,6 +10236,8 @@ void RenderingDevice::_end_frame_recording() {
 	if (raytracing_list.active) {
 		ERR_PRINT("Found open raytracing list at the end of the frame, this should never happen (further raytracing will likely not work).");
 	}
+
+	_record_compacted_size_queries();
 
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	_submit_transfer_workers(frames[frame].command_buffer);
@@ -11343,6 +11472,9 @@ void RenderingDevice::finalize() {
 		int f = (frame + i) % frames.size();
 		_free_pending_resources(f);
 		_acceleration_structure_scratch_free(frames[i].acceleration_structure_scratch);
+		if (frames[i].compacted_size_pool) {
+			driver->blas_compacted_size_query_pool_free(frames[i].compacted_size_pool);
+		}
 		driver->command_pool_free(frames[i].command_pool);
 		driver->timestamp_query_pool_free(frames[i].timestamp_pool);
 		driver->semaphore_free(frames[i].semaphore);

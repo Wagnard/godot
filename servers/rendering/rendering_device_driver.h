@@ -186,6 +186,10 @@ public:
 		BUFFER_USAGE_OPACITY_MICROMAP_BUILD_INPUT_READ_ONLY_BIT = (1 << 23),
 		BUFFER_USAGE_OPACITY_MICROMAP_STORAGE_BIT = (1 << 24),
 		// There are no Vulkan-equivalent. Try to use unused/unclaimed bits.
+		// A BLAS that waits for its compaction, in another pool: a loading's originals then empty whole blocks once they are
+		// compacted, instead of leaving holes that the compacted ones only partly fill. As NVIDIA's RTXMU does
+		// (m_transientResultPool, m_compactionPool).
+		BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT = (1 << 29),
 		// Kept with the acceleration structures and opacity micromaps (BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT,
 		// BUFFER_USAGE_OPACITY_MICROMAP_STORAGE_BIT) in a memory pool of their own: their build scratch, and buffers that
 		// live only while ray tracing runs. Freeing them all (ray tracing turned off) then empties whole blocks the
@@ -851,6 +855,15 @@ public:
 	// acceleration_structure_free(), built with command_build_opacity_micromap() before the BLASes that reference it.
 	virtual AccelerationStructureID opacity_micromap_create(VectorView<OpacityMicromapUsage> p_usages, BufferID p_data_buffer, uint64_t p_data_offset, BufferID p_triangle_buffer, uint64_t p_triangle_offset) { return AccelerationStructureID(); }
 
+	// Compaction of a BLAS built with ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT. The size it needs is only known once the
+	// GPU has built it: command_write_blas_compacted_sizes() writes it to a query pool, read after the frame's fence. The
+	// structure made with that size receives the copy of command_compact_blas(); it is traced like the original, and never
+	// built or refit. An invalid pool means the driver does not compact.
+	virtual QueryPoolID blas_compacted_size_query_pool_create(uint32_t p_query_count) { return QueryPoolID(); }
+	virtual void blas_compacted_size_query_pool_free(QueryPoolID p_pool_id) {}
+	virtual bool blas_compacted_size_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) { return false; }
+	virtual AccelerationStructureID blas_create_compacted(uint64_t p_compacted_size) { return AccelerationStructureID(); }
+
 	// ----- PIPELINE -----
 
 	struct PipelineShader {
@@ -887,6 +900,9 @@ public:
 	// when the caller orders the builds itself (RenderingDevice::acceleration_structure_build_batch()).
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) = 0;
 	virtual void command_build_opacity_micromap(CommandBufferID p_cmd_buffer, AccelerationStructureID p_opacity_micromap, BufferID p_scratch_buffer, uint64_t p_scratch_offset) {}
+	// p_blases[i]'s size once compacted, in the pool's query i. Their builds must be complete, outside a render pass.
+	virtual void command_write_blas_compacted_sizes(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, VectorView<AccelerationStructureID> p_blases) {}
+	virtual void command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_source, AccelerationStructureID p_destination) {}
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) = 0;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) = 0;
 

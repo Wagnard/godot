@@ -1242,6 +1242,14 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedAccelerationStructureBuildBatchCommand *batch_command = reinterpret_cast<const RecordedAccelerationStructureBuildBatchCommand *>(command);
 				_run_acceleration_structure_build_batch(r_command_buffer, batch_command->builds(), batch_command->build_count);
 			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTED_SIZES: {
+				const RecordedBottomLevelAccelerationStructureCompactedSizesCommand *sizes_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureCompactedSizesCommand *>(command);
+				driver->command_write_blas_compacted_sizes(r_command_buffer, sizes_command->pool, VectorView<RDD::AccelerationStructureID>(sizes_command->blases(), sizes_command->blas_count));
+			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTION: {
+				const RecordedBottomLevelAccelerationStructureCompactionCommand *compaction_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureCompactionCommand *>(command);
+				driver->command_compact_blas(r_command_buffer, compaction_command->source, compaction_command->destination);
+			} break;
 			case RecordedCommand::TYPE_FULL_BARRIER: {
 				// The barrier itself is recorded with the level, from the command's stages and memory barrier. A driver that
 				// doesn't honor pipeline barriers records no level barriers, but must still order the untracked work around
@@ -2224,6 +2232,14 @@ void RenderingDeviceGraph::_print_render_commands(const RecordedCommandSort *p_s
 				const RecordedAccelerationStructureBuildBatchCommand *batch_command = reinterpret_cast<const RecordedAccelerationStructureBuildBatchCommand *>(command);
 				print_line(command_index, "LEVEL", command_level, "ACCELERATION STRUCTURE BUILD BATCH SIZE", batch_command->build_count);
 			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTED_SIZES: {
+				const RecordedBottomLevelAccelerationStructureCompactedSizesCommand *sizes_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureCompactedSizesCommand *>(command);
+				print_line(command_index, "LEVEL", command_level, "BOTTOM LEVEL ACCELERATION STRUCTURE COMPACTED SIZES", sizes_command->blas_count);
+			} break;
+			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTION: {
+				const RecordedBottomLevelAccelerationStructureCompactionCommand *compaction_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureCompactionCommand *>(command);
+				print_line(command_index, "LEVEL", command_level, "BOTTOM LEVEL ACCELERATION STRUCTURE COMPACTION SOURCE", itos(compaction_command->source.id), "DESTINATION", itos(compaction_command->destination.id));
+			} break;
 			case RecordedCommand::TYPE_FULL_BARRIER: {
 				print_line(command_index, "LEVEL", command_level, "FULL BARRIER");
 			} break;
@@ -2710,6 +2726,47 @@ void RenderingDeviceGraph::add_acceleration_structure_build_batch(VectorView<Rec
 		// The commands recorded after it wait for its TLAS builds, as after add_tlas_build() (see _add_command_to_graph()).
 		command_tlas_build_index = command_index;
 	}
+}
+
+// Vulkan writes the sizes and copies the structures in the acceleration structure build stage, with its accesses
+// (vkCmdWriteAccelerationStructuresPropertiesKHR, vkCmdCopyAccelerationStructureKHR). D3D12 has a sync scope for each
+// (EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO, COPY_RAYTRACING_ACCELERATION_STRUCTURE), which its driver adds to
+// that stage's. The query pool is not tracked: one command of the frame writes it, and the CPU reads it after the fence.
+void RenderingDeviceGraph::add_blas_compacted_sizes(RDD::QueryPoolID p_pool, VectorView<RDD::AccelerationStructureID> p_blases, VectorView<ResourceTracker *> p_trackers) {
+	DEV_ASSERT(p_blases.size() == p_trackers.size());
+
+	const uint64_t command_size = sizeof(RecordedBottomLevelAccelerationStructureCompactedSizesCommand) + p_blases.size() * sizeof(RDD::AccelerationStructureID);
+	int32_t command_index;
+	RecordedBottomLevelAccelerationStructureCompactedSizesCommand *command = static_cast<RecordedBottomLevelAccelerationStructureCompactedSizesCommand *>(_allocate_command(command_size, command_index));
+	command->type = RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTED_SIZES;
+	command->self_stages = RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT;
+	command->pool = p_pool;
+	command->blas_count = p_blases.size();
+
+	thread_local LocalVector<ResourceTracker *> trackers;
+	thread_local LocalVector<ResourceUsage> usages;
+	trackers.resize(p_blases.size());
+	usages.resize(p_blases.size());
+	for (uint32_t i = 0; i < p_blases.size(); i++) {
+		command->blases()[i] = p_blases[i];
+		trackers[i] = p_trackers[i];
+		usages[i] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ;
+	}
+
+	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
+}
+
+void RenderingDeviceGraph::add_blas_compaction(RDD::AccelerationStructureID p_src, ResourceTracker *p_src_tracker, RDD::AccelerationStructureID p_dst, ResourceTracker *p_dst_tracker) {
+	int32_t command_index;
+	RecordedBottomLevelAccelerationStructureCompactionCommand *command = static_cast<RecordedBottomLevelAccelerationStructureCompactionCommand *>(_allocate_command(sizeof(RecordedBottomLevelAccelerationStructureCompactionCommand), command_index));
+	command->type = RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTION;
+	command->self_stages = RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT;
+	command->source = p_src;
+	command->destination = p_dst;
+
+	ResourceTracker *trackers[2] = { p_src_tracker, p_dst_tracker };
+	ResourceUsage usages[2] = { RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ, RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE };
+	_add_command_to_graph(trackers, usages, 2, command_index, command);
 }
 
 void RenderingDeviceGraph::add_full_barrier() {
@@ -3679,6 +3736,8 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			6, // TYPE_OPACITY_MICROMAP_BUILD
 			6, // TYPE_ACCELERATION_STRUCTURE_BUILD_BATCH
 			0, // TYPE_FULL_BARRIER
+			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTED_SIZES
+			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTION
 		};
 		static_assert(std_size(PriorityTable) == RecordedCommand::TYPE_MAX, "PriorityTable must have one entry per RecordedCommand::Type");
 

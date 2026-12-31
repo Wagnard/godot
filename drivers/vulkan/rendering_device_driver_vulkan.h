@@ -152,6 +152,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		PFN_vkGetAccelerationStructureBuildSizesKHR GetAccelerationStructureBuildSizesKHR = nullptr;
 		PFN_vkGetAccelerationStructureDeviceAddressKHR GetAccelerationStructureDeviceAddressKHR = nullptr;
 		PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR = nullptr;
+		PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
+		PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR = nullptr;
 		PFN_vkCreateRayTracingPipelinesKHR CreateRaytracingPipelinesKHR = nullptr;
 		PFN_vkGetRayTracingShaderGroupHandlesKHR GetRayTracingShaderGroupHandlesKHR = nullptr;
 		PFN_vkCmdTraceRaysKHR CmdTraceRaysKHR = nullptr;
@@ -294,7 +296,8 @@ private:
 	// BUFFER_USAGE_RAYTRACING_POOL_BIT), per memory type: blocks of their own, emptied and released when ray tracing stops,
 	// instead of holes in blocks shared with every other buffer.
 	HashMap<uint32_t, VmaPool> raytracing_pools;
-	VmaPool _find_or_create_raytracing_pool(uint32_t p_mem_type_index);
+	HashMap<uint32_t, VmaPool> raytracing_transient_pools; // BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT.
+	VmaPool _find_or_create_raytracing_pool(uint32_t p_mem_type_index, bool p_transient);
 	// Textures with a VkDeviceMemory of their own (RenderingDeviceDriver::dedicated_texture_min_size(), or the driver's
 	// VkMemoryDedicatedRequirements): each counts against maxMemoryAllocationCount.
 	SafeNumeric<uint32_t> dedicated_texture_count;
@@ -851,6 +854,10 @@ public:
 	virtual uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) override final;
 	virtual AccelerationStructureID opacity_micromap_create(VectorView<OpacityMicromapUsage> p_usages, BufferID p_data_buffer, uint64_t p_data_offset, BufferID p_triangle_buffer, uint64_t p_triangle_offset) override final;
 	virtual uint64_t acceleration_structure_get_size_bytes(AccelerationStructureID p_acceleration_structure) override final;
+	virtual QueryPoolID blas_compacted_size_query_pool_create(uint32_t p_query_count) override final;
+	virtual void blas_compacted_size_query_pool_free(QueryPoolID p_pool_id) override final;
+	virtual bool blas_compacted_size_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) override final;
+	virtual AccelerationStructureID blas_create_compacted(uint64_t p_compacted_size) override final;
 	virtual void acceleration_structure_debug_record_build(AccelerationStructureID p_acceleration_structure, bool p_update, uint64_t p_frame) override final;
 
 private:
@@ -864,6 +871,8 @@ public:
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
 	virtual void command_update_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
 	virtual void command_build_opacity_micromap(CommandBufferID p_cmd_buffer, AccelerationStructureID p_opacity_micromap, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
+	virtual void command_write_blas_compacted_sizes(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, VectorView<AccelerationStructureID> p_blases) override final;
+	virtual void command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_source, AccelerationStructureID p_destination) override final;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) override final;
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;

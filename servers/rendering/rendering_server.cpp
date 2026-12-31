@@ -3983,6 +3983,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/dynamic_blas_update_triangle_budget", PROPERTY_HINT_RANGE, "0,100000000,1"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pathtracing/dynamic_max_stale_frames", PROPERTY_HINT_RANGE, "1,600,1"), 30);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pathtracing/dynamic_offscreen_size_weight", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.25);
+	GLOBAL_DEF_RST("rendering/pathtracing/compact_acceleration_structures", true);
 	GLOBAL_DEF_RST("rendering/pathtracing/opacity_micromaps", true);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/pathtracing/opacity_micromap_subdivision_level", PROPERTY_HINT_RANGE, "1,8,1"), 6);
 

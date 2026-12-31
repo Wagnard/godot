@@ -291,6 +291,7 @@ private:
 	// (BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT, BUFFER_USAGE_RAYTRACING_POOL_BIT): heaps of their own, emptied and
 	// released when ray tracing stops, instead of holes in heaps shared with every other buffer.
 	Microsoft::WRL::ComPtr<D3D12MA::Pool> raytracing_pool;
+	Microsoft::WRL::ComPtr<D3D12MA::Pool> raytracing_transient_pool; // BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT.
 
 	/******************/
 	/**** RESOURCE ****/
@@ -1023,6 +1024,20 @@ public:
 	virtual uint64_t acceleration_structure_get_size_bytes(AccelerationStructureID p_acceleration_structure) override final;
 	virtual AccelerationStructureID opacity_micromap_create(VectorView<OpacityMicromapUsage> p_usages, BufferID p_data_buffer, uint64_t p_data_offset, BufferID p_triangle_buffer, uint64_t p_triangle_offset) override final;
 
+private:
+	// D3D12 has no query heap for it: the sizes are written to a buffer, then copied to one the CPU reads.
+	struct CompactedSizeQueryPoolInfo {
+		BufferID sizes_buffer;
+		BufferID readback_buffer;
+		uint32_t query_count = 0;
+	};
+
+public:
+	virtual QueryPoolID blas_compacted_size_query_pool_create(uint32_t p_query_count) override final;
+	virtual void blas_compacted_size_query_pool_free(QueryPoolID p_pool_id) override final;
+	virtual bool blas_compacted_size_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) override final;
+	virtual AccelerationStructureID blas_create_compacted(uint64_t p_compacted_size) override final;
+
 	// ----- PIPELINE -----
 private:
 	struct RaytracingPipelineInfo {
@@ -1106,6 +1121,8 @@ public:
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
 	virtual void command_update_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
 	virtual void command_build_opacity_micromap(CommandBufferID p_cmd_buffer, AccelerationStructureID p_opacity_micromap, BufferID p_scratch_buffer, uint64_t p_scratch_offset) override final;
+	virtual void command_write_blas_compacted_sizes(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, VectorView<AccelerationStructureID> p_blases) override final;
+	virtual void command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_source, AccelerationStructureID p_destination) override final;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) override final;
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
@@ -1210,7 +1227,8 @@ private:
 			RenderPassInfo,
 			AccelerationStructureInfo,
 			RaytracingPipelineInfo,
-			TimestampQueryPoolInfo>;
+			TimestampQueryPoolInfo,
+			CompactedSizeQueryPoolInfo>;
 	PagedAllocator<VersatileResource, true> resources_allocator;
 
 	/******************/

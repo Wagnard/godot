@@ -1180,7 +1180,7 @@ RDD::BufferID RenderingDeviceDriverD3D12::buffer_create(uint64_t p_size, BitFiel
 			}
 			if (raytracing_pool && !p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) && (p_usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT) || p_usage.has_flag(RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT))) {
 				// A default heap pool: never the persistently mapped buffers above.
-				allocation_desc.CustomPool = raytracing_pool.Get();
+				allocation_desc.CustomPool = p_usage.has_flag(RDD::BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT) ? raytracing_transient_pool.Get() : raytracing_pool.Get();
 				// The default pools commit a resource above half of their 64 MB heaps (D3D12MA's CalcAllocationParams()
 				// heuristic); custom pools do not, and would place it in a heap of its own of up to twice its size.
 				if (resource_desc.Width > RAYTRACING_POOL_COMMITTED_MIN_SIZE) {
@@ -6867,7 +6867,11 @@ bool RenderingDeviceDriverD3D12::_acceleration_structure_create(AccelerationStru
 	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild_info = {};
 	device_5->GetRaytracingAccelerationStructurePrebuildInfo(&r_acceleration_structure_info->build_desc.Inputs, &prebuild_info);
 
-	r_acceleration_structure_info->buffer = buffer_create(prebuild_info.ResultDataMaxSizeInBytes, BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
+	BitField<BufferUsageBits> usage = BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT;
+	if (r_acceleration_structure_info->build_desc.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION) {
+		usage.set_flag(BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT);
+	}
+	r_acceleration_structure_info->buffer = buffer_create(prebuild_info.ResultDataMaxSizeInBytes, usage, MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
 	if (!r_acceleration_structure_info->buffer) {
 		return false;
 	}
@@ -7108,6 +7112,58 @@ RDD::AccelerationStructureID RenderingDeviceDriverD3D12::opacity_micromap_create
 		ERR_FAIL_V_MSG(AccelerationStructureID(), "Couldn't create the D3D12 opacity micromap array.");
 	}
 	return AccelerationStructureID(omm_info);
+}
+
+static_assert(sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC) == sizeof(uint64_t), "A compacted size is one 64-bit value.");
+
+RDD::QueryPoolID RenderingDeviceDriverD3D12::blas_compacted_size_query_pool_create(uint32_t p_query_count) {
+	// The sizes are written in the UNORDERED_ACCESS state, outside the acceleration structures' buffers, which a buffer the
+	// CPU reads cannot be in (DXR spec, "EmitRaytracingAccelerationStructurePostbuildInfo").
+	const uint64_t size = sizeof(uint64_t) * p_query_count;
+	BufferID sizes_buffer = buffer_create(size, BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_TRANSFER_FROM_BIT, MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
+	ERR_FAIL_COND_V(!sizes_buffer, QueryPoolID());
+	BufferID readback_buffer = buffer_create(size, BUFFER_USAGE_TRANSFER_TO_BIT, MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+	if (!readback_buffer) {
+		buffer_free(sizes_buffer);
+		ERR_FAIL_V(QueryPoolID());
+	}
+
+	CompactedSizeQueryPoolInfo *pool_info = VersatileResource::allocate<CompactedSizeQueryPoolInfo>(resources_allocator);
+	pool_info->sizes_buffer = sizes_buffer;
+	pool_info->readback_buffer = readback_buffer;
+	pool_info->query_count = p_query_count;
+	return QueryPoolID(pool_info);
+}
+
+void RenderingDeviceDriverD3D12::blas_compacted_size_query_pool_free(QueryPoolID p_pool_id) {
+	CompactedSizeQueryPoolInfo *pool_info = (CompactedSizeQueryPoolInfo *)p_pool_id.id;
+	buffer_free(pool_info->sizes_buffer);
+	buffer_free(pool_info->readback_buffer);
+	VersatileResource::free(resources_allocator, pool_info);
+}
+
+bool RenderingDeviceDriverD3D12::blas_compacted_size_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) {
+	const CompactedSizeQueryPoolInfo *pool_info = (const CompactedSizeQueryPoolInfo *)p_pool_id.id;
+	ERR_FAIL_COND_V(p_query_count > pool_info->query_count, false);
+	const uint8_t *data = buffer_map(pool_info->readback_buffer);
+	if (data == nullptr) {
+		return false;
+	}
+	memcpy(r_results, data, sizeof(uint64_t) * p_query_count);
+	buffer_unmap(pool_info->readback_buffer);
+	return true;
+}
+
+RDD::AccelerationStructureID RenderingDeviceDriverD3D12::blas_create_compacted(uint64_t p_compacted_size) {
+	BufferID buffer = buffer_create(p_compacted_size, BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT, MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
+	ERR_FAIL_COND_V(!buffer, AccelerationStructureID());
+
+	// Without build inputs: it only receives a copy.
+	AccelerationStructureInfo *blas_info = VersatileResource::allocate<AccelerationStructureInfo>(resources_allocator);
+	blas_info->build_desc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+	blas_info->build_desc.DestAccelerationStructureData = ((const BufferInfo *)buffer.id)->gpu_virtual_address;
+	blas_info->buffer = buffer;
+	return AccelerationStructureID(blas_info);
 }
 
 // ----- PIPELINE -----
@@ -7810,6 +7866,68 @@ void RenderingDeviceDriverD3D12::command_update_blas(CommandBufferID p_cmd_buffe
 	const AccelerationStructureInfo *acceleration_structure_info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
 	ERR_FAIL_COND_MSG(!(acceleration_structure_info->build_desc.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE), "A BLAS can only be refitted if it was created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.");
 	_command_build_blas(p_cmd_buffer, acceleration_structure_info, p_scratch_buffer, p_scratch_offset, true);
+}
+
+void RenderingDeviceDriverD3D12::command_write_blas_compacted_sizes(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, VectorView<AccelerationStructureID> p_blases) {
+	CommandBufferInfo *cmd_buffer_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	const CompactedSizeQueryPoolInfo *pool_info = (const CompactedSizeQueryPoolInfo *)p_pool_id.id;
+	BufferInfo *sizes_buffer_info = (BufferInfo *)pool_info->sizes_buffer.id;
+	BufferInfo *readback_buffer_info = (BufferInfo *)pool_info->readback_buffer.id;
+	ERR_FAIL_COND(p_blases.size() == 0 || p_blases.size() > pool_info->query_count);
+
+	thread_local LocalVector<D3D12_GPU_VIRTUAL_ADDRESS> addresses;
+	addresses.resize(p_blases.size());
+	for (uint32_t i = 0; i < p_blases.size(); i++) {
+		const AccelerationStructureInfo *blas_info = (const AccelerationStructureInfo *)p_blases[i].id;
+		addresses[i] = blas_info->build_desc.DestAccelerationStructureData;
+		if (!barrier_capabilities.enhanced_barriers_supported) {
+			// With the UAV barrier that a structure just built needs.
+			_resource_transition_batch(cmd_buffer_info, (BufferInfo *)blas_info->buffer.id, 0, 1, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+		}
+	}
+	if (!barrier_capabilities.enhanced_barriers_supported) {
+		_resource_transition_batch(cmd_buffer_info, sizes_buffer_info, 0, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		_resource_transitions_flush(cmd_buffer_info);
+	}
+
+	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC postbuild_info_desc = {};
+	postbuild_info_desc.DestBuffer = sizes_buffer_info->gpu_virtual_address;
+	postbuild_info_desc.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+	cmd_buffer_info->cmd_list_4->EmitRaytracingAccelerationStructurePostbuildInfo(&postbuild_info_desc, addresses.size(), addresses.ptr());
+
+	if (barrier_capabilities.enhanced_barriers_supported) {
+		D3D12_BUFFER_BARRIER buffer_barrier = {};
+		buffer_barrier.SyncBefore = D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+		buffer_barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+		buffer_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+		buffer_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+		buffer_barrier.pResource = sizes_buffer_info->resource;
+		buffer_barrier.Offset = 0;
+		buffer_barrier.Size = UINT64_MAX;
+		D3D12_BARRIER_GROUP barrier_group = {};
+		barrier_group.Type = D3D12_BARRIER_TYPE_BUFFER;
+		barrier_group.NumBarriers = 1;
+		barrier_group.pBufferBarriers = &buffer_barrier;
+		cmd_buffer_info->cmd_list_7->Barrier(1, &barrier_group);
+	} else {
+		_resource_transition_batch(cmd_buffer_info, sizes_buffer_info, 0, 1, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		_resource_transitions_flush(cmd_buffer_info);
+	}
+	cmd_buffer_info->cmd_list->CopyBufferRegion(readback_buffer_info->resource, 0, sizes_buffer_info->resource, 0, sizeof(uint64_t) * p_blases.size());
+}
+
+void RenderingDeviceDriverD3D12::command_compact_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_source, AccelerationStructureID p_destination) {
+	CommandBufferInfo *cmd_buffer_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	const AccelerationStructureInfo *source_info = (const AccelerationStructureInfo *)p_source.id;
+	const AccelerationStructureInfo *destination_info = (const AccelerationStructureInfo *)p_destination.id;
+
+	if (!barrier_capabilities.enhanced_barriers_supported) {
+		_resource_transition_batch(cmd_buffer_info, (BufferInfo *)source_info->buffer.id, 0, 1, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+		_resource_transition_batch(cmd_buffer_info, (BufferInfo *)destination_info->buffer.id, 0, 1, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+		_resource_transitions_flush(cmd_buffer_info);
+	}
+
+	cmd_buffer_info->cmd_list_4->CopyRaytracingAccelerationStructure(destination_info->build_desc.DestAccelerationStructureData, source_info->build_desc.DestAccelerationStructureData, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
 }
 
 void RenderingDeviceDriverD3D12::command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, uint64_t p_scratch_offset, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<AccelerationStructureID> p_blases) {
@@ -8917,6 +9035,11 @@ Error RenderingDeviceDriverD3D12::_initialize_allocator() {
 		pool_desc.MinBlockCount = 0;
 		pool_desc.MaxBlockCount = 0; // No limit.
 		res = allocator->CreatePool(&pool_desc, raytracing_pool.GetAddressOf());
+
+		ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), ERR_CANT_CREATE, "D3D12MA::Allocator::CreatePool failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
+
+		// The BLASes that wait for their compaction, freed soon after a loading (BUFFER_USAGE_RAYTRACING_TRANSIENT_POOL_BIT).
+		res = allocator->CreatePool(&pool_desc, raytracing_transient_pool.GetAddressOf());
 
 		ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), ERR_CANT_CREATE, "D3D12MA::Allocator::CreatePool failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
 	}

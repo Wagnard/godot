@@ -124,6 +124,8 @@ public:
 			TYPE_OPACITY_MICROMAP_BUILD,
 			TYPE_ACCELERATION_STRUCTURE_BUILD_BATCH,
 			TYPE_FULL_BARRIER,
+			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTED_SIZES,
+			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_COMPACTION,
 			TYPE_MAX
 		};
 
@@ -437,6 +439,24 @@ private:
 		_FORCE_INLINE_ const RecordedAccelerationStructureBuild *builds() const {
 			return reinterpret_cast<const RecordedAccelerationStructureBuild *>(&this[1]);
 		}
+	};
+
+	struct RecordedBottomLevelAccelerationStructureCompactedSizesCommand : RecordedCommand {
+		RDD::QueryPoolID pool;
+		uint32_t blas_count = 0;
+
+		_FORCE_INLINE_ RDD::AccelerationStructureID *blases() {
+			return reinterpret_cast<RDD::AccelerationStructureID *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::AccelerationStructureID *blases() const {
+			return reinterpret_cast<const RDD::AccelerationStructureID *>(&this[1]);
+		}
+	};
+
+	struct RecordedBottomLevelAccelerationStructureCompactionCommand : RecordedCommand {
+		RDD::AccelerationStructureID source;
+		RDD::AccelerationStructureID destination;
 	};
 
 	struct RecordedBufferClearCommand : RecordedCommand {
@@ -1104,6 +1124,8 @@ public:
 	void add_opacity_micromap_build(RDD::AccelerationStructureID p_opacity_micromap, RDD::BufferID p_scratch_buffer, uint64_t p_scratch_offset, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_tlas_build(RDD::AccelerationStructureID p_tlas, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, VectorView<RDD::AccelerationStructureID> p_blases, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_acceleration_structure_build_batch(VectorView<RecordedAccelerationStructureBuild> p_builds);
+	void add_blas_compacted_sizes(RDD::QueryPoolID p_pool, VectorView<RDD::AccelerationStructureID> p_blases, VectorView<ResourceTracker *> p_trackers);
+	void add_blas_compaction(RDD::AccelerationStructureID p_src, ResourceTracker *p_src_tracker, RDD::AccelerationStructureID p_dst, ResourceTracker *p_dst_tracker);
 	void add_full_barrier();
 	void add_buffer_clear(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_offset, uint32_t p_size);
 	void add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);

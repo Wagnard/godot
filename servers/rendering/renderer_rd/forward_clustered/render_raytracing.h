@@ -632,6 +632,7 @@ struct RTSurfaceData {
 	// Built with ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT: a transparent shadow caster's any-hit
 	// multiplies the shadow ray's transmittance, which a second call for the same triangle would apply twice.
 	bool no_duplicate_any_hit = false;
+	bool compactable = false; // Its BLAS is, or will be, compacted: it can't be built again in place.
 };
 
 struct RTOmmEntry {
@@ -1217,6 +1218,18 @@ class RenderRaytracing {
 	};
 	LocalVector<BlasFreeLater> blas_free_later;
 	void _free_blas_after_frame(RID p_blas, uint32_t p_last_used_frame);
+
+	// rendering/pathtracing/compact_acceleration_structures: the static surfaces' BLASes waiting for the GPU to report their
+	// compacted size, in the order they were made, and what was compacted this frame, by every view.
+	struct BlasToCompact {
+		RID blas;
+		uint32_t frame = 0; // Made on.
+	};
+	LocalVector<BlasToCompact> blas_to_compact;
+	uint32_t blas_compaction_frame = 0;
+	uint32_t blas_compaction_count = 0;
+	uint64_t blas_compaction_bytes = 0;
+	void _compact_blases();
 
 	uint32_t displaced_inactive_builds = 0; // Updates built, not refit, as vertex() removes points there, since the previous log.
 	// The frame's BLAS updates of deforming geometry waiting for their turn out of view (out_of_view_update_distance), or

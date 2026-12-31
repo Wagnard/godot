@@ -676,6 +676,7 @@ void RenderRaytracing::cleanup_caches() {
 		}
 	}
 	blas_free_later.clear();
+	blas_to_compact.clear();
 
 	// Before the surfaces' BLASes, which free the micromap BLASes built from the same buffers.
 	_omm_evict(true);
@@ -1320,6 +1321,8 @@ RTSurfaceData *RenderRaytracing::process_surface(
 	// RayTracingMode.DynamicGeometry, Unreal's ERayTracingPrimitiveFlags::Dynamic). A build, not a refit: the game may
 	// rewrite the triangles, and NVIDIA's RTX best practices ask for builds after unpredictable deformations (fast build).
 	const bool gpu_written = _rt_gpu_written_geometry(p_mesh_surface);
+	// Handed out since its BLAS was made as a static one: a compacted BLAS has no room for a build, so it gets another.
+	needs_refresh = needs_refresh || (gpu_written && entry->ptr->compactable);
 
 	if (!needs_refresh && entry->ptr->blas.is_valid()) {
 		cache_hits++;
@@ -1813,6 +1816,13 @@ void RenderRaytracing::_populate_surface_blas(
 		if (p_allow_update) {
 			as_flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 		}
+		// A static surface's, built once: compacted when the GPU has reported its size (_compact_blases()). NVIDIA's advice:
+		// compact the static BLASes, and leave the flag out of the others ("Tips: Acceleration Structure Compaction").
+		r_surf_data->compactable = !p_prefer_fast_build && !p_allow_update && !p_vertex_buffer_override.is_valid() &&
+				GLOBAL_GET_CACHED(bool, "rendering/pathtracing/compact_acceleration_structures");
+		if (r_surf_data->compactable) {
+			as_flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT);
+		}
 
 		if (p_opacity_micromap.is_valid()) {
 			// One entry per triangle, in triangle order (_omm_entry()): no index buffer.
@@ -1831,6 +1841,9 @@ void RenderRaytracing::_populate_surface_blas(
 		RD::get_singleton()->set_resource_name(r_surf_data->blas,
 				String(p_vertex_buffer_override.is_valid() ? "RT BLAS deformed [" : "RT BLAS [") + itos(p_cache_key) + (p_opacity_micromap.is_valid() ? "] OMM" : "]"));
 		r_dirty_blas_list.push_back(r_surf_data->blas);
+		if (r_surf_data->compactable) {
+			blas_to_compact.push_back({ r_surf_data->blas, uint32_t(RSG::rasterizer->get_frame_number()) });
+		}
 	}
 }
 
@@ -4564,6 +4577,58 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 // Acceleration structure building
 // ---------------------------------------------------------------------------
 
+// Moves the static BLASes whose compacted size is known to structures of that size, a few per frame: a loading builds
+// thousands of them at once, and each takes an allocation and a copy, with its original kept until the GPU is done with it.
+void RenderRaytracing::_compact_blases() {
+	static constexpr uint32_t MAX_BLASES_PER_FRAME = 32;
+	static constexpr uint64_t MAX_BYTES_PER_FRAME = 64 * 1024 * 1024; // Of originals.
+	static constexpr uint32_t MAX_FRAMES_WITHOUT_SIZE = 16; // More than the frames in flight: its size will never come.
+
+	if (blas_to_compact.is_empty()) {
+		return;
+	}
+
+	const uint32_t frame = RSG::rasterizer->get_frame_number();
+	if (blas_compaction_frame != frame) {
+		blas_compaction_frame = frame;
+		blas_compaction_count = 0;
+		blas_compaction_bytes = 0;
+	}
+
+	RD *rd = RD::get_singleton();
+	uint32_t done = 0;
+	for (; done < blas_to_compact.size(); done++) {
+		if (blas_compaction_count >= MAX_BLASES_PER_FRAME || blas_compaction_bytes >= MAX_BYTES_PER_FRAME) {
+			break;
+		}
+		const BlasToCompact &entry = blas_to_compact[done];
+		uint64_t size = 0;
+		uint64_t compacted_size = 0;
+		if (!rd->blas_get_compaction_info(entry.blas, size, compacted_size)) {
+			continue; // Freed since.
+		}
+		if (compacted_size == 0) {
+			if (frame - entry.frame <= MAX_FRAMES_WITHOUT_SIZE) {
+				break; // Not known yet, nor are those of the BLASes made after it.
+			}
+			continue;
+		}
+		// Whatever it saves: an original left behind would keep a block of the drivers' pool of originals. On an error the
+		// BLAS stays as it is.
+		rd->blas_compact(entry.blas);
+		blas_compaction_count++;
+		blas_compaction_bytes += size;
+	}
+
+	if (done > 0) {
+		const uint32_t left = blas_to_compact.size() - done;
+		for (uint32_t i = 0; i < left; i++) {
+			blas_to_compact[i] = blas_to_compact[done + i];
+		}
+		blas_to_compact.resize(left);
+	}
+}
+
 Error RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, const LocalVector<RID> &p_dirty_blas_list, const LocalVector<RID> &p_dirty_blas_update_list, Error p_records_err) {
 	RENDER_TIMESTAMP("BLAS Build");
 
@@ -4604,6 +4669,8 @@ Error RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, 
 	if (p_records_err != OK) {
 		return p_records_err;
 	}
+
+	_compact_blases(); // Before the TLAS, which takes the BLASes' new addresses.
 
 	RENDER_TIMESTAMP("TLAS Build");
 

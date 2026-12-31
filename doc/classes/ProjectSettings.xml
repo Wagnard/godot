@@ -3353,6 +3353,9 @@
 		<member name="rendering/pathtracing/async_shader_compilation" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], path tracing ray hit shaders are compiled asynchronously in the background. This avoids frame stalls when new shader variants are first encountered during rendering. While a shader is compiling, a fallback shader may be used, which can cause temporary visual artifacts. Disable this if you require fully deterministic rendering from the first frame at the cost of potential stalls on shader warm-up.
 		</member>
+		<member name="rendering/pathtracing/compact_acceleration_structures" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], the acceleration structures of static mesh surfaces are compacted on the GPU a few frames after they are built, by a limited number per frame. This usually frees more than half of their video memory, without changing the image. Those of surfaces that deform, or that the GPU may write, are not compacted. Applies to path tracing and to ray traced shadows.
+		</member>
 		<member name="rendering/pathtracing/debug_heatmap_max_ticks" type="float" setter="" getter="" default="100000.0">
 			Elapsed device clock ticks mapped to purple in [constant Environment.RT_DEBUG_TIMING_HEATMAP]. Zero ticks map to green, with cyan halfway through the range. Larger durations saturate at purple. Adjust this to the scene and GPU; Vulkan does not define a portable clock period for shader clocks. Measures all samples per pixel together.
 		</member>
