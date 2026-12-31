@@ -2862,7 +2862,7 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		// whether the shader needs the full surface for its shadow pass.
 		const auto add_surface = [&](int p_shader) {
 			const Entry entry{ { p_shader, int64_t(p_surface.format), int64_t(p_surface.shadow_format),
-					p_surface.primitive, p_surface.shadow_primitive, p_surface.particles ? 2 : int64_t(p_surface.instanced) } };
+					p_surface.primitive, p_surface.shadow_primitive, (p_surface.particles ? 2 : int64_t(p_surface.instanced)) | (p_surface.fades ? 4 : 0) } };
 			if (!seen.has(entry)) {
 				seen.insert(entry);
 				for (int64_t field : entry.fields) {
@@ -2944,7 +2944,7 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		add_chain(p_overlay);
 	};
 
-	const auto add_mesh = [&](int p_node, const Variant &p_value, const Ref<Material> &p_override, const Ref<Material> &p_overlay, const HashMap<int, Ref<Material>> &p_overrides, bool p_particles) {
+	const auto add_mesh = [&](int p_node, const Variant &p_value, const Ref<Material> &p_override, const Ref<Material> &p_overlay, const HashMap<int, Ref<Material>> &p_overrides, bool p_particles, bool p_fades) {
 		RenderingServerTypes::PipelineSurface primitive;
 		const Ref<Mesh> mesh = get_pipeline_mesh(p_value, primitive);
 		if (mesh.is_null()) {
@@ -2993,8 +2993,15 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			surface.shadow_primitive = RSE::PrimitiveType(shadow_mesh->surface_get_primitive_type(i));
 			surface.instanced = instanced;
 			surface.particles = p_particles;
+			surface.fades = p_fades;
 			add_materials(p_node, surface, active, p_overlay);
 		}
+	};
+
+	// The properties GeometryInstance3D::can_fade() reads.
+	const auto affects_fade = [](const StringName &p_name) {
+		return p_name == SNAME("transparency") || p_name == SNAME("visibility_range_fade_mode") ||
+				p_name == SNAME("visibility_range_begin") || p_name == SNAME("visibility_range_end");
 	};
 
 	for (int n = 0; n < nodes.size(); n++) {
@@ -3008,11 +3015,14 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 			add_instance(node.instance & FLAG_MASK, n);
 		}
 		layers.clear();
-		bool sprite_changes_only = false;
+		// Overrides that matter for some node types only.
+		bool minor_changes_only = false;
+		bool fade_changed = false;
 		if (needs_base(*this, n)) {
 			// Unmodified instances and transform-only changes are already
 			// covered by the child description.
 			bool changed = false;
+			bool sprite_changed = false;
 			for (const NodeData::Property &prop : node.properties) {
 				const int index = prop.name & FLAG_PROP_NAME_MASK;
 				if (index >= names.size()) {
@@ -3020,7 +3030,8 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 					break;
 				}
 				const StringName &name = names[index];
-				sprite_changes_only |= SpritePipeline::affects_material(name);
+				sprite_changed |= SpritePipeline::affects_material(name);
+				fade_changed |= affects_fade(name);
 				if (name == SNAME("mesh") || name == SNAME("multimesh") || name == SNAME("skeleton") ||
 						name == SNAME("material_overlay") || name == SNAME("material_override") ||
 						name.string().begins_with("surface_material_override/") || name.string().begins_with("draw_pass")) {
@@ -3028,10 +3039,10 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 					break;
 				}
 			}
-			if (!changed && !sprite_changes_only) {
+			if (!changed && !sprite_changed && !fade_changed) {
 				continue;
 			}
-			sprite_changes_only = !changed;
+			minor_changes_only = !changed;
 			if (!resolve_layers(n)) {
 				uninspected(n, TTR("Could not resolve the original node and its inherited overrides."));
 				continue;
@@ -3049,12 +3060,13 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		const StringName &node_type = original.state->names[type];
 		const bool label = node_type == SNAME("Label3D");
 		const bool sprite = label || node_type == SNAME("Sprite3D") || node_type == SNAME("AnimatedSprite3D");
-		if (sprite_changes_only && !sprite) {
-			continue;
-		}
 		const bool multimesh = node_type == SNAME("MultiMeshInstance3D");
 		const bool particles = node_type == SNAME("GPUParticles3D");
-		if (!sprite && !multimesh && !particles && node_type != SNAME("MeshInstance3D")) {
+		const bool geometry = multimesh || particles || node_type == SNAME("MeshInstance3D");
+		if (minor_changes_only && !sprite && !(geometry && fade_changed)) {
+			continue;
+		}
+		if (!sprite && !geometry) {
 			// An extension may submit geometry directly even when its base is
 			// Node3D. Inspect only the class metadata, never instantiate the node.
 			if (node_type == SNAME("MissingNode") || !ClassDB::class_exists(node_type) || ClassDB::is_gdextension(node_type)) {
@@ -3071,6 +3083,10 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		Ref<Material> material_override;
 		Ref<Material> overlay;
 		HashMap<int, Ref<Material>> overrides;
+		float transparency = 0.0f;
+		float range_begin = 0.0f;
+		float range_end = 0.0f;
+		GeometryInstance3D::VisibilityRangeFadeMode fade_mode = GeometryInstance3D::VISIBILITY_RANGE_FADE_DISABLED;
 		// Replay stored properties from the original node outwards. A null
 		// override removes a previous value and exposes the material below.
 		for (int layer = int(layers.size()) - 1; layer >= 0; layer--) {
@@ -3121,6 +3137,18 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 							}
 						}
 					}
+				} else if (affects_fade(name)) {
+					if (!value.is_num()) {
+						uninspected(n, vformat(TTR("Invalid visibility property %s."), name));
+					} else if (name == SNAME("transparency")) {
+						transparency = value;
+					} else if (name == SNAME("visibility_range_begin")) {
+						range_begin = value;
+					} else if (name == SNAME("visibility_range_end")) {
+						range_end = value;
+					} else {
+						fade_mode = GeometryInstance3D::VisibilityRangeFadeMode(int(value));
+					}
 				} else if (name == SNAME("material_override")) {
 					material_override = Object::cast_to<Material>(value.get_validated_object());
 				} else if (name == SNAME("material_overlay")) {
@@ -3138,9 +3166,11 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 				}
 			}
 		}
+		const bool fades = GeometryInstance3D::can_fade_with(transparency, fade_mode, range_begin, range_end);
 		if (sprite) {
 			RenderingServerTypes::PipelineSurface surface;
 			surface.format = surface.shadow_format = SpritePipeline::FORMAT;
+			surface.fades = fades;
 			if (material_override.is_valid()) {
 				add_materials(n, surface, material_override, overlay);
 			} else {
@@ -3152,13 +3182,13 @@ Dictionary SceneState::get_pipeline_preload_data(PackedStringArray &r_instances,
 		}
 		for (int i = 0; i < pass_count; i++) {
 			if (meshes[i]) {
-				add_mesh(n, *meshes[i], material_override, overlay, overrides, particles);
+				add_mesh(n, *meshes[i], material_override, overlay, overrides, particles, fades);
 			}
 		}
 	}
 	// Keep empty descriptions, distinguishing a scene with no geometry from
 	// one whose materials or child scenes could not be covered.
-	data["version"] = 3;
+	data["version"] = 4;
 	data["shaders"] = shaders;
 	data["surfaces"] = surfaces;
 	data["unsupported_materials"] = unsupported_materials.size();

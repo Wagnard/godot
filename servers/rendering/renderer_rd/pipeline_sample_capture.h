@@ -40,7 +40,7 @@ extern SafeFlag active;
 void begin();
 void register_resource(const String &p_code, const String &p_path);
 void register_material(const String &p_code, const Vector<uint8_t> &p_description);
-void observe(const String &p_code, const String &p_path, uint64_t p_format, uint64_t p_shadow, int p_primitive, int p_shadow_primitive, bool p_particles, bool p_instanced);
+void observe(const String &p_code, const String &p_path, uint64_t p_format, uint64_t p_shadow, int p_primitive, int p_shadow_primitive, bool p_particles, bool p_instanced, bool p_fades);
 bool snapshot(HashSet<String> &r_samples, uint32_t &r_unresolved, bool p_finish);
 } // namespace RendererRD::PipelineSampleCapture
 #endif

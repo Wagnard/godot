@@ -1072,7 +1072,7 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 
 #ifdef RD_ENABLED
 #ifndef _3D_DISABLED
-static void _collect_native_passes(Ref<Material> p_material, uint64_t p_format, RSE::PrimitiveType p_primitive, bool p_opaque_only, HashSet<Array> &r_layouts) {
+static void _collect_native_passes(Ref<Material> p_material, uint64_t p_format, RSE::PrimitiveType p_primitive, bool p_opaque_only, bool p_fades, HashSet<Array> &r_layouts) {
 	for (; SceneState::is_pipeline_material(p_material.ptr()); p_material = p_material->get_next_pass()) {
 		const BaseMaterial3D *base = Object::cast_to<BaseMaterial3D>(p_material.ptr());
 		if (!base || (p_opaque_only && base->get_transparency() != BaseMaterial3D::TRANSPARENCY_DISABLED)) {
@@ -1080,23 +1080,24 @@ static void _collect_native_passes(Ref<Material> p_material, uint64_t p_format, 
 		}
 		const PackedByteArray description = base->get_pipeline_shader_description();
 		if (!description.is_empty()) {
-			r_layouts.insert(Array{ description, int64_t(p_format), int64_t(p_primitive) });
+			r_layouts.insert(Array{ description, int64_t(p_format), int64_t(p_primitive), p_fades });
 		}
 	}
 }
 
 static void _collect_component_layouts(const GeometryInstance3D *p_instance, HashSet<Array> &r_layouts) {
+	const bool fades = p_instance->can_fade();
 	if (Object::cast_to<SpriteBase3D>(p_instance) || Object::cast_to<Label3D>(p_instance)) {
 		constexpr uint64_t format = SpritePipeline::FORMAT;
 		const Ref<Material> replacement = p_instance->get_material_override();
 		if (replacement.is_valid()) {
-			_collect_native_passes(replacement, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+			_collect_native_passes(replacement, format, RSE::PRIMITIVE_TRIANGLES, false, fades, r_layouts);
 		} else {
 			const SpritePipeline::Materials materials = SpritePipeline::from_node(p_instance);
-			_collect_native_passes(materials.first, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
-			_collect_native_passes(materials.second, format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+			_collect_native_passes(materials.first, format, RSE::PRIMITIVE_TRIANGLES, false, fades, r_layouts);
+			_collect_native_passes(materials.second, format, RSE::PRIMITIVE_TRIANGLES, false, fades, r_layouts);
 		}
-		_collect_native_passes(p_instance->get_material_overlay(), format, RSE::PRIMITIVE_TRIANGLES, false, r_layouts);
+		_collect_native_passes(p_instance->get_material_overlay(), format, RSE::PRIMITIVE_TRIANGLES, false, fades, r_layouts);
 		return;
 	}
 
@@ -1136,8 +1137,8 @@ static void _collect_component_layouts(const GeometryInstance3D *p_instance, Has
 		if (active.is_null()) {
 			active = mesh->surface_get_material(i);
 		}
-		_collect_native_passes(active, format, type, true, r_layouts);
-		_collect_native_passes(p_instance->get_material_overlay(), format, type, true, r_layouts);
+		_collect_native_passes(active, format, type, true, fades, r_layouts);
+		_collect_native_passes(p_instance->get_material_overlay(), format, type, true, fades, r_layouts);
 	}
 }
 #endif
@@ -1696,7 +1697,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	// A cache hit skips scene packing, including generation of the pipeline inventory.
-	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 7;
+	static constexpr uint32_t SCENE_PIPELINE_SURFACES_VERSION = 8;
 	bool collect_programs = false;
 #ifdef RD_ENABLED
 	collect_programs = bool(p_preset->get("shader_baker/enabled")) && RendererRD::MaterialStorage::get_singleton();

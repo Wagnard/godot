@@ -383,9 +383,7 @@ RendererSceneRenderRD::PreloadResult RenderForwardMobile::_preload_pipeline_surf
 		return PreloadResult::SKIPPED;
 	}
 	RendererRD::MaterialStorage::ShaderDataUsers users;
-	SceneShaderForwardMobile::ShaderData *shader = p_shader.is_valid() ?
-			static_cast<SceneShaderForwardMobile::ShaderData *>(users.add_shader(p_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D)) :
-			scene_shader.default_material_shader_ptr;
+	SceneShaderForwardMobile::ShaderData *shader = p_shader.is_valid() ? static_cast<SceneShaderForwardMobile::ShaderData *>(users.add_shader(p_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D)) : scene_shader.default_material_shader_ptr;
 	if (!shader) {
 		return PreloadResult::SKIPPED; // An expired RID must never select a different shader.
 	}
@@ -498,8 +496,7 @@ void RenderForwardMobile::mesh_generate_pipelines(RID p_mesh, bool p_background_
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardMobile::ShaderData *shader = static_cast<SceneShaderForwardMobile::ShaderData *>(
-				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) :
-											   shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+				p_override_shader.is_valid() ? shader_users.add_shader(p_override_shader, RendererRD::MaterialStorage::SHADER_TYPE_3D) : shader_users.add(material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (shader == nullptr) {
 			continue;
 		}
@@ -3056,8 +3053,7 @@ void RenderForwardMobile::_update_global_pipeline_data_requirements_from_project
 	global_pipeline_data_required.use_16_bit_shadows = directional_shadow_16_bits || positional_shadow_16_bits;
 	global_pipeline_data_required.use_32_bit_shadows = !directional_shadow_16_bits || !positional_shadow_16_bits;
 	const RendererViewport::Viewport *view = _get_pipeline_window();
-	const RSE::ViewportMSAA target_msaa = view ? RendererRD::TextureStorage::get_singleton()->render_target_get_msaa(view->render_target) :
-			RendererRD::TextureStorage::render_target_get_nearest_supported_msaa(RSE::ViewportMSAA(int(GLOBAL_GET("rendering/anti_aliasing/quality/msaa_2d"))), false);
+	const RSE::ViewportMSAA target_msaa = view ? RendererRD::TextureStorage::get_singleton()->render_target_get_msaa(view->render_target) : RendererRD::TextureStorage::render_target_get_nearest_supported_msaa(RSE::ViewportMSAA(int(GLOBAL_GET("rendering/anti_aliasing/quality/msaa_2d"))), false);
 	global_pipeline_data_required.target_samples = RenderSceneBuffersRD::msaa_to_samples(target_msaa);
 	global_pipeline_data_required.texture_samples = _get_pipeline_texture_samples(view);
 }
@@ -3650,7 +3646,7 @@ void RenderForwardMobile::_mesh_generate_all_pipelines_for_surface_cache(Geometr
 	surface.can_use_lightmap = p_surface_cache->owner->lightmap_instance.is_valid() || p_surface_cache->owner->lightmap_sh;
 #if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	if (RendererRD::PipelineSampleCapture::active.is_set()) {
-		RendererRD::PipelineSampleCapture::observe(surface.shader->code, surface.shader->path, surface.surface_format, surface.surface_shadow_format, surface.primitive, surface.primitive, p_surface_cache->owner->data->base_type == RSE::INSTANCE_PARTICLES, surface.instanced);
+		RendererRD::PipelineSampleCapture::observe(surface.shader->code, surface.shader->path, surface.surface_format, surface.surface_shadow_format, surface.primitive, surface.primitive, p_surface_cache->owner->data->base_type == RSE::INSTANCE_PARTICLES, surface.instanced, false);
 	}
 #endif
 	_mesh_compile_pipelines_for_surface(surface, p_global, RSE::PIPELINE_SOURCE_SURFACE);

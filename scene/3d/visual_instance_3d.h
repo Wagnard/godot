@@ -205,6 +205,10 @@ public:
 	void set_visibility_range_fade_mode(VisibilityRangeFadeMode p_mode);
 	VisibilityRangeFadeMode get_visibility_range_fade_mode() const;
 
+	// Whether the renderer can draw this instance faded, which needs the transparent pipelines of an opaque material.
+	static bool can_fade_with(float p_transparency, VisibilityRangeFadeMode p_mode, float p_begin, float p_end);
+	bool can_fade() const;
+
 	void set_material_override(const Ref<Material> &p_material);
 	Ref<Material> get_material_override() const;
 

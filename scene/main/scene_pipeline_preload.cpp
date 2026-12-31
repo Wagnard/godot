@@ -274,7 +274,9 @@ ScenePipelinePreload::ScenePipelinePreload(const Dictionary &p_catalog) {
 			}
 			const Dictionary data = value;
 			const bool legacy = data.get("version", 0) == Variant(1);
-			const bool embedded = data.get("version", 0) == Variant(3);
+			// Version 4 adds 4 to the mode of a surface whose instance can fade.
+			const bool fading = data.get("version", 0) == Variant(4);
+			const bool embedded = fading || data.get("version", 0) == Variant(3);
 			if ((!legacy && !embedded && data.get("version", 0) != Variant(2)) ||
 					data.get("shaders", Variant()).get_type() != (legacy ? Variant::PACKED_STRING_ARRAY : Variant::ARRAY) ||
 					data.get("surfaces", Variant()).get_type() != Variant::PACKED_INT64_ARRAY) {
@@ -301,7 +303,7 @@ ScenePipelinePreload::ScenePipelinePreload(const Dictionary &p_catalog) {
 				if (index < -1 || index >= shaders_in_scene.size() ||
 						entries[i + 3] < 0 || entries[i + 3] >= RSE::PRIMITIVE_MAX ||
 						entries[i + 4] < 0 || entries[i + 4] >= RSE::PRIMITIVE_MAX ||
-						entries[i + 5] < 0 || entries[i + 5] > 2) {
+						entries[i + 5] < 0 || entries[i + 5] > (fading ? 6 : 2) || entries[i + 5] == 3) {
 					invalid_entry = true;
 					continue;
 				}
@@ -332,8 +334,9 @@ ScenePipelinePreload::ScenePipelinePreload(const Dictionary &p_catalog) {
 				surface.shadow_format = entries[i + 2];
 				surface.primitive = RSE::PrimitiveType(entries[i + 3]);
 				surface.shadow_primitive = RSE::PrimitiveType(entries[i + 4]);
-				surface.instanced = entries[i + 5] == 1;
-				surface.particles = entries[i + 5] == 2;
+				surface.instanced = (entries[i + 5] & 3) == 1;
+				surface.particles = (entries[i + 5] & 3) == 2;
+				surface.fades = entries[i + 5] & 4;
 				const Layout layout({ surface.format, surface.shadow_format }, uint32_t(surface.primitive) | (uint32_t(surface.shadow_primitive) << 8) | (uint32_t(entries[i + 5]) << 16));
 				HashSet<Layout> &layouts = seen[shader];
 				if (!layouts.has(layout)) {
@@ -379,7 +382,7 @@ void ScenePipelinePreload::_update_native(RenderingServer *p_rs) {
 				continue;
 			}
 			const Array fields = layout;
-			if (fields.size() != 3 || fields[0].get_type() != Variant::PACKED_BYTE_ARRAY ||
+			if ((fields.size() != 3 && fields.size() != 4) || fields[0].get_type() != Variant::PACKED_BYTE_ARRAY ||
 					fields[1].get_type() != Variant::INT || fields[2].get_type() != Variant::INT ||
 					int64_t(fields[2]) < 0 || int64_t(fields[2]) >= RSE::PRIMITIVE_MAX || int64_t(fields[1]) <= 0) {
 				continue;
@@ -388,6 +391,7 @@ void ScenePipelinePreload::_update_native(RenderingServer *p_rs) {
 			surface.prefer_offscreen_msaa = true;
 			surface.format = surface.shadow_format = uint64_t(fields[1]);
 			surface.primitive = surface.shadow_primitive = RSE::PrimitiveType(int64_t(fields[2]));
+			surface.fades = fields.size() == 4 && fields[3] == Variant(true);
 			native_requests.push_back({ fields[0], surface });
 		}
 	}

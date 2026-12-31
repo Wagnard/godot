@@ -110,7 +110,7 @@ void observe(uint64_t p_id) {
 				}
 				const String path = material->get_shader()->get_path();
 				if (valid_path(path) && path.has_extension("gdshader")) {
-					samples.insert(owner->get_scene_file_path() + "\t" + path + "\t" + uitos(format) + "\t" + itos(mesh->surface_get_primitive_type(i)));
+					samples.insert(owner->get_scene_file_path() + "\t" + path + "\t" + uitos(format) + "\t" + itos(mesh->surface_get_primitive_type(i)) + (instance->can_fade() ? "\t4" : ""));
 				}
 			}
 		};
@@ -297,7 +297,8 @@ Dictionary read_for_export(const HashSet<String> &p_exported_paths) {
 			seen.insert(row);
 			const Vector<String> fields = row.split("\t");
 			const bool shared = fields.size() == 7 && fields[0] == "@rd";
-			if (!shared && (fields.size() != 4 || !p_exported_paths.has(fields[0]) || !valid_path(fields[0]))) {
+			// A node row names its mode only when the instance can fade.
+			if (!shared && ((fields.size() != 4 && fields.size() != 5) || !p_exported_paths.has(fields[0]) || !valid_path(fields[0]))) {
 				continue;
 			}
 			Variant shader;
@@ -325,15 +326,15 @@ Dictionary read_for_export(const HashSet<String> &p_exported_paths) {
 			const int64_t shadow = shared ? parse(3, 16) : format;
 			const int64_t primitive = parse(shared ? 4 : 3, 1);
 			const int64_t shadow_primitive = shared ? parse(5, 1) : primitive;
-			const int64_t mode = shared ? parse(6, 1) : 0;
+			const int64_t mode = shared ? parse(6, 1) : (fields.size() == 5 ? parse(4, 1) : 0);
 			if (!supported_format(format) || !supported_format(shadow) || primitive < 0 || primitive >= RSE::PRIMITIVE_MAX ||
-					shadow_primitive < 0 || shadow_primitive >= RSE::PRIMITIVE_MAX || mode < 0 || mode > 2) {
+					shadow_primitive < 0 || shadow_primitive >= RSE::PRIMITIVE_MAX || mode < 0 || mode > 6 || mode == 3) {
 				continue;
 			}
 			accepted++;
 			Array entries = result.get(fields[0], Array());
 			Dictionary data;
-			data["version"] = 3;
+			data["version"] = 4;
 			data["unsupported_materials"] = 0;
 			data["uninspected_scenes"] = 0;
 			data["unavailable_scenes"] = 0;

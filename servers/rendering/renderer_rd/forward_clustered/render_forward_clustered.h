@@ -1323,6 +1323,7 @@ protected:
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
 		bool instanced = false;
 		bool particles = false;
+		bool fades = false; // PipelineSurface::fades, for a layout prepared without its instance.
 		bool uses_opaque = false;
 		bool uses_transparent = false;
 		bool uses_depth = false;

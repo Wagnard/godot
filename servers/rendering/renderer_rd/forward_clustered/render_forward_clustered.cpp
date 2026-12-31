@@ -8216,7 +8216,7 @@ void RenderForwardClustered::_mesh_generate_all_pipelines_for_surface_cache(Geom
 	surface.pt_transparent = (p_surface_cache->rt_pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) || uses_fade;
 #if defined(TOOLS_ENABLED) && defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	if (RendererRD::PipelineSampleCapture::active.is_set()) {
-		RendererRD::PipelineSampleCapture::observe(surface.shader->code, surface.shader->path, surface.surface_format, surface.surface_shadow_format, surface.primitive, surface.primitive_shadow, p_surface_cache->owner->data->base_type == RSE::INSTANCE_PARTICLES, surface.instanced);
+		RendererRD::PipelineSampleCapture::observe(surface.shader->code, surface.shader->path, surface.surface_format, surface.surface_shadow_format, surface.primitive, surface.primitive_shadow, p_surface_cache->owner->data->base_type == RSE::INSTANCE_PARTICLES, surface.instanced, uses_fade);
 	}
 #endif
 	_mesh_compile_pipelines_for_surface(surface, p_global, RSE::PIPELINE_SOURCE_SURFACE);
@@ -8699,6 +8699,7 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_preload_pipeline_s
 	surface.primitive = p_surface.primitive;
 	surface.primitive_shadow = shared_shadow ? p_surface.shadow_primitive : p_surface.primitive;
 	surface.particles = p_surface.particles;
+	surface.fades = p_surface.fades;
 	surface.instanced = p_surface.instanced && !p_surface.particles;
 	surface.shader = shader;
 	surface.shader_shadow = shared_shadow ? scene_shader.default_material_shader_ptr : shader;
@@ -8734,6 +8735,12 @@ RendererSceneRenderRD::PreloadResult RenderForwardClustered::_submit_mesh_surfac
 	p_surface.pt_rasterized = (p_surface.particles || shader->pathtracing_rasterized) && !rt_alpha;
 	p_surface.pt_rr_transparency_layer = rt_alpha && _rr_transparency_layer_shader(shader, false);
 	p_surface.pt_transparent = rt_alpha || p_surface.pt_rasterized;
+	if (p_surface.fades) {
+		// The transparent passes draw an instance while it fades, whatever its material, as uses_fade in
+		// _mesh_generate_all_pipelines_for_surface_cache(). Its depth and shadow passes still follow the material alone.
+		p_surface.uses_transparent = true;
+		p_surface.pt_transparent = true;
+	}
 	RendererRD::MaterialStorage::IncrementalPipelineLayout layout;
 	if (p_incremental) {
 		// Render thread only, under code_lock. Include the current RT

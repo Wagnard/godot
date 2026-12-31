@@ -353,6 +353,16 @@ float GeometryInstance3D::get_transparency() const {
 	return transparency;
 }
 
+bool GeometryInstance3D::can_fade_with(float p_transparency, VisibilityRangeFadeMode p_mode, float p_begin, float p_end) {
+	// As RendererSceneCull::_update_instance() sets the fade range. VISIBILITY_RANGE_FADE_DEPENDENCIES fades the
+	// instances below this one instead (Node3D.visibility_parent).
+	return p_transparency > 0.0f || (p_mode == VISIBILITY_RANGE_FADE_SELF && (p_begin > 0.0f || p_end > 0.0f));
+}
+
+bool GeometryInstance3D::can_fade() const {
+	return can_fade_with(transparency, visibility_range_fade_mode, visibility_range_begin, visibility_range_end);
+}
+
 void GeometryInstance3D::set_visibility_range_begin(float p_dist) {
 	visibility_range_begin = p_dist;
 	RS::get_singleton()->instance_geometry_set_visibility_range(get_instance(), visibility_range_begin, visibility_range_end, visibility_range_begin_margin, visibility_range_end_margin, (RSE::VisibilityRangeFadeMode)visibility_range_fade_mode);

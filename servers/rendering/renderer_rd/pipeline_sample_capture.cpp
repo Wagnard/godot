@@ -93,7 +93,7 @@ void register_material(const String &p_code, const Vector<uint8_t> &p_descriptio
 	}
 }
 
-void observe(const String &p_code, const String &p_path, uint64_t p_format, uint64_t p_shadow, int p_primitive, int p_shadow_primitive, bool p_particles, bool p_instanced) {
+void observe(const String &p_code, const String &p_path, uint64_t p_format, uint64_t p_shadow, int p_primitive, int p_shadow_primitive, bool p_particles, bool p_instanced, bool p_fades) {
 	if (p_code.is_empty()) {
 		return;
 	}
@@ -108,7 +108,7 @@ void observe(const String &p_code, const String &p_path, uint64_t p_format, uint
 		changed = true;
 	}
 	const uint32_t count = sample.layouts.size();
-	const int mode = p_particles ? 2 : (p_instanced ? 1 : 0);
+	const int mode = (p_particles ? 2 : (p_instanced ? 1 : 0)) | (p_fades ? 4 : 0); // As in the scene group catalog.
 	sample.layouts.insert(uitos(p_format) + "\t" + uitos(p_shadow) + "\t" + itos(p_primitive) + "\t" + itos(p_shadow_primitive) + "\t" + itos(mode));
 	changed |= count != sample.layouts.size();
 }

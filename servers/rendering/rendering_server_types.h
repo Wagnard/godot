@@ -125,6 +125,7 @@ struct PipelineSurface {
 	RSE::PrimitiveType shadow_primitive = RSE::PRIMITIVE_TRIANGLES;
 	bool instanced = false; // A deformed vertex buffer, as in mesh_needs_instance().
 	bool particles = false; // Draw pass of a particle system, using the original mesh buffers.
+	bool fades = false; // The instance can fade (GeometryInstance3D::can_fade()): the transparent pass draws it too.
 	bool prefer_offscreen_msaa = false; // Native material recipe from a scene being loaded.
 	Ref<PipelinePreload> progress;
 
