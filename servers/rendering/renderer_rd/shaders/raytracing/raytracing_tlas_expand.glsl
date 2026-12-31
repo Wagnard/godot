@@ -130,17 +130,19 @@ mat4 particle_world_transform(mat4 p_world, uint p_flags, mat3 p_facing, vec4 p_
 	}
 	return p_world;
 }
+#endif
 
-// particles_copy.glsl writes a dead particle with a zero basis at -INF: no instance may carry that transform. The exponent
-// bits, not isinf(): a compiler that assumes finite floats may fold isinf() and isnan() away.
-bool particle_is_dead(mat4 p_transform) {
+// Raster draws nothing with such a transform, and no TLAS instance may carry it ("The first three columns of matrix must
+// define an invertible 3x3 matrix", VUID-VkTransformMatrixKHR-matrix-03799). A zero basis is the usual way to hide an
+// instance of a MultiMesh; particles_copy.glsl writes a dead particle with one, at -INF. The exponent bits, not isinf(): a
+// compiler that assumes finite floats may fold isinf() and isnan() away.
+bool transform_draws_nothing(mat4 p_transform) {
 	const uvec3 exponent = floatBitsToUint(p_transform[3].xyz) & uvec3(0x7F800000u);
 	if (any(equal(exponent, uvec3(0x7F800000u)))) {
 		return true;
 	}
 	return all(equal(p_transform[0].xyz, vec3(0.0))) && all(equal(p_transform[1].xyz, vec3(0.0))) && all(equal(p_transform[2].xyz, vec3(0.0)));
 }
-#endif
 
 layout(push_constant, std430) uniform Params {
 	uint job_count;
@@ -202,13 +204,11 @@ void main() {
 	uint previous_float = (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride;
 	const mat4 current_instance = multimesh_transform(mm, current_float);
 	mat4 previous_instance = multimesh_transform(mm, previous_float);
-	if (bool(flags & EXPAND_PARTICLES)) {
-		dead = dead || particle_is_dead(current_instance);
-		if (particle_is_dead(previous_instance)) {
-			// Born this frame (or dead): no motion.
-			previous_instance = current_instance;
-			previous_float = current_float;
-		}
+	dead = dead || transform_draws_nothing(current_instance);
+	if (bool(flags & EXPAND_PARTICLES) && transform_draws_nothing(previous_instance)) {
+		// Born this frame (or dead): no motion.
+		previous_instance = current_instance;
+		previous_float = current_float;
 	}
 	mat4 current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * current_instance;
 	mat4 previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * previous_instance;
@@ -224,8 +224,13 @@ void main() {
 	// Past the indirect count, nothing of the instance is read.
 	mat4 current = mat4(0.0);
 	mat4 previous = mat4(0.0);
+	mat4 current_instance = mat4(0.0);
 	if (!dead) {
-		current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride) * aabb;
+		current_instance = multimesh_transform(mm, (jobs[j].mm_offset + index) * jobs[j].mm_stride);
+		dead = transform_draws_nothing(current_instance);
+	}
+	if (!dead) {
+		current = rows_to_mat4(jobs[j].node[0], jobs[j].node[1], jobs[j].node[2]) * current_instance * aabb;
 		previous = rows_to_mat4(jobs[j].prev_node[0], jobs[j].prev_node[1], jobs[j].prev_node[2]) * multimesh_transform(mm, (jobs[j].mm_prev_offset + index) * jobs[j].mm_stride) * aabb;
 	}
 #endif

@@ -4693,7 +4693,11 @@ Error RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, 
 		RD::AccelerationStructureInstance &inst = instances[i];
 		inst.id = i;
 		inst.transform = blas_transforms[i];
-		inst.blas = _built_blas(blass[i]);
+		// A node scaled to 0 is hidden, and a TLAS instance's matrix must be invertible (VUID-VkTransformMatrixKHR-matrix-03799):
+		// an inactive instance, without a BLAS, as raytracing_tlas_expand.glsl does.
+		if (inst.transform.basis != Basis(Vector3(), Vector3(), Vector3())) {
+			inst.blas = _built_blas(blass[i]);
+		}
 		inst.flags = BitField<RD::AccelerationStructureInstanceFlagBits>(instance_flags[i]);
 		inst.mask = instance_masks[i];
 		uint32_t sbt_off = (i < sbt_offsets.size()) ? sbt_offsets[i] : 0;
