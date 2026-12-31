@@ -3136,7 +3136,7 @@ const char *RenderingDeviceDriverD3D12::_device_removed_reason_name(HRESULT p_re
 		case S_OK:
 			return "S_OK (device is not removed)";
 		case DXGI_ERROR_DEVICE_HUNG:
-			return "DXGI_ERROR_DEVICE_HUNG (GPU hung executing commands; TDR)";
+			return "DXGI_ERROR_DEVICE_HUNG (the GPU faulted or hung executing commands)";
 		case DXGI_ERROR_DEVICE_REMOVED:
 			return "DXGI_ERROR_DEVICE_REMOVED (adapter physically removed or driver upgraded)";
 		case DXGI_ERROR_DEVICE_RESET:
@@ -3171,7 +3171,7 @@ void RenderingDeviceDriverD3D12::_report_device_removed(const char *p_where) {
 	// code that does not check (AMD's FSR 3.1 context creation dereferenced a descriptor heap it failed to create, and
 	// the game froze in the crash handler). Stop here, as the Vulkan driver does when vkQueueSubmit() reports
 	// VK_ERROR_DEVICE_LOST.
-	CRASH_NOW_MSG("D3D12 device was removed. This could be due to a driver issue, a hardware issue, or the driver resetting itself because it was unresponsive for too long (TDR).");
+	CRASH_NOW_MSG("D3D12 device was removed. This could be due to invalid commands or shaders, a driver issue or a hardware issue. If Windows reset the driver because the GPU stopped responding (TDR), the Windows Event Viewer says so.");
 }
 
 static const char *_dred_op_name(D3D12_AUTO_BREADCRUMB_OP p_op) {
