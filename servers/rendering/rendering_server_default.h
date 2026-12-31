@@ -136,6 +136,24 @@ public:
 #define ServerName RendererTextureStorage
 #define server_name RSG::texture_storage
 
+	// What a queued command keeps of an argument. For an image, a snapshot: the caller may keep writing to its Image (the
+	// text server's glyph atlas does) before, or while, the render thread reads it. Image::duplicate() shares the
+	// copy-on-write buffer.
+	template <typename T>
+	static const T &_queued_argument(const T &p_argument) { return p_argument; }
+	static Ref<Image> _queued_argument(const Ref<Image> &p_image) {
+		return p_image.is_valid() ? Ref<Image>(p_image->duplicate()) : p_image;
+	}
+	static Vector<Ref<Image>> _queued_argument(const Vector<Ref<Image>> &p_images) {
+		Vector<Ref<Image>> snapshot;
+		snapshot.resize(p_images.size());
+		Ref<Image> *snapshot_ptrw = snapshot.ptrw();
+		for (int i = 0; i < p_images.size(); i++) {
+			snapshot_ptrw[i] = _queued_argument(p_images[i]);
+		}
+		return snapshot;
+	}
+
 #define FUNCRIDTEX0(m_type) \
 	virtual RID m_type##_create() override { \
 		RID ret = RSG::texture_storage->texture_allocate(); \
@@ -153,7 +171,7 @@ public:
 		if (Thread::get_caller_id() == server_thread || RSG::rasterizer->can_create_resources_async()) { \
 			RSG::texture_storage->m_type##_initialize(ret, p1); \
 		} else { \
-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1); \
+			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, _queued_argument(p1)); \
 		} \
 		return ret; \
 	}
@@ -164,7 +182,7 @@ public:
 		if (Thread::get_caller_id() == server_thread || RSG::rasterizer->can_create_resources_async()) { \
 			RSG::texture_storage->m_type##_initialize(ret, p1, p2); \
 		} else { \
-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2); \
+			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, _queued_argument(p1), p2); \
 		} \
 		return ret; \
 	}
@@ -197,7 +215,7 @@ public:
 		if (Thread::get_caller_id() == server_thread || RSG::rasterizer->can_create_resources_async()) { \
 			RSG::texture_storage->m_type##_initialize(ret, p1, p2, p3, p4, p5); \
 		} else { \
-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, p5); \
+			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, _queued_argument(p5)); \
 		} \
 		return ret; \
 	}
@@ -208,7 +226,7 @@ public:
 		if (Thread::get_caller_id() == server_thread || RSG::rasterizer->can_create_resources_async()) { \
 			RSG::texture_storage->m_type##_initialize(ret, p1, p2, p3, p4, p5, p6); \
 		} else { \
-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, p5, p6); \
+			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, p5, _queued_argument(p6)); \
 		} \
 		return ret; \
 	}
@@ -240,16 +258,11 @@ public:
 
 	//these go through command queue if they are in another thread
 
-	// When queued, these carry a snapshot of the image: the caller may keep writing to its Image (the text server's
-	// glyph atlas does) before the render thread reads it. Image::duplicate() shares the copy-on-write buffer.
+	// When queued, these carry a snapshot of the image, see _queued_argument().
 	virtual void texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) override {
 		WRITE_ACTION
 		if (ASYNC_COND_PUSH) {
-			Ref<Image> snapshot = p_image;
-			if (snapshot.is_valid()) {
-				snapshot = snapshot->duplicate();
-			}
-			command_queue.push(server_name, &ServerName::texture_2d_update, p_texture, snapshot, p_layer);
+			command_queue.push(server_name, &ServerName::texture_2d_update, p_texture, _queued_argument(p_image), p_layer);
 		} else {
 			command_queue.flush_if_pending();
 			server_name->texture_2d_update(p_texture, p_image, p_layer);
@@ -258,15 +271,7 @@ public:
 	virtual void texture_3d_update(RID p_texture, const Vector<Ref<Image>> &p_data) override {
 		WRITE_ACTION
 		if (ASYNC_COND_PUSH) {
-			Vector<Ref<Image>> snapshot;
-			snapshot.resize(p_data.size());
-			for (int i = 0; i < p_data.size(); i++) {
-				snapshot.write[i] = p_data[i];
-				if (snapshot[i].is_valid()) {
-					snapshot.write[i] = snapshot[i]->duplicate();
-				}
-			}
-			command_queue.push(server_name, &ServerName::texture_3d_update, p_texture, snapshot);
+			command_queue.push(server_name, &ServerName::texture_3d_update, p_texture, _queued_argument(p_data));
 		} else {
 			command_queue.flush_if_pending();
 			server_name->texture_3d_update(p_texture, p_data);
