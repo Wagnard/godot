@@ -76,4 +76,45 @@ TEST_CASE("[RenderingDeviceRTScratchSizer] A reused bucket drops its stale peak"
 	CHECK(sizer.get_window_peak(160 * SEC) == 5 * MB);
 }
 
+TEST_CASE("[RenderingDeviceRTFrameScratchSizer] Gives an unused burst back after the delay") {
+	RenderingDeviceRTFrameScratchSizer sizer;
+	uint64_t size = 1;
+	CHECK_FALSE(sizer.update(200 * MB, 256 * MB, 100 * SEC, size));
+	CHECK_FALSE(sizer.update(0, 256 * MB, 104 * SEC, size));
+	CHECK(sizer.update(0, 256 * MB, 105 * SEC, size));
+	CHECK(size == 0);
+}
+
+TEST_CASE("[RenderingDeviceRTFrameScratchSizer] Shrinks to twice the peak since the burst") {
+	RenderingDeviceRTFrameScratchSizer sizer;
+	uint64_t size = 0;
+	CHECK_FALSE(sizer.update(200 * MB, 256 * MB, 100 * SEC, size));
+	CHECK_FALSE(sizer.update(30 * MB, 256 * MB, 102 * SEC, size));
+	CHECK(sizer.update(1 * MB, 256 * MB, 105 * SEC, size));
+	CHECK(size == 60 * MB);
+	// The same builds then use enough of it.
+	CHECK_FALSE(sizer.update(30 * MB, 60 * MB, 106 * SEC, size));
+	CHECK_FALSE(sizer.update(1 * MB, 60 * MB, 110 * SEC, size));
+}
+
+TEST_CASE("[RenderingDeviceRTFrameScratchSizer] A busy use restarts the delay") {
+	RenderingDeviceRTFrameScratchSizer sizer;
+	uint64_t size = 0;
+	CHECK_FALSE(sizer.update(200 * MB, 256 * MB, 100 * SEC, size));
+	CHECK_FALSE(sizer.update(64 * MB, 256 * MB, 104 * SEC, size));
+	CHECK_FALSE(sizer.update(1 * MB, 256 * MB, 108 * SEC, size));
+	CHECK(sizer.update(1 * MB, 256 * MB, 109 * SEC, size));
+}
+
+TEST_CASE("[RenderingDeviceRTFrameScratchSizer] Keeps the smallest size while it is used, frees it after") {
+	constexpr uint64_t MIN_SIZE = RenderingDeviceRTFrameScratchSizer::MIN_SIZE;
+	RenderingDeviceRTFrameScratchSizer sizer;
+	uint64_t size = 0;
+	CHECK_FALSE(sizer.update(MIN_SIZE, MIN_SIZE, 100 * SEC, size));
+	CHECK_FALSE(sizer.update(1 * MB, MIN_SIZE, 103 * SEC, size));
+	CHECK_FALSE(sizer.update(1 * MB, MIN_SIZE, 105 * SEC, size));
+	CHECK(sizer.update(0, MIN_SIZE, 110 * SEC, size));
+	CHECK(size == 0);
+}
+
 } // namespace TestRenderingDeviceRTScratchSizer

@@ -335,8 +335,6 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 }
 
 static const uint64_t AS_SCRATCH_RANGE_ALIGNMENT = 256; // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT; Vulkan's size includes its own.
-static const uint64_t AS_SCRATCH_MIN_CHUNK_SIZE = 16 * 1024 * 1024;
-static const uint32_t AS_SCRATCH_SHRINK_DELAY_FRAMES = 600; // Used under a quarter of its capacity this long: freed.
 
 Error RenderingDevice::_acceleration_structure_scratch_allocate(uint64_t p_size, RDD::BufferID &r_buffer, uint64_t &r_offset) {
 	AccelerationStructureFrameScratch &scratch = frames[frame].acceleration_structure_scratch;
@@ -353,12 +351,13 @@ Error RenderingDevice::_acceleration_structure_scratch_allocate(uint64_t p_size,
 		scratch.offset = 0;
 	}
 
-	// A new chunk, at least as large as the others together: once consolidated, the slot needs a single one.
+	// A new chunk, at least as large as the others together: a slot needs few of them. They stay as they are for the next
+	// frames (one chunk made to replace them after a burst would be as large, for builds that need a fraction of it).
 	uint64_t capacity = 0;
 	for (uint64_t existing : scratch.chunk_sizes) {
 		capacity += existing;
 	}
-	const uint64_t chunk_size = MAX(MAX(size, AS_SCRATCH_MIN_CHUNK_SIZE), MAX(scratch.next_chunk_size, capacity));
+	const uint64_t chunk_size = MAX(MAX(size, RenderingDeviceRTFrameScratchSizer::MIN_SIZE), MAX(scratch.next_chunk_size, capacity));
 	const RDD::BufferID buffer = driver->buffer_create(chunk_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_RAYTRACING_POOL_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn.get());
 	ERR_FAIL_COND_V(!buffer, ERR_CANT_CREATE);
 	buffer_memory.add(chunk_size);
@@ -378,14 +377,11 @@ void RenderingDevice::_acceleration_structure_scratch_reset(AccelerationStructur
 	for (uint64_t size : r_scratch.chunk_sizes) {
 		capacity += size;
 	}
-	r_scratch.underused_frames = r_scratch.used * 4 < capacity ? r_scratch.underused_frames + 1 : 0;
-	if (r_scratch.chunks.size() > 1) {
-		// One chunk as large as all of them, made when next needed.
-		_acceleration_structure_scratch_free(r_scratch);
-		r_scratch.next_chunk_size = capacity;
-	} else if (r_scratch.underused_frames > AS_SCRATCH_SHRINK_DELAY_FRAMES) {
+	uint64_t shrink_size = 0;
+	if (r_scratch.sizer.update(r_scratch.used, MAX(capacity, r_scratch.next_chunk_size), OS::get_singleton()->get_ticks_msec(), shrink_size)) {
 		// A burst (a level loading) left it larger than the builds need since.
 		_acceleration_structure_scratch_free(r_scratch);
+		r_scratch.next_chunk_size = shrink_size;
 	}
 	r_scratch.chunk = 0;
 	r_scratch.offset = 0;
@@ -399,7 +395,6 @@ void RenderingDevice::_acceleration_structure_scratch_free(AccelerationStructure
 	}
 	r_scratch.chunks.clear();
 	r_scratch.chunk_sizes.clear();
-	r_scratch.underused_frames = 0;
 }
 
 void RenderingDevice::_blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id) {

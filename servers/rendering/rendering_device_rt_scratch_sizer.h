@@ -81,3 +81,33 @@ public:
 		return size < p_size ? size : 0;
 	}
 };
+
+// Tells when a frame slot's scratch memory, sized by a burst of builds (a level loading), is given back.
+class RenderingDeviceRTFrameScratchSizer {
+	static constexpr uint64_t SHRINK_DELAY_MSEC = 5000;
+	static constexpr uint64_t PEAK_HEADROOM = 2;
+
+	uint64_t busy_msec = 0; // The last time a quarter of the memory was used, or the last shrink.
+	uint64_t peak = 0; // Since then.
+
+public:
+	static constexpr uint64_t MIN_SIZE = 16 * 1024 * 1024;
+
+	// To call once per use of the slot, with the bytes its builds took and those it holds (or will allocate next). Returns
+	// true when they stayed under a quarter for the whole delay: r_size is then the size to use instead (0 for none).
+	bool update(uint64_t p_used, uint64_t p_size, uint64_t p_msec, uint64_t &r_size) {
+		if (p_used * 4 >= p_size) {
+			busy_msec = p_msec;
+			peak = 0;
+			return false;
+		}
+		peak = MAX(peak, p_used);
+		if (p_msec - busy_msec < SHRINK_DELAY_MSEC) {
+			return false;
+		}
+		r_size = peak > 0 ? MAX(MIN_SIZE, peak * PEAK_HEADROOM) : 0;
+		busy_msec = p_msec;
+		peak = 0;
+		return r_size < p_size;
+	}
+};

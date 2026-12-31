@@ -1549,8 +1549,8 @@ private:
 		uint32_t chunk = 0; // The one the next range comes from.
 		uint64_t offset = 0; // In it.
 		uint64_t used = 0; // Since the slot was last reset, in all chunks.
-		uint64_t next_chunk_size = 0; // At least, for the next chunk made: the capacity of those consolidated into it.
-		uint32_t underused_frames = 0;
+		uint64_t next_chunk_size = 0; // At least, for the next chunk made: what the builds need since those before were freed.
+		RenderingDeviceRTFrameScratchSizer sizer;
 	};
 	Error _acceleration_structure_scratch_allocate(uint64_t p_size, RDD::BufferID &r_buffer, uint64_t &r_offset);
 	void _acceleration_structure_scratch_reset(AccelerationStructureFrameScratch &r_scratch);
