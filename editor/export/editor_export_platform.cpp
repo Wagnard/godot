@@ -1755,7 +1755,9 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
 	// The preload list is an intersection with the actual export. It never
 	// adds scenes or their dependencies to a preset that excludes them.
-	const Dictionary pipeline_groups = get_project_setting(p_preset, "rendering/pipeline_compilation/scene_groups");
+	Dictionary pipeline_groups = Dictionary(get_project_setting(p_preset, "rendering/pipeline_compilation/scene_groups")).duplicate();
+	const bool pipeline_all_scenes = get_project_setting(p_preset, "rendering/pipeline_compilation/all_scenes_group");
+	const bool collect_exported_scenes = pipeline_all_scenes || !pipeline_groups.is_empty();
 	HashMap<String, String> exported_scenes;
 #endif
 	// We initialize index to -1 to allow us to increment the index at the beginning of the loop instead.
@@ -1951,7 +1953,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
-			if (!pipeline_groups.is_empty() && type == "PackedScene") {
+			if (collect_exported_scenes && type == "PackedScene") {
 				// A feature-dependent remap can select a different scene on the
 				// player. Only inspect an unambiguous imported output.
 				bool multiple = false;
@@ -1990,7 +1992,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				return err;
 			}
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
-			if (!pipeline_groups.is_empty() && type == "PackedScene") {
+			if (collect_exported_scenes && type == "PackedScene") {
 				exported_scenes.insert(path, export_path);
 			}
 #endif
@@ -2137,6 +2139,14 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 #endif
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	if (pipeline_all_scenes && !exported_scenes.is_empty()) {
+		PackedStringArray scenes;
+		for (const KeyValue<String, String> &scene : exported_scenes) {
+			scenes.push_back(scene.key);
+		}
+		scenes.sort(); // The same project gives the same file.
+		pipeline_groups["@all"] = scenes;
+	}
 	if (!pipeline_groups.is_empty()) {
 		Dictionary unavailable;
 		unavailable["version"] = 2;

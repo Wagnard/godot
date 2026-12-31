@@ -2311,6 +2311,7 @@ SceneTree::SceneTree() {
 
 	GLOBAL_DEF("debug/shapes/collision/draw_2d_outlines", true);
 #if defined(RD_ENABLED) && !defined(_3D_DISABLED)
+	GLOBAL_DEF("rendering/pipeline_compilation/all_scenes_group", false);
 	GLOBAL_DEF("rendering/pipeline_compilation/scene_groups", Dictionary());
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pipeline_compilation/scene_groups_thread_ratio", PROPERTY_HINT_RANGE, "0,1,0.05"), 0.75);
 	GLOBAL_DEF("rendering/pipeline_compilation/startup_groups", PackedStringArray());
