@@ -35,6 +35,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/resource_load_observer.h"
 #include "core/object/worker_thread_pool.h"
+#include "servers/rendering/rendering_compilation_pool.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_preprocessor.h"
@@ -199,6 +200,7 @@ Ref<Shader> ScenePipelinePreload::_prepare_embedded_shader(const PackedStringArr
 }
 
 ScenePipelinePreload::~ScenePipelinePreload() {
+	_set_preparing(false);
 	if (!native_inventory.is_empty()) {
 		ResourceLoadObserver::scene_request.store(nullptr);
 		MutexLock native_lock(native_mutex);
@@ -476,6 +478,13 @@ void ScenePipelinePreload::_update_shader_loads() {
 	}
 }
 
+void ScenePipelinePreload::_set_preparing(bool p_preparing) {
+	if (preparing != p_preparing) {
+		preparing = p_preparing;
+		RenderingCompilationPool::set_preparing_groups(p_preparing, GLOBAL_GET("rendering/pipeline_compilation/scene_groups_thread_ratio"));
+	}
+}
+
 void ScenePipelinePreload::update(RenderingServer *p_rs) {
 	if (has_native_pending.is_set() || native_next < native_requests.size()) {
 		_update_native(p_rs);
@@ -483,6 +492,14 @@ void ScenePipelinePreload::update(RenderingServer *p_rs) {
 	if (request_order.is_empty()) {
 		return;
 	}
+	bool compiling = false;
+	for (uint32_t index : request_order) {
+		if (groups[index].progress->pending_pipelines.get() > 0) {
+			compiling = true;
+			break;
+		}
+	}
+	_set_preparing(compiling);
 	if (load_group < request_order.size() || !pending_loads.is_empty()) {
 		_update_shader_loads();
 	}

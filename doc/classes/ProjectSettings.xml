@@ -3536,6 +3536,10 @@
 			Embedded shaders can use external includes. Use absolute [code]res://[/code] include paths in the embedded shader. A changed dependency can require a new pipeline during loading. When pack encryption is enabled, the exporter omits embedded shader sources from the group inventory to avoid exposing them in project settings. These shaders are prepared at load time.
 			Placeholder instances, unresolved paths, local-to-scene shaders, visual shaders and default shader textures can require more work at load time. Use [method SceneTree.get_pipeline_preload_status] to check for incomplete coverage. The status covers the exported layouts. A script can select a different material at runtime.
 		</member>
+		<member name="rendering/pipeline_compilation/scene_groups_thread_ratio" type="float" setter="" getter="" default="0.75">
+			The share of the pipeline compilation threads that can work on [member rendering/pipeline_compilation/scene_groups] at the same time. The engine compiles on three quarters of the CPU threads. With the default value on a CPU with 16 threads, groups use up to 9 of these 12 threads. The other threads stay available for pipelines needed by the current frame.
+			A higher value shortens the first launch of a game on a CPU with enough cores, before the graphics driver has cached the pipelines. If the game requests groups during gameplay instead of behind a loading screen, a lower value leaves more CPU time to the game. Groups never use fewer threads than other background pipelines, whose number depends on [member threading/worker_pool/low_priority_thread_ratio].
+		</member>
 		<member name="rendering/pipeline_compilation/startup_groups" type="PackedStringArray" setter="" getter="" default="PackedStringArray()">
 			Names of groups from [member rendering/pipeline_compilation/scene_groups] to request in order at startup, without waiting for completion. Empty by default. Groups not listed here remain available through [method SceneTree.preload_pipeline_group].
 		</member>

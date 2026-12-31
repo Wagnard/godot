@@ -305,6 +305,51 @@ TEST_CASE("[WorkerThreadPool] Canceling queued tasks preserves low priority slot
 	memdelete(pool);
 }
 
+TEST_CASE("[WorkerThreadPool] Changing the number of low priority threads") {
+	WorkerThreadPool *pool = memnew(WorkerThreadPool(false));
+	pool->init(4, 0.25f);
+	CancellationTest test;
+	WorkerThreadPool::TaskID ids[4];
+	for (WorkerThreadPool::TaskID &id : ids) {
+		id = pool->add_template_task(&test, &CancellationTest::block, 0);
+	}
+	test.started.wait();
+	CHECK(pool->get_max_low_priority_thread_count() == 1);
+	OS::get_singleton()->delay_usec(20000);
+	CHECK_FALSE_MESSAGE(test.started.try_wait(), "Only one low priority task should run.");
+
+	// The queued tasks start without waiting for the first one to end. One thread stays free for the others.
+	pool->set_max_low_priority_thread_count(100);
+	CHECK(pool->get_max_low_priority_thread_count() == 3);
+	test.started.wait();
+	test.started.wait();
+	OS::get_singleton()->delay_usec(20000);
+	CHECK_FALSE_MESSAGE(test.started.try_wait(), "The last thread should not take a low priority task.");
+	CancellationTest high;
+	const WorkerThreadPool::TaskID high_id = pool->add_template_task(&high, &CancellationTest::count, 0, true);
+	CHECK(pool->wait_for_task_completion(high_id) == OK);
+	CHECK(high.calls.get() == 1);
+
+	// Back to one: nothing is lost, and a single task runs once the queue has emptied.
+	pool->set_max_low_priority_thread_count(0);
+	CHECK(pool->get_max_low_priority_thread_count() == 1);
+	test.resume.post(4);
+	for (const WorkerThreadPool::TaskID &id : ids) {
+		CHECK(pool->wait_for_task_completion(id) == OK);
+	}
+	test.started.wait();
+	for (int i = 0; i < 2; i++) {
+		ids[i] = pool->add_template_task(&test, &CancellationTest::block, 0);
+	}
+	test.started.wait();
+	OS::get_singleton()->delay_usec(20000);
+	CHECK_FALSE_MESSAGE(test.started.try_wait(), "Only one low priority task should run again.");
+	test.resume.post(2);
+	CHECK(pool->wait_for_task_completion(ids[0]) == OK);
+	CHECK(pool->wait_for_task_completion(ids[1]) == OK);
+	memdelete(pool);
+}
+
 // A pool of its own for the tests that end one: exit_languages_threads() must come back, and run every task posted by
 // the tasks that still ran when it was called.
 struct ExitingPool {

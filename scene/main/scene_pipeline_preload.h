@@ -83,6 +83,8 @@ class ScenePipelinePreload {
 	void _update_shader_loads();
 	uint32_t group_index = 0;
 	uint64_t generation = 0;
+	bool preparing = false; // Whether the compilation pool gives the groups their larger share of its threads.
+	void _set_preparing(bool p_preparing);
 
 public:
 	bool request_group(const String &p_name);

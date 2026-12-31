@@ -309,6 +309,9 @@ public:
 
 	// The number of threads that run low priority tasks at most.
 	_FORCE_INLINE_ int get_max_low_priority_thread_count() const { return max_low_priority_threads; }
+	// Changes that number, from 1 to the thread count minus one. More threads start queued low priority tasks at once. Fewer
+	// apply once the queue of low priority tasks has emptied: until then, each one that ends is still replaced by the next.
+	void set_max_low_priority_thread_count(int p_count);
 
 	// Note: Do not use this unless you know what you are doing, and it is absolutely necessary. Main thread pool (`get_singleton()`) should be preferred instead.
 	// The thread count and low priority ratio are those of init(), used by the call that creates the pool. Not thread safe:

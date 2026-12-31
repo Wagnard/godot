@@ -372,6 +372,21 @@ bool WorkerThreadPool::_try_promote_low_priority_task() {
 	}
 }
 
+void WorkerThreadPool::set_max_low_priority_thread_count(int p_count) {
+	MutexLock lock(task_mutex);
+	if (threads.size() < 2) {
+		return;
+	}
+	max_low_priority_threads = CLAMP(p_count, 1, int(threads.size()) - 1);
+	uint32_t promoted = 0;
+	while (low_priority_threads_used < max_low_priority_threads && _try_promote_low_priority_task()) {
+		promoted++;
+	}
+	if (promoted) {
+		_notify_threads(_get_caller_thread_data(), promoted, 0);
+	}
+}
+
 WorkerThreadPool::TaskID WorkerThreadPool::add_native_task(void (*p_func)(void *), void *p_userdata, bool p_high_priority, const String &p_description) {
 	return _add_task(Callable(), p_func, p_userdata, nullptr, p_high_priority, p_description);
 }

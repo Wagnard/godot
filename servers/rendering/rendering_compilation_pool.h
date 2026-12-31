@@ -71,4 +71,18 @@ public:
 		static WorkerThreadPool *pool = _create();
 		return pool;
 	}
+
+	// While a scene group has pipelines to compile, low priority work may take p_ratio of the pool's threads (never fewer
+	// than usual). A group is normally requested behind a loading screen: Epic's "PSO Precaching" and NVIDIA's "Advanced
+	// API Performance: Pipeline State Objects" both advise more threads or priority there, and less during the game. The
+	// other threads stay free for the pipelines a frame needs. Called from the main thread only. Nothing changes when the
+	// compilations run in the main pool, whose low priority tasks are not only compilations.
+	static void set_preparing_groups(bool p_preparing, float p_ratio) {
+		WorkerThreadPool *pool = get();
+		if (pool == WorkerThreadPool::get_singleton()) {
+			return;
+		}
+		static const int usual = pool->get_max_low_priority_thread_count();
+		pool->set_max_low_priority_thread_count(p_preparing ? MAX(usual, int(pool->get_thread_count() * p_ratio)) : usual);
+	}
 };
