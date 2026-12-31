@@ -2007,6 +2007,8 @@ void RenderForwardClustered::_fill_instance_data_range(RenderListType p_render_l
 			// A dithered fade is a specialization constant of the draw's pipeline: an instance that has one is not drawn
 			// with one that has none.
 			repeat = !prev_cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_inst->mirror && inst->cube_face_mask == prev_inst->cube_face_mask && ((inst->flags_cache ^ prev_inst->flags_cache) & INSTANCE_DATA_FLAG_FADE_DITHER) == 0;
+			// Double sided shadows are a cull mode, which one draw has one of. Only the shadow passes (secondary list) use it.
+			repeat = repeat && (p_render_list != RENDER_LIST_SECONDARY || ((prev_surface->flags ^ surface->flags) & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) == 0);
 		}
 		fill_instance_data_repeats[i] = repeat;
 
@@ -5673,7 +5675,8 @@ void RenderForwardClustered::_render_shadow_instance_range(uint32_t p_from, uint
 			const ShadowElement &prev = shadow_elements[i - 1];
 			const GeometryInstanceForwardClustered *prev_inst = prev.surface->owner;
 			const bool prev_cant_repeat = prev.flags & INSTANCE_DATA_FLAG_MULTIMESH || prev_inst->mesh_instance.is_valid();
-			repeat = !prev_cant_repeat && prev.sort_key1 == element.sort_key1 && prev.sort_key2 == element.sort_key2 && inst->mirror == prev_inst->mirror && prev.cube_face_mask == element.cube_face_mask;
+			// Double sided shadows are a cull mode, which one draw has one of.
+			repeat = !prev_cant_repeat && prev.sort_key1 == element.sort_key1 && prev.sort_key2 == element.sort_key2 && inst->mirror == prev_inst->mirror && prev.cube_face_mask == element.cube_face_mask && ((prev.surface->flags ^ surface->flags) & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) == 0;
 		}
 		shadow_repeats[i] = repeat;
 		rl->element_info[i].value = uint32_t(element.sort_key1 & 0xFFF);
