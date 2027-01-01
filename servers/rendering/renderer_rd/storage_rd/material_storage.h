@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/os/rw_lock.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
@@ -258,6 +259,9 @@ private:
 		};
 
 		HashMap<StringName, Variable> variables;
+		// Only the render thread adds and removes variables, under the write lock. In the editor the threads that compile
+		// shaders read the type of their global uniforms, under the read lock; the render thread's own reads need none.
+		RWLock variables_lock;
 
 		struct Value {
 			float x;

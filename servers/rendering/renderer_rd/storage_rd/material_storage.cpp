@@ -1888,6 +1888,7 @@ void MaterialStorage::global_shader_parameter_add(const StringName &p_name, RSE:
 		global_shader_uniforms.must_update_buffer_materials = true; //normally there are none
 	}
 
+	RWLockWrite lock(global_shader_uniforms.variables_lock);
 	global_shader_uniforms.variables[p_name] = gv;
 }
 
@@ -1895,7 +1896,8 @@ void MaterialStorage::global_shader_parameter_remove(const StringName &p_name) {
 	if (!global_shader_uniforms.variables.has(p_name)) {
 		return;
 	}
-	const GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
+	// A copy: the last reference to a texture must not go under the lock, freeing it may run queued commands.
+	const GlobalShaderUniforms::Variable gv = global_shader_uniforms.variables[p_name];
 
 	if (gv.buffer_index >= 0) {
 		global_shader_uniforms.buffer_usage[gv.buffer_index].elements = 0;
@@ -1904,6 +1906,7 @@ void MaterialStorage::global_shader_parameter_remove(const StringName &p_name) {
 		global_shader_uniforms.must_update_texture_materials = true;
 	}
 
+	RWLockWrite lock(global_shader_uniforms.variables_lock);
 	global_shader_uniforms.variables.erase(p_name);
 }
 
@@ -1988,11 +1991,9 @@ Variant MaterialStorage::global_shader_parameter_get(const StringName &p_name) c
 }
 
 RSE::GlobalShaderParameterType MaterialStorage::global_shader_parameter_get_type_internal(const StringName &p_name) const {
-	if (!global_shader_uniforms.variables.has(p_name)) {
-		return RSE::GLOBAL_VAR_TYPE_MAX;
-	}
-
-	return global_shader_uniforms.variables[p_name].type;
+	RWLockRead lock(global_shader_uniforms.variables_lock);
+	const GlobalShaderUniforms::Variable *variable = global_shader_uniforms.variables.getptr(p_name);
+	return variable ? variable->type : RSE::GLOBAL_VAR_TYPE_MAX;
 }
 
 RSE::GlobalShaderParameterType MaterialStorage::global_shader_parameter_get_type(const StringName &p_name) const {
@@ -2084,7 +2085,9 @@ void MaterialStorage::global_shader_parameters_load_settings(bool p_load_texture
 }
 
 void MaterialStorage::global_shader_parameters_clear() {
-	global_shader_uniforms.variables.clear(); //not right but for now enough
+	HashMap<StringName, GlobalShaderUniforms::Variable> removed; // Destroyed after the lock, as in global_shader_parameter_remove().
+	RWLockWrite lock(global_shader_uniforms.variables_lock);
+	removed = std::move(global_shader_uniforms.variables); //not right but for now enough
 }
 
 RID MaterialStorage::global_shader_uniforms_get_storage_buffer() const {
