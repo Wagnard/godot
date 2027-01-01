@@ -8148,6 +8148,7 @@ void RenderingDeviceDriverD3D12::command_buffer_invalidate_state_cache(CommandBu
 	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
 	cmd_buf_info->graphics_pso = nullptr;
 	cmd_buf_info->compute_pso = nullptr;
+	cmd_buf_info->raytracing_pso = nullptr;
 	cmd_buf_info->graphics_root_signature_crc = 0;
 	cmd_buf_info->compute_root_signature_crc = 0;
 	cmd_buf_info->nir_graphics_runtime_data_root_param_idx = UINT32_MAX;
