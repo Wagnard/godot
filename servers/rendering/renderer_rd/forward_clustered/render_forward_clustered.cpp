@@ -3300,8 +3300,7 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 		return;
 	}
 
-	p_render_buffers->allocate_blur_textures();
-
+	// Subsurface scattering owns its intermediate. The screen copy, DoF and glow allocate their blur chains on demand.
 	for (uint32_t v = 0; v < p_render_buffers->get_view_count(); v++) {
 		RID internal_texture = p_render_buffers->get_internal_texture(v);
 		RID depth_texture = p_render_buffers->get_depth_texture(v);

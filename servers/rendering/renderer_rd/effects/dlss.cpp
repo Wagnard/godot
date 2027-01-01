@@ -183,7 +183,6 @@ struct SRPreparation {
 		CANCELLED,
 	};
 	std::atomic<State> state{ RECORDING };
-	bool retired = false;
 	sl::ViewportHandle viewport{ 0 };
 	Size2i input_size;
 	Size2i output_size;
@@ -240,6 +239,8 @@ struct DLSSResolvedTexture {
 // parameters, its Streamline token, the textures. Owned by the callback, which frees it.
 struct DLSSCallbackPayload {
 	DLSSContextInner *context = nullptr;
+	uint64_t frame_number = 0;
+	uint32_t frame_delay = 0;
 	DLSSEffect *effect = nullptr;
 	DLSSContext::Parameters params;
 	bool drives_frame_generation = false; // DLSSEffect::drive_frame_generation()'s answer. params.dlss_g is false without it.
@@ -331,6 +332,7 @@ public:
 	sl::DLSSOptions currentDlssOptions;
 	sl::DLSSOptimalSettings currentOptimalSettings;
 	sl::DLSSDOptions currentDlssDOptions; // DLSS Ray Reconstruction options
+	uint64_t sr_last_frame = UINT64_MAX; // Set on successful preparation, then owned by replay until the context is drained.
 	bool evaluated = false; // Since the context was made; evaluated_rr: whether the last evaluation was Ray Reconstruction's.
 	bool evaluated_rr = false;
 	bool history_lost = false; // A frame was not evaluated (an error): the next one starts again.
@@ -425,6 +427,9 @@ public:
 static Vector<unsigned int> g_dlss_freeViewportIndices;
 static unsigned int g_dlss_viewportIndex = 1;
 
+// Render thread only, never passed to the worker. Null once the preparing view has been retired.
+static RendererRD::DLSSContextInner *sr_job_owner = nullptr;
+
 // Waiting for replay only covers submitted frames. A callback still in the
 // current graph holds a pointer to both the context and the preparation.
 static void drain_sr_recording(SRPreparation &p_job) {
@@ -447,7 +452,7 @@ static void poll_sr_preparation(bool p_shutdown) {
 		drain_sr_recording(job);
 	} else if (state == SRPreparation::RECORDING || state == SRPreparation::ALLOCATING) {
 		return;
-	} else if (state == SRPreparation::QUEUED && !job.retired) {
+	} else if (state == SRPreparation::QUEUED && sr_job_owner) {
 		job.state.store(SRPreparation::ALLOCATING);
 		print_verbose("DLSS SR: preparing resources on a worker.");
 		job.worker.start(SRPreparation::allocate, &job);
@@ -460,14 +465,16 @@ static void poll_sr_preparation(bool p_shutdown) {
 	if (job.worker.is_started()) {
 		job.worker.wait_to_finish();
 	}
-	if (job.retired) {
+	if (!sr_job_owner) {
 		job.state.store(SRPreparation::CANCELLED);
 	}
 	state = job.state.load();
 	// On shutdown a surviving context still owns its viewport and will free it.
 	if (state == SRPreparation::SUCCEEDED) {
+		// No evaluation can have been recorded yet. The first one may already be RR.
+		sr_job_owner->sr_last_frame = RSG::rasterizer->get_frame_number();
 		print_verbose("DLSS SR: resources ready for evaluation.");
-	} else if (job.retired || !p_shutdown) {
+	} else if (!sr_job_owner || !p_shutdown) {
 		// A failed allocation may have created part of the feature. Let the
 		// unmodified first evaluation retry lazily on a clean viewport.
 		MutexLock lock(sl_ctx.configuration_mutex);
@@ -484,6 +491,7 @@ static void poll_sr_preparation(bool p_shutdown) {
 	sl_ctx.sr_allocating = false;
 	memdelete(sr_job);
 	sr_job = nullptr;
+	sr_job_owner = nullptr;
 }
 
 DLSSEffect::~DLSSEffect() {
@@ -504,11 +512,11 @@ DLSSContextInner::~DLSSContextInner() {
 	if (frame_generation_view == this) {
 		frame_generation_view = nullptr;
 	}
-	if (sr_job && sr_job->viewport == viewport) {
+	if (sr_job_owner == this) {
 		// This view has never evaluated or tagged any frame resource. Drop
 		// the view now and return its ID only after the worker drains.
 		drain_sr_recording(*sr_job);
-		sr_job->retired = true;
+		sr_job_owner = nullptr;
 		return;
 	}
 	if (mode_deferred) {
@@ -690,6 +698,8 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	}
 
 	DLSSCallbackPayload *payload = memnew(DLSSCallbackPayload);
+	payload->frame_number = RSG::rasterizer->get_frame_number();
+	payload->frame_delay = RD::get_singleton()->get_frame_delay();
 	payload->context = context;
 	payload->effect = this;
 	payload->params = p_params;
@@ -704,6 +714,7 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		if (context->delay == 1) {
 			sr_attempted = true;
 			sr_job = memnew(SRPreparation);
+			sr_job_owner = context;
 			sr_job->device = (void *)RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_LOGICAL_DEVICE);
 			sr_job->viewport = context->viewport;
 			sr_job->input_size = context->input_size;
@@ -1282,6 +1293,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 			}
 		} else if (StreamlineContext::get().streamline_capabilities.dlss_available) {
 			// Use regular DLSS
+			context->sr_last_frame = p_payload.frame_number;
 			result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureDLSS, *p_payload.frame_token, inputs, num_inputs, nativeCmdlist);
 			if (!dlss_evaluation_done(result)) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
@@ -1293,6 +1305,20 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, DLSSCallbackPaylo
 		context->evaluated = true;
 		context->evaluated_rr = use_dlss_rr;
 		context->history_lost = false;
+
+		// SR and RR own independent allocations on the same viewport. Once RR has taken over and the
+		// last SR frame has retired, return SR without a GPU stall. RR and FG still use the shared tags.
+		StreamlineContext &sl_ctx = StreamlineContext::get();
+		if (use_dlss_rr && context->sr_last_frame != UINT64_MAX && p_payload.frame_number - context->sr_last_frame > p_payload.frame_delay && sl_ctx.slFreeResources) {
+			MutexLock config_lock(sl_ctx.configuration_mutex);
+			const sl::Result free_result = sl_ctx.slFreeResources(sl::kFeatureDLSS, context->viewport);
+			if (free_result != sl::Result::eOk) {
+				WARN_PRINT("Streamline: failed to free Super Resolution: " + String(StreamlineContext::result_to_string(free_result)));
+			} else {
+				print_verbose("DLSS SR: unused, its memory was freed.");
+			}
+			context->sr_last_frame = UINT64_MAX;
+		}
 	}
 
 	dlss_callback_lap(DLSS_SECTION_EVALUATE);

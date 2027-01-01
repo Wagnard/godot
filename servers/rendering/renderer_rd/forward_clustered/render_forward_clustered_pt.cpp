@@ -186,6 +186,15 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	if (rb_data.is_valid()) {
 		rb_data->pt_view_drawn = true;
 		if (rb_data->pt_background_only || rb_data->pt_frame_skipped) {
+			// A raster frame may have allocated these even when the viewport size did not change. Drop them
+			// before building the PT scene. OIT and single-sample depth in the same scope are created on demand.
+			if (rb_data->has_normal_roughness() || rb_data->has_specular() || rb_data->has_voxelgi()) {
+				rb->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
+			}
+			rb->clear_context(RB_SCOPE_SSLF);
+			rb->clear_context(RB_SCOPE_SSDS);
+			rb->clear_context(RB_SCOPE_SSCS);
+			rb->clear_context(RB_SCOPE_SSS);
 			rb_data->pt_background_only = false;
 			rb_data->pt_frame_skipped = false;
 			if (!rb->get_temporal_history_reset()) {
