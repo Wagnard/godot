@@ -512,7 +512,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 			if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length, omni_lights.data[idx].shadow_ray_groups)), half(omni_lights.data[idx].shadow_opacity));
+		if (rt_shadow_light_reaches(normal, hvec3(light_rel_vec / light_length), size)) {
+			shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), light_rel_vec / max(light_length, 0.0001), light_length, omni_lights.data[idx].shadow_ray_groups)), half(omni_lights.data[idx].shadow_opacity));
+		} else {
+			shadow = half(0.0); // Nothing to light: light_compute() leaves it out.
+		}
 #else
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
@@ -849,7 +853,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 			if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef USE_RT_SHADOWS
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length, spot_lights.data[idx].shadow_ray_groups)), half(spot_lights.data[idx].shadow_opacity));
+		if (rt_shadow_light_reaches(normal, light_rel_vec_norm, size)) {
+			shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), vec3(light_rel_vec_norm), light_length, spot_lights.data[idx].shadow_ray_groups)), half(spot_lights.data[idx].shadow_opacity));
+		} else {
+			shadow = half(0.0); // Nothing to light: light_compute() leaves it out.
+		}
 #else
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
@@ -1047,16 +1055,9 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
 	half shadow = half(1.0);
 
-#ifndef SHADOWS_DISABLED
+#if !defined(SHADOWS_DISABLED) && !defined(USE_RT_SHADOWS) // Traced below, once what the light brings is known.
 	// Area light shadow.
 	if (light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
-#ifdef USE_RT_SHADOWS
-		// Towards the light's point closest to the surface.
-		vec3 closest_point = area_lights.data[idx].position + vec3(area_a_dir) * float(closest_point_local_to_light.x) + vec3(area_b_dir) * float(closest_point_local_to_light.y);
-		vec3 to_light = closest_point - vertex;
-		float to_light_length = length(to_light);
-		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), to_light / max(to_light_length, 0.0001), to_light_length, area_lights.data[idx].shadow_ray_groups)), half(area_lights.data[idx].shadow_opacity));
-#else
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = area_lights.data[idx].atlas_rect;
@@ -1169,11 +1170,8 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, area_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, vec2(0), depth, taa_frame_count), half(area_lights.data[idx].shadow_opacity));
 		}
-#endif // USE_RT_SHADOWS
 	}
 #endif
-	light_attenuation_ltc = light_attenuation_ltc * shadow;
-	half light_attenuation = light_attenuation_raw * shadow;
 	hvec3 color = hvec3(area_lights.data[idx].color);
 	float max_mipmap = area_lights.data[idx].cone_angle;
 
@@ -1198,6 +1196,25 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 	fresnel_color = f0 * max(half(ltc_fresnel.x), half(0.0)) + (f90 - f0) * max(half(ltc_fresnel.y), half(0.0));
 #endif
+
+#if !defined(SHADOWS_DISABLED) && defined(USE_RT_SHADOWS)
+	// Both lobes are 0 where the whole rectangle is under the surface's horizon: no ray then, as rt_shadow_light_reaches().
+	// Not a test of the normal: the specular lobe's own horizon (ltc_evaluate_specular()) is not exactly the surface's.
+#ifdef RT_SHADOWS_LIT_FROM_BEHIND
+	const bool light_reaches = true;
+#else
+	const bool light_reaches = ltc_diffuse != 0.0 || ltc_specular != 0.0;
+#endif
+	if (light_reaches && light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
+		// Towards the light's point closest to the surface.
+		vec3 closest_point = area_lights.data[idx].position + vec3(area_a_dir) * float(closest_point_local_to_light.x) + vec3(area_b_dir) * float(closest_point_local_to_light.y);
+		vec3 to_light = closest_point - vertex;
+		float to_light_length = length(to_light);
+		shadow = mix(half(1.0), half(rt_shadow_visibility(vertex, vec3(normal), to_light / max(to_light_length, 0.0001), to_light_length, area_lights.data[idx].shadow_ray_groups)), half(area_lights.data[idx].shadow_opacity));
+	}
+#endif
+	light_attenuation_ltc = light_attenuation_ltc * shadow;
+	half light_attenuation = light_attenuation_raw * shadow;
 
 #if defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED)
 	// Light is written by the user shader.

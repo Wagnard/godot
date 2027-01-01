@@ -1210,6 +1210,23 @@ float rt_shadow_visibility(vec3 p_vertex, vec3 p_geo_normal, vec3 p_light_dir, f
 
 // The distance a directional light's shadow rays go, as the path tracer's.
 #define RT_SHADOWS_DIRECTIONAL_DISTANCE 10000.0
+
+// The materials a light behind the surface can still light, or whose alpha its shadow changes (light_compute(),
+// light_process_area()): they trace every light in range.
+#if defined(LIGHT_CODE_USED) || defined(LIGHT_BACKLIGHT_USED) || defined(LIGHT_CLEARCOAT_USED) || defined(LIGHT_RIM_USED) || defined(DIFFUSE_LAMBERT_WRAP) || defined(DIFFUSE_TOON) || defined(SPECULAR_TOON) || defined(USE_SHADOW_TO_OPACITY)
+#define RT_SHADOWS_LIT_FROM_BEHIND
+#endif
+
+// Whether an omni, spot or directional light can bring anything to the surface: where light_compute()'s NdotL (the same
+// terms, the light's size included) is not above 0, both lobes are 0 and the shadow ray would be traced for nothing, as the
+// path tracer leaves such lights out (lights_above_horizon()). A pane seen from outside has every lamp of the room behind it.
+bool rt_shadow_light_reaches(hvec3 p_normal, hvec3 p_light_dir, half p_size) {
+#ifdef RT_SHADOWS_LIT_FROM_BEHIND
+	return true;
+#else
+	return p_size + dot(p_normal, p_light_dir) > half(0.0);
+#endif
+}
 #endif // USE_RT_SHADOWS
 
 #include "../reflected_source_inc.glsl"
@@ -2679,10 +2696,14 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef USE_RT_SHADOWS
 				if (directional_lights.data[i].shadow_opacity > 0.001) {
 					// As the path traced surfaces: at every distance, without the shadow maps' fade.
-					shadow = rt_shadow_visibility(vertex, geo_normal, directional_lights.data[i].direction, RT_SHADOWS_DIRECTIONAL_DISTANCE, directional_lights.data[i].shadow_ray_groups);
 #ifdef USE_VERTEX_LIGHTING
+					shadow = rt_shadow_visibility(vertex, geo_normal, directional_lights.data[i].direction, RT_SHADOWS_DIRECTIONAL_DISTANCE, directional_lights.data[i].shadow_ray_groups);
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);
+#else
+					if (rt_shadow_light_reaches(hvec3(normal), hvec3(directional_lights.data[i].direction), half(sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0))) {
+						shadow = rt_shadow_visibility(vertex, geo_normal, directional_lights.data[i].direction, RT_SHADOWS_DIRECTIONAL_DISTANCE, directional_lights.data[i].shadow_ray_groups);
+					}
 #endif
 				}
 #endif // USE_RT_SHADOWS
