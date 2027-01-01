@@ -517,6 +517,13 @@ class DisplayServerWindows : public DisplayServer {
 	void _update_real_mouse_position(DisplayServerEnums::WindowID p_window);
 
 	void _set_mouse_mode_impl(DisplayServerEnums::MouseMode p_mode);
+
+	// The window the cursor is confined to, and the clip rectangle as the system keeps it.
+	DisplayServerEnums::WindowID cursor_clip_window = DisplayServerEnums::INVALID_WINDOW_ID;
+	RECT cursor_clip_rect = {};
+	bool _is_application_in_foreground() const;
+	void _clip_cursor(DisplayServerEnums::WindowID p_window, const RECT &p_rect);
+	void _release_cursor_clip();
 	DisplayServerEnums::WindowID _get_focused_window_or_popup() const;
 	void _register_raw_input_devices(DisplayServerEnums::WindowID p_target_window);
 	bool _has_moving_window() const;

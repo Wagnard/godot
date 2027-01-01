@@ -278,6 +278,39 @@ Vector2i DisplayServerWindows::_get_screen_expand_offset(int p_screen) const {
 	}
 }
 
+bool DisplayServerWindows::_is_application_in_foreground() const {
+	// Not `window_focused`: a window opened behind another application is activated too, without being in the foreground.
+	DWORD process_id = 0;
+	GetWindowThreadProcessId(GetForegroundWindow(), &process_id);
+	return process_id == GetCurrentProcessId();
+}
+
+void DisplayServerWindows::_clip_cursor(DisplayServerEnums::WindowID p_window, const RECT &p_rect) {
+	// The cursor is shared with the other applications: only confine it while one of our windows is in the foreground.
+	// The mouse mode is set again when that happens.
+	if (!_is_application_in_foreground()) {
+		return;
+	}
+	if (ClipCursor(&p_rect)) {
+		cursor_clip_window = p_window;
+		// The system may have cropped the rectangle to the screens.
+		GetClipCursor(&cursor_clip_rect);
+	}
+}
+
+void DisplayServerWindows::_release_cursor_clip() {
+	if (cursor_clip_window == DisplayServerEnums::INVALID_WINDOW_ID) {
+		return;
+	}
+	cursor_clip_window = DisplayServerEnums::INVALID_WINDOW_ID;
+
+	// The deactivation of a window is processed with a delay: the application activated since may have confined the cursor itself.
+	RECT current_rect;
+	if (GetClipCursor(&current_rect) && EqualRect(&current_rect, &cursor_clip_rect)) {
+		ClipCursor(nullptr);
+	}
+}
+
 void DisplayServerWindows::_set_mouse_mode_impl(DisplayServerEnums::MouseMode p_mode) {
 	if (p_mode == DisplayServerEnums::MOUSE_MODE_HIDDEN || p_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED || p_mode == DisplayServerEnums::MOUSE_MODE_CONFINED_HIDDEN) {
 		// Hide cursor before moving.
@@ -305,12 +338,14 @@ void DisplayServerWindows::_set_mouse_mode_impl(DisplayServerEnums::MouseMode p_
 		clipRect.bottom -= off.y;
 		ClientToScreen(wd.hWnd, (POINT *)&clipRect.left);
 		ClientToScreen(wd.hWnd, (POINT *)&clipRect.right);
-		ClipCursor(&clipRect);
+		_clip_cursor(window_id, clipRect);
 		if (p_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED) {
 			center = window_get_size() / 2;
 			POINT pos = { (int)center.x, (int)center.y };
 			ClientToScreen(wd.hWnd, &pos);
-			SetCursorPos(pos.x, pos.y);
+			if (_is_application_in_foreground()) {
+				SetCursorPos(pos.x, pos.y);
+			}
 			SetCapture(wd.hWnd);
 
 			_register_raw_input_devices(window_id);
@@ -327,7 +362,12 @@ void DisplayServerWindows::_set_mouse_mode_impl(DisplayServerEnums::MouseMode p_
 		if (!_has_moving_window()) {
 			ReleaseCapture();
 		}
-		ClipCursor(nullptr);
+		if (_is_application_in_foreground()) {
+			cursor_clip_window = DisplayServerEnums::INVALID_WINDOW_ID;
+			ClipCursor(nullptr);
+		} else {
+			_release_cursor_clip();
+		}
 
 		_register_raw_input_devices(DisplayServerEnums::INVALID_WINDOW_ID);
 	}
@@ -2117,10 +2157,17 @@ void DisplayServerWindows::delete_sub_window(DisplayServerEnums::WindowID p_wind
 	}
 #endif
 
+	const bool cursor_was_clipped = cursor_clip_window == p_window;
+
 	_destroy_window(p_window);
 
 	if (last_focused_window == p_window) {
 		last_focused_window = DisplayServerEnums::INVALID_WINDOW_ID;
+	}
+
+	if (cursor_was_clipped) {
+		// A popup may have held the cursor, above a window that is still active.
+		_set_mouse_mode_impl(mouse_mode);
 	}
 }
 
@@ -5870,6 +5917,13 @@ LRESULT DisplayServerWindows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 				return MA_ACTIVATE;
 			}
 		} break;
+		case WM_NCACTIVATE: {
+			// A window opened behind another application is already active when it comes to the foreground: this is the only message it
+			// gets then, no WM_ACTIVATE. The cursor could not be confined until now.
+			if (wParam && windows[window_id].window_focused && cursor_clip_window == DisplayServerEnums::INVALID_WINDOW_ID && (mouse_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED_HIDDEN) && _is_application_in_foreground()) {
+				_set_mouse_mode_impl(mouse_mode);
+			}
+		} break;
 		case WM_ACTIVATEAPP: {
 			bool new_app_focused = (bool)wParam;
 			if (new_app_focused == app_focused) {
@@ -6926,15 +6980,15 @@ LRESULT DisplayServerWindows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 					window.rect_changed_callback.call(Rect2i(window.last_pos.x, window.last_pos.y, window.width, window.height));
 				}
 
-				// Update cursor clip region after window rect has changed.
-				if (mouse_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED_HIDDEN) {
+				// Update cursor clip region after window rect has changed, if this window holds the cursor.
+				if (cursor_clip_window == window_id && (mouse_mode == DisplayServerEnums::MOUSE_MODE_CAPTURED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED || mouse_mode == DisplayServerEnums::MOUSE_MODE_CONFINED_HIDDEN)) {
 					RECT crect;
 					GetClientRect(window.hWnd, &crect);
 					crect.right -= off.x;
 					crect.bottom -= off.y;
 					ClientToScreen(window.hWnd, (POINT *)&crect.left);
 					ClientToScreen(window.hWnd, (POINT *)&crect.right);
-					ClipCursor(&crect);
+					_clip_cursor(window_id, crect);
 				}
 
 				if (!window.minimized && window.was_fullscreen_pre_min) {
@@ -7186,6 +7240,11 @@ void DisplayServerWindows::_process_activate_event(DisplayServerEnums::WindowID 
 			ReleaseCapture();
 		}
 		wd.window_focused = false;
+		if (!_is_application_in_foreground()) {
+			// "If an application confines the cursor, it must release the cursor by using ClipCursor before relinquishing control to
+			// another application" (ClipCursor). Another window of ours activated meanwhile has already confined it to itself.
+			_release_cursor_clip();
+		}
 		AccessibilityServer::get_singleton()->set_window_focused(p_window_id, false);
 
 		_send_window_event(wd, DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT);
@@ -7681,6 +7740,9 @@ void DisplayServerWindows::_destroy_window(DisplayServerEnums::WindowID p_window
 	if (has_winrt_queue) {
 		WinRTUtils::destroy_wd(wd.wrt_wd);
 		wd.wrt_wd = nullptr;
+	}
+	if (cursor_clip_window == p_window_id) {
+		_release_cursor_clip();
 	}
 	DestroyWindow(wd.hWnd);
 	windows.erase(p_window_id);
