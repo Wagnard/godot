@@ -235,6 +235,7 @@ public:
 	struct SkyShader {
 		SkyShaderRD shader;
 		ShaderCompiler compiler;
+		Mutex compiler_mutex; // The compiler keeps the tree it works on, and the loading threads compile their shaders themselves.
 
 		RID default_shader;
 		RID default_material;

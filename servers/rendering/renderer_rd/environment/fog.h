@@ -129,6 +129,7 @@ private:
 		};
 
 		ShaderCompiler compiler;
+		Mutex compiler_mutex; // As SkyRD's: the loading threads compile too.
 		VolumetricFogShaderRD shader;
 		RID volume_ubo;
 

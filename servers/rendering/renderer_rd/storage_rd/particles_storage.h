@@ -301,6 +301,7 @@ private:
 
 		ParticlesShaderRD shader;
 		ShaderCompiler compiler;
+		Mutex compiler_mutex; // As SkyRD's: the loading threads compile too.
 
 		RID default_shader;
 		RID default_material;

@@ -591,6 +591,7 @@ private:
 	struct TextureBlitShader {
 		TexBlitShaderRD shader;
 		ShaderCompiler compiler;
+		Mutex compiler_mutex; // As SkyRD's: the loading threads compile too.
 
 		bool initialized = false;
 		RID default_shader;
